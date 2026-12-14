@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test -race ./...
+
+  gateway-lint:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15
+          working-directory: gateway
+
+  engine-static:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      # Lint and type checks need no GPU and no model. The unit tests import MLX and
+      # are not run here: GitHub macOS runners have no Metal device.
+      - name: ruff check
+        run: uv run --frozen --no-dev --with "ruff>=0.17.7" ruff check .
+      - name: ruff format
+        run: uv run --frozen --no-dev --with "ruff>=0.17.7" ruff format --check .
+      - name: mypy
+        run: uv run --frozen --no-dev --with "mypy>=2.4.1" --with av mypy
+
+  app:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: swift build
+      - name: test
+        run: swift test

@@ -1,0 +1,57 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For security problems do not use this form; see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The command or request that triggers it, as small as you can make it.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: silica version
+      description: Output of `silica version`, or the app version.
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Mac model, RAM and macOS version
+      placeholder: MacBook Pro M2 Max, 64 GB, macOS 14.6
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Folder or repository name, and quantization.
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you run silica
+      options:
+        - Silica.app from Releases
+        - Built from source
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant gateway or engine log lines. Remove tokens and private paths.
+      render: text
