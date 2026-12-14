@@ -52,6 +52,13 @@ rm -f "$ZIP" "$DMG"
 BUNDLE_ARGS=()
 [ "$WITH_ENGINE" = 1 ] || BUNDLE_ARGS+=(--no-engine)
 "$ROOT/scripts/bundle.sh" ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"} "$OUT"
+# A release must not carry a development build of the gateway.
+BUNDLED_GATEWAY="$APP/Contents/Resources/silica"
+if [ -x "$BUNDLED_GATEWAY" ]; then
+    GATEWAY_VERSION="$("$BUNDLED_GATEWAY" version)"
+    [ "$GATEWAY_VERSION" = "$SILICA_VERSION" ] \
+        || fail "the gateway in the app reports version \"$GATEWAY_VERSION\", not $SILICA_VERSION (build it with: make -C gateway build VERSION=$SILICA_VERSION)"
+fi
 
 echo "Notarising the app..."
 ditto -c -k --keepParent "$APP" "$ZIP"

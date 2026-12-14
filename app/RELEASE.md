@@ -85,7 +85,7 @@ SILICA_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" SILICA_NOTARY_PRO
 Build, sign, notarise, staple, package (prints two `status: Accepted`, `The staple and validate action worked!` for the app and the disk image, `accepted source=Notarized Developer ID` from `spctl`, and finally `Release ready: .../build/release/Silica-<version>.dmg`; the build takes about 1.5 minutes, notarising and packaging a 0.9 GB app takes longer):
 
 ```
-SILICA_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" SILICA_NOTARY_PROFILE=silica-notary SILICA_GATEWAY_BINARY=/path/to/silica scripts/release.sh
+SILICA_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" SILICA_NOTARY_PROFILE=silica-notary SILICA_GATEWAY_BINARY=/path/to/silica scripts/release.sh   # gateway built with: make -C gateway build VERSION=<version>
 ```
 
 `scripts/release.sh --no-engine` releases the small app. Without the two variables, `scripts/bundle.sh` still builds an ad-hoc signed (hardened) `build/Silica.app` for local use; `scripts/bundle.sh --no-engine` builds the small one.
