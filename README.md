@@ -78,6 +78,14 @@ These are single-machine numbers, not a general claim. The harness, launch flags
 2. Drag Silica to Applications and open it. A menu-bar icon appears.
 3. Open the model catalog, pick a model and download it; the app starts the server and loads the model. The server address is shown in the app.
 
+The app is also a Homebrew cask:
+
+```sh
+brew install --cask vbcherepanov/tap/silica
+```
+
+Homebrew 7 and later refuses a cask from a third-party tap until you trust it. If the install stops with that message, run `brew trust --cask vbcherepanov/tap/silica` and repeat it.
+
 The app is arm64-only and carries its own Python runtime, so nothing else needs to be installed. GGUF chat models run through `llama-server` (`brew install llama.cpp`), and image generation needs the engine's `image` extra in a Python of your own; see [app/RELEASE.md](app/RELEASE.md) for exactly what is inside.
 
 ### Build from source
