@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Only for the ad-hoc signed local build of the app (no SILICA_SIGN_IDENTITY). Under the hardened runtime a process
+      may load only libraries that Apple or the same team signed; ad-hoc signatures have no team, so the interpreter
+      could not load libpython or any extension module. A Developer ID build signs every file of the runtime with one
+      identity and does not use this file.
+    -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      The app is not sandboxed, so the hardened runtime alone is enough for almost everything it does: outgoing
+      HTTP(S), a Unix-domain socket client, the login keychain (legacy file keychain items, no access group), and
+      spawning /bin/sh and the gateway. No JIT, no unsigned memory, no library-validation exception, no DYLD
+      variables: the app loads only its own system frameworks and Swift runtime.
+      The one entitlement is the microphone: under the hardened runtime, recording in Try (speech to text) is
+      refused without it. It does nothing until the user presses Record and allows access.
+    -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+</dict>
+</plist>

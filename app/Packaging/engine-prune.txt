@@ -1,0 +1,69 @@
+# What the built-in engine runtime leaves out. Read by scripts/engine-runtime.sh; every line must match something.
+#   dist NAME   distribution that is not installed at all (taken out of the locked requirements)
+#   path GLOB   files below site-packages that are deleted after the install
+#   keep GLOB   files that no path line may delete
+# Each group says why it is safe. The evidence is a static import scan of site-packages plus a run-time trace
+# (python -X importtime and an audit hook on open/import) of one request per kind: chat, vision, text to speech,
+# speech to text, embeddings, rerank. None of the dropped modules or data files was touched.
+
+# --- Japanese text processing for Kokoro voices (ja) ------------------------------------------------------------
+# Imported only by misaki.ja and misaki.cutlet, which mlx-audio loads for Kokoro voices that start with "j".
+# The engine hides those voices when pyopenjtalk is missing (tts_backends.KOKORO_LETTER_MODULES), so the model
+# lists no Japanese voice; asking for one gives "unknown voice", which the app explains as a missing language pack.
+# pyopenjtalk and mojimoji have no wheel: they would be compiled on the build machine (cmake, a C++ compiler) and
+# embed its paths. unidic-lite alone is 254 MB.
+dist pyopenjtalk
+dist mojimoji
+dist fugashi
+dist jaconv
+dist unidic-lite
+
+# --- Chinese text processing for Kokoro voices (zh) -------------------------------------------------------------
+# Imported only by misaki.zh and misaki.transcription (and spacy.lang.zh, not used). The engine hides the "z" voices
+# when jieba is missing. pypinyin-dict is 109 MB of tables, jieba 42 MB.
+dist jieba
+dist cn2an
+dist pypinyin
+dist pypinyin-dict
+dist ordered-set
+
+# --- Training and data-set stacks -------------------------------------------------------------------------------
+# pandas and pyarrow are imported by `datasets`, which mlx-vlm, mlx-lm and mlx-audio import only in their training
+# and evaluation modules. The engine serves models; it never trains. dill, multiprocess and xxhash serve `datasets`.
+dist pandas
+dist pyarrow
+dist datasets
+dist dill
+dist multiprocess
+dist xxhash
+
+# --- Video and specialist vision models -------------------------------------------------------------------------
+# OpenCV is imported by mlx-vlm's video loader (the engine takes still images only) and by segmentation and
+# detection models (SAM, RF-DETR, Janus) that are not chat models. Such a model fails to load with
+# "No module named 'cv2'", which the app explains as a component the built-in runtime does not include.
+dist opencv-python
+
+# --- Voice activity detection of faster-whisper -----------------------------------------------------------------
+# onnxruntime runs the Silero VAD model that faster-whisper loads only for vad_filter=True; the engine never sets it.
+dist onnxruntime
+dist flatbuffers
+
+# --- Servers and downloaders of the libraries -------------------------------------------------------------------
+# mlx-vlm and mlx-audio ship their own HTTP servers (fastapi, starlette, uvicorn, websockets, python-multipart,
+# cryptography for the distributed mode); the engine speaks its own socket protocol. hf-xet only speeds up downloads
+# from the Hub; the engine reads local folders.
+dist fastapi
+dist starlette
+dist uvicorn
+dist python-multipart
+dist websockets
+dist cryptography
+dist hf-xet
+
+# --- Locale tables ----------------------------------------------------------------------------------------------
+# babel is imported by csvw (a phonemizer dependency) and never asked for a locale; keep the root and English tables.
+path babel/locale-data/*.dat
+keep babel/locale-data/root.dat
+keep babel/locale-data/likelySubtags.dat
+keep babel/locale-data/en.dat
+keep babel/locale-data/en_*.dat

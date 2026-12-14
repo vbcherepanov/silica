@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "Silica подключается к серверу silica в вашей сети, когда чат или экраны управления используют не локальный адрес.";
+"NSMicrophoneUsageDescription" = "Silica записывает звук с микрофона только когда вы нажимаете «Записать» в разделе «Проба», речь в текст. Звук отправляется на ваш собственный сервер silica.";
+"NSRemovableVolumesUsageDescription" = "Silica читает файлы моделей из выбранных вами папок и передаёт их серверу silica, который сам запускает.";
+"NSNetworkVolumesUsageDescription" = "Silica читает файлы моделей из выбранных вами папок и передаёт их серверу silica, который сам запускает.";
+"NSDocumentsFolderUsageDescription" = "Silica читает файлы моделей из выбранных вами папок и передаёт их серверу silica, который сам запускает.";
+"NSDownloadsFolderUsageDescription" = "Silica читает файлы моделей из выбранных вами папок и передаёт их серверу silica, который сам запускает.";
+"NSDesktopFolderUsageDescription" = "Silica читает файлы моделей из выбранных вами папок и передаёт их серверу silica, который сам запускает.";

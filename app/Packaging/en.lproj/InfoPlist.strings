@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "Silica connects to the silica server on your network when chat or the admin screens use a non-local address.";
+"NSMicrophoneUsageDescription" = "Silica records from the microphone only when you press Record in Try, speech to text. The sound is sent to your own silica server.";
+"NSRemovableVolumesUsageDescription" = "Silica reads model files from the folders you choose, and passes them to the silica server it starts.";
+"NSNetworkVolumesUsageDescription" = "Silica reads model files from the folders you choose, and passes them to the silica server it starts.";
+"NSDocumentsFolderUsageDescription" = "Silica reads model files from the folders you choose, and passes them to the silica server it starts.";
+"NSDownloadsFolderUsageDescription" = "Silica reads model files from the folders you choose, and passes them to the silica server it starts.";
+"NSDesktopFolderUsageDescription" = "Silica reads model files from the folders you choose, and passes them to the silica server it starts.";

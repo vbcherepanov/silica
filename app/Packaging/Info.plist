@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
+    <key>CFBundleExecutable</key><string>SilicaApp</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleIdentifier</key><string>dev.silica.admin</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>Silica</string>
+    <key>CFBundleDisplayName</key><string>Silica</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Vitalii Cherepanov</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Silica connects to the silica server on your network when chat or the admin screens use a non-local address.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Silica reads model files from the folders you choose, and passes them to the silica server it starts.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Silica reads model files from the folders you choose, and passes them to the silica server it starts.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Silica reads model files from the folders you choose, and passes them to the silica server it starts.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Silica reads model files from the folders you choose, and passes them to the silica server it starts.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Silica reads model files from the folders you choose, and passes them to the silica server it starts.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Silica records from the microphone only when you press Record in Try, speech to text. The sound is sent to your own silica server.</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSSupportsAutomaticTermination</key><false/>
+    <key>NSSupportsSuddenTermination</key><false/>
+</dict>
+</plist>
