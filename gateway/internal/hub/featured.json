@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "models": [
+    {"repo": "mlx-community/Qwen3-0.6B-4bit", "kind": "chat", "note": "Smallest chat model, a quick first download"},
+    {"repo": "mlx-community/Qwen3-1.7B-4bit", "kind": "chat", "note": "Small chat model, 4-bit"},
+    {"repo": "mlx-community/Qwen3-8B-4bit", "kind": "chat", "note": "General-purpose 8B chat model, 4-bit"},
+    {"repo": "Qwen/Qwen3-8B-GGUF", "kind": "chat", "note": "Same model as GGUF, Q4_K_M quantization", "variant": "Q4_K_M"},
+    {"repo": "mlx-community/Qwen3-VL-4B-Instruct-4bit", "kind": "vision", "note": "Vision-language model: images in, text out"},
+    {"repo": "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ", "kind": "embedding", "note": "Text embeddings for search and RAG"},
+    {"repo": "kerncore/Qwen3-Reranker-0.6B-MLX-4bit", "kind": "rerank", "note": "Reranker for retrieval pipelines"},
+    {"repo": "mlx-community/whisper-large-v3-turbo", "kind": "asr", "note": "Whisper speech recognition, MLX"},
+    {"repo": "ggerganov/whisper.cpp", "kind": "asr", "note": "Whisper large-v3-turbo as a ggml file", "files": ["ggml-large-v3-turbo.bin"]},
+    {"repo": "mlx-community/parakeet-tdt-0.6b-v3", "kind": "asr", "note": "Parakeet speech recognition, multilingual"},
+    {"repo": "mlx-community/nemotron-3.5-asr-streaming-0.6b", "kind": "asr", "note": "Streaming speech recognition"},
+    {"repo": "Sagicc/faster-whisper-large-v3-sr", "kind": "asr", "note": "Whisper large-v3 tuned for Serbian, CTranslate2"},
+    {"repo": "mlx-community/Kokoro-82M-bf16", "kind": "tts", "note": "Compact text-to-speech with many voices"},
+    {"repo": "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit", "kind": "tts", "note": "Text-to-speech with custom voices"},
+    {"repo": "mlx-community/chatterbox-multilingual-v3", "kind": "tts", "note": "Multilingual speech with voice cloning"}
+  ]
+}

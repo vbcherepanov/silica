@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"ev\":\"step\",\"d\":[{\"c\":\"\xe8\\b\"}]}")
