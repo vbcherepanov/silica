@@ -1,0 +1,126 @@
+[project]
+name = "silica-engine"
+version = "0.1.0"
+description = "Silica inference engine: continuous batching, length lanes and a two-tier prefix cache on MLX"
+authors = [
+    { name = "Vitalii Cherepanov", email = "vbcherepanov@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "llguidance>=1.9",
+    "mlx-lm>=0.32.2",
+    "msgspec>=0.19",
+    "structlog>=25",
+]
+
+[project.optional-dependencies]
+# Heavy stacks stay out of the base install. Both resolve against the pinned mlx 0.32.5.
+# The upper bound is the last mlx-vlm series whose private internals were checked (see
+# `vision_backend.PATCHED_ATTRIBUTES`); raise it together with `MLX_VLM_MAX_EXCLUSIVE`.
+vision = ["mlx-vlm>=0.8.4,<0.9"]
+audio = [
+    "mlx-audio>=0.6.10",
+    # Kokoro text processing. misaki[en] is spelled out because its extra drags in
+    # spacy-curated-transformers and with it torch, which nothing here uses.
+    "misaki>=0.9.4",
+    "espeakng-loader>=0.2",
+    "num2words>=0.5",
+    "phonemizer-fork>=3.3",
+    "spacy>=3.8,<3.9",
+    # Kokoro Chinese and Japanese text processing (misaki's zh and ja extras, spelled out; the
+    # Japanese dictionary is unidic-lite, which ships its data, not the 500 MB unidic download).
+    "jieba>=0.42",
+    "cn2an>=0.5",
+    "ordered-set>=4.1",
+    "pypinyin>=0.50",
+    "pypinyin-dict>=0.8",
+    "fugashi>=1.3",
+    "jaconv>=0.4",
+    "mojimoji>=0.0.13",
+    "pyopenjtalk>=0.4",
+    "unidic-lite>=1.0.8",
+    # misaki would download this at first use; installing it keeps the engine offline-safe.
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+
+# whisper.cpp with Metal (ggml Whisper folders). Needs `audio` too, for decoding the upload.
+whispercpp = ["pywhispercpp>=1.5.1"]
+# CTranslate2 Whisper folders (faster-whisper), CPU. Needs `audio` too, for decoding.
+ctranslate2 = ["faster-whisper>=1.2.1"]
+# FLUX image generation. mflux requires torch and an older huggingface-hub, so this extra is
+# declared in conflict with every other one (see [tool.uv]) and is installed on its own.
+image = ["mflux>=0.24,<0.25"]
+# Everything except `image`: `uv sync --extra media`.
+media = ["silica-engine[vision,audio,whispercpp,ctranslate2,image]"]
+
+[tool.uv]
+# Apple Silicon only: mlx on Linux resolves to the CUDA builds, which pin other versions.
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.uv.sources]
+silica-engine = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.8.17,<0.9.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    # The modality stacks stay optional for a pip install, but every uv dev and test run keeps them.
+    "silica-engine[media]",
+    "httpx>=0.29.0",
+    "mypy>=2.4.1",
+    "openai>=3.66.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "jsonschema>=4.26",
+]
+
+[project.scripts]
+silica-engine = "silica_engine.cli:main"
+silica-jail = "silica_engine.jail:main"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PT", "RUF", "BLE", "PL", "N", "S", "T20"]
+ignore = ["PLR0913", "PLR2004", "S101", "S608", "S311", "N818"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR0915", "S603", "S607"]
+# Metal source lives in string literals; keep it close to the MLX kernels it mirrors.
+"src/silica_engine/fastpath/moe_fused.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = [
+    "mlx_lm.*",
+    "mlx.*",
+    "mlx_vlm.*",
+    "mlx_audio.*",
+    "PIL.*",
+    "_pywhispercpp",
+    "pywhispercpp.*",
+    "faster_whisper.*",
+    "mflux.*",
+]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["silica_engine.fastpath.*", "silica_engine.modalities.omni.*"]
+disallow_subclassing_any = false
+warn_return_any = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "model: needs a real MLX model (set SILICA_TEST_MODEL)",
+    "modal: needs a real non-text model folder and SILICA_TEST_MODAL=1",
+]

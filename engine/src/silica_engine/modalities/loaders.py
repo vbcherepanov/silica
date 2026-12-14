@@ -1,0 +1,445 @@
+"""Load the model of each kind into its handler. Optional libraries are imported here, lazily."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Final
+
+import mlx.core as mx
+from mlx.utils import tree_flatten
+
+from silica_engine import compute_dtype, loader
+from silica_engine.config import EngineConfig
+from silica_engine.memory import MIB, scratch_bytes
+from silica_engine.modalities.asr import AsrBackend
+from silica_engine.modalities.asr_families import AsrFamily, asr_family, whisper_cpp_weights
+from silica_engine.modalities.base import Handler
+from silica_engine.modalities.capabilities import (
+    tokens_per_image,
+    vision_batched,
+    vision_concurrency,
+)
+from silica_engine.modalities.kinds import Kind, UnsupportedModel, readme_languages
+from silica_engine.modalities.lm_pool import HALF_TWIN_MAX_BYTES
+from silica_engine.modalities.media import MediaDir
+from silica_engine.sampling import SamplerFactory, SamplingDefaults
+
+FALLBACK_MAX_MODEL_LEN: Final = 32768
+WEIGHT_SUFFIXES: Final = (".safetensors", ".gguf", ".bin")
+MAX_CPU_THREADS: Final = 8
+
+
+# Where the load went, in ms per stage (imports, weights, backend); one model per process, so
+# one module-level record, cleared by build_handler and reported in `ready`.
+LOAD_STAGES: dict[str, float] = {}
+
+
+@contextlib.contextmanager
+def stage(name: str) -> Iterator[None]:
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        LOAD_STAGES[name] = round(
+            LOAD_STAGES.get(name, 0.0) + (time.perf_counter() - started) * 1000.0, 1
+        )
+
+
+class MissingExtra(ImportError):
+    """An optional dependency group is not installed."""
+
+
+def _extra_hint(extra: str, exc: ImportError) -> MissingExtra:
+    return MissingExtra(
+        f"{exc}; this model kind needs the optional dependencies: "
+        f"pip install 'silica-engine[{extra}]'"
+    )
+
+
+def parameter_bytes(model: Any) -> int:
+    return int(
+        sum(v.nbytes for _, v in tree_flatten(model.parameters()) if isinstance(v, mx.array))
+    )
+
+
+def _read_config(model_dir: Path) -> dict[str, Any]:
+    raw = json.loads((model_dir / "config.json").read_text())
+    if not isinstance(raw, dict):
+        raise ValueError(f"{model_dir}/config.json is not a JSON object")
+    return raw
+
+
+def build_handler(cfg: EngineConfig, kind: Kind) -> Handler:
+    """Load the weights and wrap them. Runs under the engine's memory ceiling."""
+    LOAD_STAGES.clear()
+    with loader.loading(
+        loader.resolve_strategy(cfg.load_strategy, cfg.model, cfg.memory_limit_bytes)
+    ):
+        match kind:
+            case Kind.EMBEDDING:
+                return _embedding(cfg)
+            case Kind.RERANK:
+                return _rerank(cfg)
+            case Kind.VISION:
+                return _vision(cfg)
+            case Kind.ASR:
+                return _asr(cfg)
+            case Kind.TTS:
+                return _tts(cfg)
+            case Kind.IMAGE:
+                return _image(cfg)
+            case Kind.CHAT:
+                raise ValueError("chat models are served by the scheduler, not a modality handler")
+
+
+def _lm(cfg: EngineConfig) -> tuple[Any, Any, dict[str, Any]]:
+    with stage("imports"):
+        import mlx_lm  # noqa: PLC0415 - heavy import, only when a model is loaded
+    with stage("weights"):
+        model, tokenizer, config = mlx_lm.load(str(cfg.model), return_config=True)
+    return model, tokenizer, config
+
+
+# What the engine keeps free beyond the weights and its working space, so that an extra copy of
+# some weights cannot push the plan over its limit.
+SPARE_MARGIN_BYTES: Final = 64 * MIB
+
+
+def _spare_bytes(cfg: EngineConfig, model_bytes: int) -> int:
+    """Memory an extra copy of the weights may take without eating the engine's working space."""
+    limit = cfg.memory_limit_bytes
+    if limit is None:
+        return HALF_TWIN_MAX_BYTES
+    room = limit - model_bytes - scratch_bytes(limit) - SPARE_MARGIN_BYTES
+    return max(0, min(HALF_TWIN_MAX_BYTES, room))
+
+
+def _omni_embedding(cfg: EngineConfig) -> Handler:
+    from tokenizers import Tokenizer  # noqa: PLC0415 - heavy import, only when a model is loaded
+
+    from silica_engine.modalities.omni.handler import OmniEmbeddingHandler  # noqa: PLC0415
+    from silica_engine.modalities.omni.model import OmniModel  # noqa: PLC0415
+
+    weights = weights_bytes(cfg.model)
+    with stage("weights"):
+        model = OmniModel(cfg.model, spare_bytes=_spare_bytes(cfg, weights))
+    media_dir = cfg.modality.media_dir
+    return OmniEmbeddingHandler(
+        model=model,
+        tokenizer=Tokenizer.from_file(str(cfg.model / "tokenizer.json")),
+        media=MediaDir(media_dir) if media_dir is not None else None,
+        options=cfg.modality,
+        model_bytes=weights,
+    )
+
+
+def _embedding(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.embedding import EmbeddingHandler  # noqa: PLC0415
+    from silica_engine.modalities.omni.config import is_omni_config  # noqa: PLC0415
+
+    if is_omni_config(_read_config(cfg.model)):
+        return _omni_embedding(cfg)
+    model, tokenizer, config = _lm(cfg)
+    handler = EmbeddingHandler(
+        model=model,
+        tokenizer=tokenizer,
+        eos_id=_pooling_token(config, tokenizer),
+        hidden_size=int(config["hidden_size"]),
+        model_bytes=parameter_bytes(model),
+        spare_bytes=_spare_bytes(cfg, parameter_bytes(model)),
+        options=cfg.modality,
+        vocab_size=len(tokenizer),
+    )
+    return handler
+
+
+def _pooling_token(config: dict[str, Any], tokenizer: Any) -> int:
+    """The token whose hidden state is the embedding.
+
+    It is the end-of-text token the tokenizer appends, which the model config names as
+    `eos_token_id`; the tokenizer's own `eos_token` can be a different one (<|im_end|>).
+    """
+    raw = config.get("eos_token_id", tokenizer.eos_token_id)
+    token = raw[0] if isinstance(raw, list) and raw else raw
+    if not isinstance(token, int):
+        raise ValueError("the model config names no end-of-text token to pool on")
+    return token
+
+
+def _rerank(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.rerank import RerankHandler  # noqa: PLC0415
+
+    model, tokenizer, _ = _lm(cfg)
+    handler = RerankHandler(
+        model=model,
+        tokenizer=tokenizer,
+        model_bytes=parameter_bytes(model),
+        spare_bytes=_spare_bytes(cfg, parameter_bytes(model)),
+        options=cfg.modality,
+        vocab_size=len(tokenizer),
+    )
+    return handler
+
+
+def _vision(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.probe import kv_bytes_per_token  # noqa: PLC0415
+    from silica_engine.modalities.vision import VisionHandler, build_text_side  # noqa: PLC0415
+    from silica_engine.modalities.vision_backend import MlxVlmBackend  # noqa: PLC0415
+
+    try:
+        with stage("imports"):
+            from mlx_vlm import load as load_vlm  # noqa: PLC0415
+            from mlx_vlm import stream_generate  # noqa: PLC0415
+    except ImportError as exc:
+        raise _extra_hint("vision", exc) from exc
+    with stage("weights"):
+        model, processor = load_vlm(str(cfg.model))
+    compute_dtype.apply(model, cfg.modality.vision_dtype, "vision")
+    config = _read_config(cfg.model)
+    text_config = config.get("text_config", config)
+    tokenizer: Any = getattr(processor, "tokenizer", processor)
+    model_type = str(config.get("model_type", ""))
+    batched = vision_batched(cfg.modality, model_type)
+    try:
+        kv_bytes = kv_bytes_per_token(text_config)
+    except (KeyError, ValueError):
+        kv_bytes = 0
+    return VisionHandler(
+        model=model,
+        processor=processor,
+        text=build_text_side(
+            cfg.model, processor, int(text_config.get("vocab_size", len(tokenizer)))
+        ),
+        stream_generate=stream_generate,
+        batch=MlxVlmBackend(
+            model,
+            processor,
+            image_cache_bytes=cfg.modality.vision_image_cache_bytes,
+            prefill_rows=cfg.modality.vision_prefill_rows,
+        )
+        if batched
+        else None,
+        concurrency=vision_concurrency(cfg.modality, model_type),
+        kv_bytes_per_token=kv_bytes,
+        samplers=SamplerFactory(SamplingDefaults.from_model(cfg.model), len(tokenizer)),
+        media=MediaDir(_media_dir(cfg)),
+        options=cfg.modality,
+        model_bytes=parameter_bytes(model),
+        max_model_len=cfg.max_model_len
+        or int(text_config.get("max_position_embeddings", FALLBACK_MAX_MODEL_LEN)),
+        tokens_per_image=tokens_per_image(config.get("vision_config", {}), cfg.modality),
+        default_template_kwargs=cfg.chat_template_kwargs,
+    )
+
+
+def _asr(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.asr import AsrHandler  # noqa: PLC0415
+
+    config = _read_config(cfg.model) if (cfg.model / "config.json").is_file() else {}
+    family = asr_family(cfg.model, config)
+    if family is None:
+        raise UnsupportedModel(
+            f"{cfg.model} is not a speech model the engine can run (Parakeet, Nemotron, "
+            "Whisper in MLX, ggml or CTranslate2 format)"
+        )
+    backend = _asr_backend(cfg, family, config)
+    handler = AsrHandler(
+        backend=backend,
+        media=MediaDir(_media_dir(cfg)),
+        options=cfg.modality,
+        model_bytes=weights_bytes(cfg.model),
+    )
+    return handler
+
+
+def weights_bytes(model_dir: Path) -> int:
+    return sum(
+        p.stat().st_size
+        for p in model_dir.rglob("*")
+        if p.suffix in WEIGHT_SUFFIXES and p.is_file()
+    )
+
+
+def _asr_backend(cfg: EngineConfig, family: AsrFamily, config: dict[str, Any]) -> AsrBackend:
+    from silica_engine.modalities import asr_backends  # noqa: PLC0415
+
+    match family:
+        case AsrFamily.PARAKEET:
+            model = _load_stt(cfg)
+            return asr_backends.ParakeetBackend(model, readme_languages(cfg.model))
+        case AsrFamily.NEMOTRON:
+            model = _load_stt(cfg)
+            keys = asr_backends.nemotron_prompt_keys(config)
+            return asr_backends.NemotronBackend(
+                model, keys, str(config.get("default_language", "auto"))
+            )
+        case AsrFamily.WHISPER_MLX:
+            return asr_backends.MlxWhisperBackend(_load_stt(cfg))
+        case AsrFamily.WHISPER_CPP:
+            return _whisper_cpp(cfg)
+        case AsrFamily.CTRANSLATE2:
+            return _faster_whisper(cfg)
+
+
+def _load_stt(cfg: EngineConfig) -> Any:
+    try:
+        with stage("imports"):
+            from mlx_audio.stt.utils import load as load_stt  # noqa: PLC0415
+    except ImportError as exc:
+        raise _extra_hint("audio", exc) from exc
+    with stage("weights"):
+        return load_stt(str(cfg.model))
+
+
+def _threads() -> int:
+    return max(1, min(MAX_CPU_THREADS, os.cpu_count() or 1))
+
+
+def _whisper_cpp(cfg: EngineConfig) -> AsrBackend:
+    from silica_engine.modalities import asr_backends  # noqa: PLC0415
+
+    try:
+        with stage("imports"):
+            import _pywhispercpp as native  # noqa: PLC0415
+            from pywhispercpp.model import Model  # noqa: PLC0415
+    except ImportError as exc:
+        raise _extra_hint("whispercpp", exc) from exc
+    weights = whisper_cpp_weights(cfg.model)
+    if weights is None:
+        raise UnsupportedModel(f"{cfg.model} holds no ggml-*.bin model file")
+    with stage("weights"):
+        model = Model(
+            str(weights),
+            n_threads=_threads(),
+            redirect_whispercpp_logs_to=None,
+            context_params={"use_gpu": True},
+            print_progress=False,
+            print_realtime=False,
+            print_timestamps=False,
+            no_context=True,
+        )
+
+    def language_of(handle: Any) -> str:
+        return str(native.whisper_lang_str(native.whisper_full_lang_id(handle._ctx)))
+
+    return asr_backends.WhisperCppBackend(model, language_of)
+
+
+def _faster_whisper(cfg: EngineConfig) -> AsrBackend:
+    from silica_engine.modalities import asr_backends  # noqa: PLC0415
+
+    try:
+        with stage("imports"):
+            from faster_whisper import WhisperModel  # noqa: PLC0415
+    except ImportError as exc:
+        raise _extra_hint("ctranslate2", exc) from exc
+    with stage("weights"):
+        model = WhisperModel(
+            str(cfg.model),
+            device="cpu",
+            compute_type=asr_backends.CT2_COMPUTE_TYPE,
+            cpu_threads=_threads(),
+        )
+    return asr_backends.FasterWhisperBackend(model)
+
+
+def _prebuild_kokoro_g2p() -> None:
+    from silica_engine.modalities.tts_backends import prebuild_g2p  # noqa: PLC0415
+
+    with stage("g2p_background"):
+        try:
+            prebuild_g2p("a")
+        except ImportError:
+            return
+
+
+def _tts(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.tts import TtsBackend, TtsHandler  # noqa: PLC0415
+    from silica_engine.modalities.tts_backends import (  # noqa: PLC0415
+        ChatterboxBackend,
+        KokoroBackend,
+        KugelAudioBackend,
+        Qwen3TtsBackend,
+    )
+
+    try:
+        with stage("imports"):
+            from mlx_audio.tts.utils import load_model as load_tts  # noqa: PLC0415
+    except ImportError as exc:
+        raise _extra_hint("audio", exc) from exc
+    config = _read_config(cfg.model)
+    if {"istftnet", "plbert"} <= config.keys():
+        # Kokoro's text front end does not need the weights: build it while they are read.
+        threading.Thread(target=_prebuild_kokoro_g2p, name="kokoro-g2p", daemon=True).start()
+    try:
+        with stage("weights"):
+            model = load_tts(cfg.model)
+    except ImportError as exc:
+        raise _extra_hint("audio", exc) from exc
+    backend: TtsBackend
+    model_type = config.get("model_type")
+    if {"istftnet", "plbert"} <= config.keys():
+        backend = KokoroBackend(model, cfg.model / "voices")
+    elif model_type == "qwen3_tts":
+        backend = Qwen3TtsBackend(model, str(config.get("tts_model_type", "")))
+    elif model_type == "chatterbox":
+        backend = ChatterboxBackend(model)
+    elif model_type == "kugelaudio":
+        backend = KugelAudioBackend(model)
+    else:
+        raise UnsupportedModel(
+            f"{cfg.model} is not a Kokoro, Qwen3-TTS, Chatterbox or KugelAudio model; no other "
+            "text-to-speech model has been validated"
+        )
+    handler = TtsHandler(
+        backend=backend,
+        media=MediaDir(_media_dir(cfg)),
+        options=cfg.modality,
+        model_bytes=parameter_bytes(model),
+    )
+    return handler
+
+
+def _image(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.image import ImageHandler  # noqa: PLC0415
+    from silica_engine.modalities.image_backends import (  # noqa: PLC0415
+        MfluxBackend,
+        flux_variant,
+        is_flux_folder,
+    )
+
+    if not is_flux_folder(cfg.model):
+        raise UnsupportedModel(
+            f"{cfg.model} is not a FLUX folder in the mflux layout (transformer, text_encoder, "
+            "text_encoder_2, vae, tokenizer, tokenizer_2); no other image model is wired in"
+        )
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    try:
+        with stage("imports"):
+            from mflux.models.common.config.model_config import ModelConfig  # noqa: PLC0415
+            from mflux.models.flux.variants.txt2img.flux import Flux1  # noqa: PLC0415
+    except ImportError as exc:
+        raise _extra_hint("image", exc) from exc
+    variant = flux_variant(cfg.model)
+    config = ModelConfig.schnell() if variant == "schnell" else ModelConfig.dev()
+    with stage("weights"):
+        model = Flux1(model_path=str(cfg.model), model_config=config)
+    handler = ImageHandler(
+        backend=MfluxBackend(model, variant),
+        media=MediaDir(_media_dir(cfg)),
+        options=cfg.modality,
+        model_bytes=weights_bytes(cfg.model),
+    )
+    return handler
+
+
+def _media_dir(cfg: EngineConfig) -> Path:
+    if cfg.modality.media_dir is None:
+        raise ValueError(f"--media-dir is required for kind {cfg.modality.kind}")
+    return cfg.modality.media_dir
