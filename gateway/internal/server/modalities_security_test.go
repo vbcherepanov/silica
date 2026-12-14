@@ -195,13 +195,16 @@ func TestMediaDirectoryLifecycleAndCap(t *testing.T) {
 		waitFor(t, "the media directory to be removed", func() bool { _, err := statDir(dir); return err != nil })
 	})
 	t.Run("a full media directory is a retryable 503 and leaves nothing", func(t *testing.T) {
-		e := newModalEnv(t, nil, nil, 150)
-		body, ctype := multipartBody(t, "a.wav", wavBytes(180), formField{"model", "asr"})
+		// One image fits and two do not, whatever size this Go version's PNG encoder produces.
+		picture := pngBytes(t, 10, 10)
+		limit := len(picture) * 3 / 2
+		e := newModalEnv(t, nil, nil, int64(limit))
+		body, ctype := multipartBody(t, "a.wav", wavBytes(limit+30), formField{"model", "asr"})
 		resp, out := e.transcribe(body, ctype)
 		if resp.StatusCode != 413 && resp.StatusCode != 503 {
 			t.Fatalf("%d %s", resp.StatusCode, out)
 		}
-		img := dataURL("image/png", pngBytes(t, 10, 10))
+		img := dataURL("image/png", picture)
 		resp, out = e.post("/v1/chat/completions", visionBody("vis", img, img))
 		if resp.StatusCode != 503 || errCode(t, out) != "media_storage_full" || resp.Header.Get("Retry-After") == "" {
 			t.Fatalf("%d %s %v", resp.StatusCode, out, resp.Header)

@@ -62,7 +62,8 @@ jobs:
         run: uv run --frozen --no-dev --with "mypy>=2.4.1" --with av mypy
 
   app:
-    runs-on: macos-15
+    # SwiftPM compiles the string catalog only from Xcode 27 on; older toolchains copy it and the app has no translations.
+    runs-on: xcode-27
     defaults:
       run:
         working-directory: app

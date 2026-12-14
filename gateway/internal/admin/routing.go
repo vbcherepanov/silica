@@ -141,7 +141,7 @@ func bodyError(err error, raw []byte, t reflect.Type) error {
 	var typeErr *json.UnmarshalTypeError
 	switch {
 	case errors.As(err, &typeErr):
-		return &routing.ValidationError{Fields: []routing.FieldError{{Path: typeErr.Field, Message: "expected " + typeErr.Type.String() + ", got " + typeErr.Value}}}
+		return &routing.ValidationError{Fields: []routing.FieldError{{Path: jsonPath(typeErr.Field, t), Message: "expected " + typeErr.Type.String() + ", got " + typeErr.Value}}}
 	case strings.HasPrefix(err.Error(), unknownPre):
 		if fields := unknownFields(raw, t, ""); len(fields) > 0 {
 			return &routing.ValidationError{Fields: fields}
@@ -150,6 +150,31 @@ func bodyError(err error, raw []byte, t reflect.Type) error {
 		return &routing.ValidationError{Fields: []routing.FieldError{{Path: name, Message: "unknown field"}}}
 	}
 	return &routing.ValidationError{Fields: []routing.FieldError{{Path: "", Message: "invalid JSON body: " + err.Error()}}}
+}
+
+// jsonPath is the JSON path of the field a decode error names. Go before 1.27 puts the names of embedded structs
+// into that field, which no client ever sent.
+func jsonPath(field string, t reflect.Type) string {
+	var out []string
+	for seg := range strings.SplitSeq(field, ".") {
+		for t != nil && (t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice) {
+			t = t.Elem()
+		}
+		if t == nil || t.Kind() != reflect.Struct {
+			out, t = append(out, seg), nil
+			continue
+		}
+		if ft, ok := jsonFields(t)[seg]; ok {
+			out, t = append(out, seg), ft
+			continue
+		}
+		if f, ok := t.FieldByName(seg); ok && f.Anonymous {
+			t = f.Type
+			continue
+		}
+		out, t = append(out, seg), nil
+	}
+	return strings.Join(out, ".")
 }
 
 // unknownFields lists the JSON keys of raw that have no field in t, with their full paths.

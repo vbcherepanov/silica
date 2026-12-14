@@ -35,7 +35,7 @@ func stateArgs(t *testing.T) (dir string, serveArgs []string) {
 	if err := os.MkdirAll(filepath.Join(dir, "models"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return dir, []string{"--admin-socket", filepath.Join(dir, "admin.sock"), "--cache-dir", filepath.Join(dir, "cache"), "--memory-limit", "8GiB", "--models-dir", filepath.Join(dir, "models")}
+	return dir, []string{"--admin-socket", filepath.Join(dir, "admin.sock"), "--cache-dir", filepath.Join(dir, "cache"), "--memory-limit", "1GiB", "--models-dir", filepath.Join(dir, "models")}
 }
 
 func TestServeRefusesEveryIncompleteNetworkSetup(t *testing.T) {

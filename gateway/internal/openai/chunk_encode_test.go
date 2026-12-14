@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func marshalChunk(t *testing.T, id string, created int64, model string, index int, reasoning bool, text string) string {
@@ -19,7 +20,27 @@ func marshalChunk(t *testing.T, id string, created int64, model string, index in
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	return rawReplacement(string(b))
+}
+
+// rawReplacement writes the escape \ufffd as the character itself. encoding/json before Go 1.27 escapes the
+// replacement character it puts in place of invalid UTF-8; later versions and the encoder write it raw.
+func rawReplacement(s string) string {
+	const escape = `\ufffd`
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch {
+		case strings.HasPrefix(s[i:], escape):
+			b.WriteRune(utf8.RuneError)
+			i += len(escape) - 1
+		case s[i] == '\\' && i+1 < len(s):
+			b.WriteString(s[i : i+2])
+			i++
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
 }
 
 func TestChunkEncoderMatchesEncodingJSON(t *testing.T) {
