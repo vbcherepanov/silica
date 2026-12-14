@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[oc]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+wheels/
+
+# Go build outputs
+gateway/bin/
+gateway/cmd/silica/silica
+*.test
+coverage.txt
+
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+
+# App bundles and release artifacts
+app/build/
+*.app/
+*.dmg
+*.pkg
+*.zip
+
+# Node
+node_modules/
+
+# Model weights and local state
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.onnx
+*.sock
+*.log
+
+# Secrets and signing material
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.p8
+*.cer
+*.mobileprovision
+*.keychain*
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
