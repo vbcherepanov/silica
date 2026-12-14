@@ -181,9 +181,28 @@ import Testing
         }
     }
 
+    @Test func aFreshInstallStartsInEnglishWhateverTheSystemLanguageIs() {
+        withTemporaryDefaults { defaults in
+            defer { Loc.override = nil }
+            #expect(Loc.restore(from: defaults) == .en && Loc.override == "en")
+        }
+    }
+
+    @Test func everyLanguageChoiceIsASupportedLanguageWithItsOwnStrings() {
+        let codes = LanguageChoice.allCases.compactMap(\.code)
+        #expect(codes.sorted() == Loc.supported.sorted())
+        for code in codes {
+            Loc.$scopedLanguage.withValue(code) {
+                #expect(Loc.language == code)
+                #expect(Loc.bundle.bundlePath.hasSuffix("\(code).lproj"), "no compiled strings for \(code)")
+                #expect(Loc.locale.identifier.hasPrefix(code.prefix(2)))
+            }
+        }
+    }
+
     @Test func unknownLanguageCodesAreIgnored() {
         defer { Loc.override = nil }
-        Loc.override = "de"
+        Loc.override = "tlh"
         #expect(Loc.override == nil)
     }
 

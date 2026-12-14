@@ -1,9 +1,14 @@
 import Foundation
 
-/// Language handling. The catalog lives in the SilicaKit bundle; the language follows the system unless the
-/// user picked one in Settings.
+/// Language handling. The catalog lives in the SilicaKit bundle; the app starts in English and the user picks
+/// another language, or the system one, in Settings.
 public enum Loc {
-    public static let supported = ["en", "ru"]
+    public static let supported = ["en", "ru", "de", "es", "fr", "ja", "pt-BR", "zh-Hans"]
+    /// Region per language, so numbers and dates use the conventions of the app language, not of the system region.
+    private static let regions = [
+        "en": "en_US", "ru": "ru_RU", "de": "de_DE", "es": "es_ES", "fr": "fr_FR", "ja": "ja_JP", "pt-BR": "pt_BR",
+        "zh-Hans": "zh_Hans_CN",
+    ]
     /// Stored choice; nil follows the system.
     nonisolated(unsafe) private static var chosen: String?
     private static let lock = NSLock()
@@ -15,9 +20,9 @@ public enum Loc {
 
     private static let defaultsKey = "app.language"
 
-    /// Reads the saved choice ("system" or a language code) at launch.
+    /// Reads the saved choice ("system" or a language code) at launch; English until the user chooses.
     public static func restore(from defaults: UserDefaults = .standard) -> LanguageChoice {
-        let choice = defaults.string(forKey: defaultsKey).flatMap(LanguageChoice.init(rawValue:)) ?? .system
+        let choice = defaults.string(forKey: defaultsKey).flatMap(LanguageChoice.init(rawValue:)) ?? .en
         override = choice.code
         return choice
     }
@@ -45,7 +50,7 @@ public enum Loc {
     }
 
     /// With a region, so number fields use the decimal separator of the app language, not of the system region.
-    public static var locale: Locale { Locale(identifier: language == "ru" ? "ru_RU" : "en_US") }
+    public static var locale: Locale { Locale(identifier: regions[language] ?? "en_US") }
 
     static var bundle: Bundle {
         guard let path = Bundle.module.path(forResource: language, ofType: "lproj"),
@@ -77,7 +82,9 @@ public enum Loc {
 }
 
 public enum LanguageChoice: String, CaseIterable, Identifiable, Sendable {
-    case system, en, ru
+    case system, en, ru, de, es, fr, ja
+    case ptBR = "pt-BR"
+    case zhHans = "zh-Hans"
 
     public var id: String { rawValue }
 
@@ -90,6 +97,12 @@ public enum LanguageChoice: String, CaseIterable, Identifiable, Sendable {
         case .system: Loc.tr("System language")
         case .en: "English"
         case .ru: "Русский"
+        case .de: "Deutsch"
+        case .es: "Español"
+        case .fr: "Français"
+        case .ja: "日本語"
+        case .ptBR: "Português (Brasil)"
+        case .zhHans: "简体中文"
         }
     }
 }

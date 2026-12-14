@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "当聊天或管理屏幕使用非本地地址时，Silica 会连接到你网络中的 silica 服务器。";
+"NSMicrophoneUsageDescription" = "只有当你在“试用”的语音转文本中点击“录制”时，Silica 才会使用麦克风录音。音频会发送到你自己的 silica 服务器。";
+"NSRemovableVolumesUsageDescription" = "Silica 会读取你所选文件夹中的模型文件，并将其传递给它运行的 silica 服务器。";
+"NSNetworkVolumesUsageDescription" = "Silica 会读取你所选文件夹中的模型文件，并将其传递给它运行的 silica 服务器。";
+"NSDocumentsFolderUsageDescription" = "Silica 会读取你所选文件夹中的模型文件，并将其传递给它运行的 silica 服务器。";
+"NSDownloadsFolderUsageDescription" = "Silica 会读取你所选文件夹中的模型文件，并将其传递给它运行的 silica 服务器。";
+"NSDesktopFolderUsageDescription" = "Silica 会读取你所选文件夹中的模型文件，并将其传递给它运行的 silica 服务器。";

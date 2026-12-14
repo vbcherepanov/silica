@@ -2,7 +2,7 @@ import Foundation
 
 /// Number and time formatting of the web panel (`panel/src/utils/format.ts`), in the app language.
 public enum Fmt {
-    private static var locale: Locale { Locale(identifier: Loc.language == "ru" ? "ru_RU" : "en_US") }
+    private static var locale: Locale { Loc.locale }
     private static let kib = 1024.0
     private static let mib = kib * 1024
     private static let gib = mib * 1024

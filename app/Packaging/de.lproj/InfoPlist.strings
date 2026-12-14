@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "Silica verbindet sich mit einem silica-Server in deinem Netzwerk, wenn der Chat oder die Verwaltungsbereiche eine nicht lokale Adresse verwenden.";
+"NSMicrophoneUsageDescription" = "Silica nimmt nur dann über das Mikrofon auf, wenn du unter „Ausprobieren“ bei „Sprache zu Text“ auf „Aufnehmen“ drückst. Das Audio wird an deinen eigenen silica-Server gesendet.";
+"NSRemovableVolumesUsageDescription" = "Silica liest Modelldateien aus den Ordnern, die du auswählst, und gibt sie an den silica-Server weiter, den die App ausführt.";
+"NSNetworkVolumesUsageDescription" = "Silica liest Modelldateien aus den Ordnern, die du auswählst, und gibt sie an den silica-Server weiter, den die App ausführt.";
+"NSDocumentsFolderUsageDescription" = "Silica liest Modelldateien aus den Ordnern, die du auswählst, und gibt sie an den silica-Server weiter, den die App ausführt.";
+"NSDownloadsFolderUsageDescription" = "Silica liest Modelldateien aus den Ordnern, die du auswählst, und gibt sie an den silica-Server weiter, den die App ausführt.";
+"NSDesktopFolderUsageDescription" = "Silica liest Modelldateien aus den Ordnern, die du auswählst, und gibt sie an den silica-Server weiter, den die App ausführt.";

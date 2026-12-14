@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "Silica se connecte à un serveur silica de votre réseau lorsque le chat ou les écrans de gestion utilisent une adresse non locale.";
+"NSMicrophoneUsageDescription" = "Silica n’enregistre depuis le micro que lorsque vous cliquez sur Enregistrer dans Essai, Reconnaissance vocale. Le son est envoyé à votre propre serveur silica.";
+"NSRemovableVolumesUsageDescription" = "Silica lit les fichiers de modèles des dossiers que vous choisissez et les transmet au serveur silica qu’il exécute.";
+"NSNetworkVolumesUsageDescription" = "Silica lit les fichiers de modèles des dossiers que vous choisissez et les transmet au serveur silica qu’il exécute.";
+"NSDocumentsFolderUsageDescription" = "Silica lit les fichiers de modèles des dossiers que vous choisissez et les transmet au serveur silica qu’il exécute.";
+"NSDownloadsFolderUsageDescription" = "Silica lit les fichiers de modèles des dossiers que vous choisissez et les transmet au serveur silica qu’il exécute.";
+"NSDesktopFolderUsageDescription" = "Silica lit les fichiers de modèles des dossiers que vous choisissez et les transmet au serveur silica qu’il exécute.";

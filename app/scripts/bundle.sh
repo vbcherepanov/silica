@@ -110,15 +110,17 @@ BIN="$BIN_DIR/SilicaApp"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/SilicaApp"
-# Resource bundle of SilicaKit (string catalog compiled to en/ru .strings and .stringsdict).
+# Resource bundle of SilicaKit (string catalog compiled to one .strings and .stringsdict per language).
 KIT_BUNDLE="$BIN_DIR/Silica_SilicaKit.bundle"
+LANGUAGES="en ru de es fr ja pt-BR zh-Hans"
 test -d "$KIT_BUNDLE" || fail "missing $KIT_BUNDLE"
 cp -R "$KIT_BUNDLE" "$APP/Contents/Resources/"
 # SwiftUI looks literals up in the main bundle, so the same localisations are placed there too.
 for lproj in "$KIT_BUNDLE"/Contents/Resources/*.lproj; do
     cp -R "$lproj" "$APP/Contents/Resources/"
 done
-for lang in en ru; do
+for lang in $LANGUAGES; do
+    test -d "$APP/Contents/Resources/$lang.lproj" || fail "the string catalog was not compiled for $lang"
     cp "$ROOT/Packaging/$lang.lproj/InfoPlist.strings" "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
 done
 test -f "$ROOT/Packaging/AppIcon.icns" || fail "missing Packaging/AppIcon.icns (regenerate with: swift scripts/make-icon.swift)"
@@ -128,7 +130,7 @@ cp "$ROOT/Packaging/Info.plist" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $SILICA_BUILD" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
-for lang in en ru; do plutil -lint "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings" >/dev/null; done
+for lang in $LANGUAGES; do plutil -lint "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings" >/dev/null; done
 
 if [ -n "${SILICA_GATEWAY_BINARY:-}" ]; then
     cp "$SILICA_GATEWAY_BINARY" "$APP/Contents/Resources/silica"

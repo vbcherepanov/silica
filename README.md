@@ -38,7 +38,7 @@ If you are looking for a **vLLM alternative for Mac** or an **Ollama alternative
 - **Model hub**: `silica search` and `silica pull` for Hugging Face, with pause, resume and a fit check.
 - **Observability**: Prometheus metrics with vLLM-compatible names (`vllm:*`) plus `silica:*`.
 - **Security**: API tokens with scopes, loopback by default, TLS and a built-in local CA for network access, allow-lists, lockout.
-- **Native macOS app**: menu-bar control, model library and catalog, downloads, limits, routing rules, a Try window for testing models. Signed and notarized, with the Python runtime inside; no Python install needed.
+- **Native macOS app**: menu-bar control, model library and catalog, downloads, limits, routing rules, a Try window for testing models. Signed and notarized, with the Python runtime inside; no Python install needed. Interface in English, Russian, German, Spanish, French, Japanese, Brazilian Portuguese and Simplified Chinese.
 
 ## Benchmarks
 

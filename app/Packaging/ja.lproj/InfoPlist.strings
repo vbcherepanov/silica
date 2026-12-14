@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "チャットまたは管理画面でローカル以外のアドレスを使用する場合に、Silica はネットワーク上の silica サーバーに接続します。";
+"NSMicrophoneUsageDescription" = "Silica がマイクから録音するのは、「試す」の音声文字起こしで「録音」を押したときだけです。音声はお使いの silica サーバーにのみ送信されます。";
+"NSRemovableVolumesUsageDescription" = "Silica は、選択したフォルダからモデルファイルを読み取り、Silica が実行する silica サーバーに渡します。";
+"NSNetworkVolumesUsageDescription" = "Silica は、選択したフォルダからモデルファイルを読み取り、Silica が実行する silica サーバーに渡します。";
+"NSDocumentsFolderUsageDescription" = "Silica は、選択したフォルダからモデルファイルを読み取り、Silica が実行する silica サーバーに渡します。";
+"NSDownloadsFolderUsageDescription" = "Silica は、選択したフォルダからモデルファイルを読み取り、Silica が実行する silica サーバーに渡します。";
+"NSDesktopFolderUsageDescription" = "Silica は、選択したフォルダからモデルファイルを読み取り、Silica が実行する silica サーバーに渡します。";

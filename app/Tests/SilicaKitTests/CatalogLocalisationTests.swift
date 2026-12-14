@@ -10,37 +10,38 @@ private func catalogStrings() throws -> [String: Any] {
     return try #require(root["strings"] as? [String: Any])
 }
 
-/// Every text the catalog can show has a Russian version, and the Russian sentences are grammatical.
+/// The texts of one catalog entry in one language: the plain value, or every plural form.
+private func texts(_ entry: Any, _ language: String) -> [String] {
+    guard let unit = ((entry as? [String: Any])?["localizations"] as? [String: Any])?[language] as? [String: Any]
+    else { return [] }
+    if let value = (unit["stringUnit"] as? [String: Any])?["value"] as? String { return [value] }
+    let plural = (unit["variations"] as? [String: Any])?["plural"] as? [String: Any] ?? [:]
+    return plural.values.compactMap { (($0 as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String }
+}
+
+private let translatedLanguages = Loc.supported.filter { $0 != "en" }
+
+/// Every text the catalog can show exists in every language of the app, with the placeholders of the English text.
 @Suite struct CatalogLocalisationTests {
-    @Test func everyKeyOfTheCatalogHasARussianTranslation() throws {
+    @Test(arguments: translatedLanguages) func everyKeyOfTheCatalogIsTranslated(language: String) throws {
         let strings = try catalogStrings()
-        var untranslated: [String] = []
-        for (key, value) in strings {
-            let localizations = (value as? [String: Any])?["localizations"] as? [String: Any]
-            guard let ru = localizations?["ru"] as? [String: Any] else {
-                untranslated.append(key)
-                continue
-            }
-            let unit = (ru["stringUnit"] as? [String: Any])?["value"] as? String
-            let plural = (ru["variations"] as? [String: Any])?["plural"] as? [String: Any]
-            if (unit ?? "").isEmpty && (plural ?? [:]).isEmpty { untranslated.append(key) }
-        }
-        #expect(untranslated.sorted().isEmpty, "\(untranslated.sorted())")
+        let untranslated = strings.filter { key, entry in
+            let found = texts(entry, language)
+            return found.isEmpty || found.contains { $0.isEmpty && !key.isEmpty }
+        }.keys.sorted()
+        #expect(untranslated.isEmpty, "\(language): \(untranslated)")
     }
 
-    @Test func formatKeysKeepTheirPlaceholdersInRussian() throws {
+    @Test(arguments: translatedLanguages) func formatKeysKeepTheirPlaceholders(language: String) throws {
         let strings = try catalogStrings()
         let placeholder = try NSRegularExpression(pattern: "%(\\d+\\$)?(@|lld|d)")
-        for (key, value) in strings {
-            guard let unit = ((value as? [String: Any])?["localizations"] as? [String: Any])?["ru"] as? [String: Any],
-                let ru = (unit["stringUnit"] as? [String: Any])?["value"] as? String
-            else { continue }
-            func tokens(_ text: String) -> [String] {
-                placeholder.matches(in: text, range: NSRange(text.startIndex..., in: text)).map {
-                    String(text[Range($0.range, in: text) ?? text.startIndex..<text.startIndex])
-                }.sorted()
-            }
-            #expect(tokens(key) == tokens(ru), "\(key)")
+        func tokens(_ text: String) -> [String] {
+            placeholder.matches(in: text, range: NSRange(text.startIndex..., in: text)).map {
+                String(text[Range($0.range, in: text) ?? text.startIndex..<text.startIndex])
+            }.sorted()
+        }
+        for (key, entry) in strings {
+            for text in texts(entry, language) { #expect(tokens(key) == tokens(text), "\(language): \(key)") }
         }
     }
 }
@@ -69,13 +70,18 @@ private func catalogStrings() throws -> [String: Any] {
 
     @Test func errorsAreRussian() {
         #expect(HubError.gated.errorDescription?.hasPrefix("Модель закрыта") == true)
-        #expect(HubError.rateLimited(retryAfter: 45).errorDescription == "Hugging Face ограничивает число запросов. Повторите через 45 с.")
+        #expect(
+            HubError.rateLimited(retryAfter: 45).errorDescription
+                == "Hugging Face ограничивает число запросов. Повторите через 45 с.")
         #expect(HubError.unsupported.errorDescription?.contains("слишком старый") == true)
-        #expect(HubError.insufficientDisk(needBytes: 6 << 30, freeBytes: 2 << 30).errorDescription?.contains("ГиБ") == true)
+        #expect(
+            HubError.insufficientDisk(needBytes: 6 << 30, freeBytes: 2 << 30).errorDescription?.contains("ГиБ") == true)
     }
 
     @Test func gateReasonsAreRussian() {
-        let gate = DownloadGate(block: .downloadsOff, exceedsMemory: false, needBytes: nil, freeBytes: nil, fit: .unknown)
-        #expect(gate.reason(acknowledgedMemory: false) == "У сервера нет папки моделей. Выберите её в Настройки → Сервер.")
+        let gate = DownloadGate(
+            block: .downloadsOff, exceedsMemory: false, needBytes: nil, freeBytes: nil, fit: .unknown)
+        #expect(
+            gate.reason(acknowledgedMemory: false) == "У сервера нет папки моделей. Выберите её в Настройки → Сервер.")
     }
 }

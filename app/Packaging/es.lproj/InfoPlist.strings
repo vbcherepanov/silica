@@ -1,0 +1,7 @@
+"NSLocalNetworkUsageDescription" = "Silica se conecta a un servidor de silica de tu red cuando el chat o las pantallas de gestión usan una dirección no local.";
+"NSMicrophoneUsageDescription" = "Silica graba con el micrófono solo cuando pulsas Grabar en Probar, voz a texto. El audio se envía a tu propio servidor de silica.";
+"NSRemovableVolumesUsageDescription" = "Silica lee los archivos de modelos de las carpetas que elijas y se los pasa al servidor de silica que ejecuta.";
+"NSNetworkVolumesUsageDescription" = "Silica lee los archivos de modelos de las carpetas que elijas y se los pasa al servidor de silica que ejecuta.";
+"NSDocumentsFolderUsageDescription" = "Silica lee los archivos de modelos de las carpetas que elijas y se los pasa al servidor de silica que ejecuta.";
+"NSDownloadsFolderUsageDescription" = "Silica lee los archivos de modelos de las carpetas que elijas y se los pasa al servidor de silica que ejecuta.";
+"NSDesktopFolderUsageDescription" = "Silica lee los archivos de modelos de las carpetas que elijas y se los pasa al servidor de silica que ejecuta.";
