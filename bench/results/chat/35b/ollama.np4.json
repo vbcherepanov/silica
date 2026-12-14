@@ -1,0 +1,17 @@
+[
+ {
+  "server": "ollama",
+  "model": "qwen",
+  "kind": "plain",
+  "clients": 4,
+  "ok": 4,
+  "err": 0,
+  "wall_s": 9.23,
+  "tok_s": 111.0,
+  "ttft_p50_ms": 332,
+  "ttft_p95_ms": 334,
+  "prompt_tokens": 29,
+  "valid": 4,
+  "first_error": null
+ }
+]

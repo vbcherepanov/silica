@@ -1,0 +1,3 @@
+llamacpp plain       clients= 64 ok=  0 err= 64 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: {'code': 500, 'message': 'Compute error.', 'type': 'server_error'}
+pid=6574  phys_footprint: 54 GB  phys_footprint_peak: 54 GB 
+swap: total = 4096.00M  used = 2391.56M  free = 1704.44M  (encrypted)

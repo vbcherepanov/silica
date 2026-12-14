@@ -1,0 +1,9 @@
+ollama plain       clients=  1 ok=  1 err=  0 valid=  1 total=   40.1 tok/s  ttft p50=146 ms p95=146 ms  prompt=30
+ollama short       clients=  1 ok=  1 err=  0 valid=  1 total=   35.8 tok/s  ttft p50=132 ms p95=132 ms  prompt=30
+ollama json_schema clients=  1 ok=  1 err=  0 valid=  1 total=   34.8 tok/s  ttft p50=144 ms p95=144 ms  prompt=29
+ollama tool_call   clients=  1 ok=  1 err=  0 valid=  1 total=   38.7 tok/s  ttft p50=542 ms p95=542 ms  prompt=167
+ollama long_prompt clients=  1 ok=  1 err=  0 valid=  1 total=   11.7 tok/s  ttft p50=8286 ms p95=8286 ms  prompt=3520
+ollama multi_turn  clients=  1 ok=  1 err=  0 valid=  1 total=   18.7 tok/s  ttft p50=2384 ms p95=2384 ms  prompt=1070
+pid=10876  phys_footprint: 21 MB  phys_footprint_peak: 35 MB 
+pid=10926  phys_footprint: 2333 MB  phys_footprint_peak: 2333 MB 
+swap: total = 4096.00M  used = 2383.56M  free = 1712.44M  (encrypted)

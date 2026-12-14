@@ -1,0 +1,3 @@
+llamacpp plain       clients=  4 ok=  4 err=  0 valid=  4 total=  114.5 tok/s  ttft p50=374 ms p95=374 ms  prompt=27
+pid=46886  phys_footprint: 1267 MB  phys_footprint_peak: 1267 MB 
+swap: total = 4096.00M  used = 3186.50M  free = 909.50M  (encrypted)

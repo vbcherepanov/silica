@@ -1,0 +1,6 @@
+E.tts word: first-byte 0.045s RTF 0.033 (audio 1.4s)
+E.tts sentence: first-byte 0.123s RTF 0.026 (audio 4.8s)
+E.tts paragraph: first-byte 0.088s RTF 0.025 (audio 22.2s)
+pid=56676  phys_footprint: 11 MB  phys_footprint_peak: 12 MB 
+pid=56722  phys_footprint: 983 MB  phys_footprint_peak: 2885 MB 
+pid=56723  phys_footprint: 202 MB  phys_footprint_peak: 202 MB 

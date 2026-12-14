@@ -1,0 +1,50 @@
+[?2026h[?25l[1Ggathering model components ⠙ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠹ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠸ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠼ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠴ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠦ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠧ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠇ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠏ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠋ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠙ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠹ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠸ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠼ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠴ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠦ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠧ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠇ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠏ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠋ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠙ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠹ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠸ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components ⠼ [K[?25h[?2026l[?2026h[?25l[1Ggathering model components [K[?25h[?2026l[?2026h[?25l[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 1% ⠋ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 4% ⠙ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 5% ⠹ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 8% ⠸ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 11% ⠼ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 13% ⠴ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 16% ⠦ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 18% ⠧ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 20% ⠇ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 23% ⠏ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 26% ⠋ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 27% ⠙ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 30% ⠹ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 33% ⠸ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 35% ⠼ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 38% ⠴ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 41% ⠦ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 42% ⠧ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 45% ⠇ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 48% ⠏ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 50% ⠋ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 53% ⠙ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 56% ⠹ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 58% ⠸ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 61% ⠼ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 64% ⠴ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 65% ⠦ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 68% ⠧ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 71% ⠇ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 73% ⠏ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 76% ⠋ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 79% ⠙ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 81% ⠹ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 84% ⠸ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 87% ⠼ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 88% ⠴ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 91% ⠦ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 94% ⠧ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 96% ⠇ [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 100% [K[?25h[?2026l[?2026h[?25l[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 100% [K
+parsing GGUF ⠋ [K[?25h[?2026l[?2026h[?25l[A[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 100% [K
+parsing GGUF ⠙ [K[?25h[?2026l[?2026h[?25l[A[A[1Ggathering model components [K
+copying file sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 100% [K
+parsing GGUF [K
+using existing layer sha256:d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785 [K
+writing manifest [K
+success [K[?25h[?2026l

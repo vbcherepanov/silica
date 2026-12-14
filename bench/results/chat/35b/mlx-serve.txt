@@ -1,0 +1,28 @@
+mlx-serve plain       clients=  1 ok=  1 err=  0 valid=  1 total=   89.1 tok/s  ttft p50=95 ms p95=95 ms  prompt=30
+mlx-serve plain       clients=  2 ok=  2 err=  0 valid=  2 total=  101.2 tok/s  ttft p50=142 ms p95=196 ms  prompt=29
+mlx-serve plain       clients=  4 ok=  4 err=  0 valid=  4 total=  122.1 tok/s  ttft p50=248 ms p95=414 ms  prompt=29
+mlx-serve plain       clients=  8 ok=  8 err=  0 valid=  8 total=  158.4 tok/s  ttft p50=469 ms p95=920 ms  prompt=29
+mlx-serve plain       clients= 16 ok= 16 err=  0 valid= 16 total=  228.9 tok/s  ttft p50=991 ms p95=1938 ms  prompt=30
+mlx-serve plain       clients= 32 ok= 32 err=  0 valid= 32 total=  250.3 tok/s  ttft p50=2174 ms p95=4577 ms  prompt=30
+mlx-serve plain       clients= 64 ok= 64 err=  0 valid= 64 total=  149.4 tok/s  ttft p50=5392 ms p95=16464 ms  prompt=30
+mlx-serve plain       clients=128 ok=128 err=  0 valid=128 total=  113.3 tok/s  ttft p50=22476 ms p95=148655 ms  prompt=31
+mlx-serve short       clients=  1 ok=  1 err=  0 valid=  1 total=   54.3 tok/s  ttft p50=95 ms p95=95 ms  prompt=30
+mlx-serve short       clients=  8 ok=  8 err=  0 valid=  8 total=   58.8 tok/s  ttft p50=571 ms p95=1421 ms  prompt=30
+mlx-serve short       clients= 32 ok= 32 err=  0 valid= 32 total=   54.8 tok/s  ttft p50=4966 ms p95=11494 ms  prompt=32
+mlx-serve short       clients=128 ok=128 err=  0 valid=128 total=   58.8 tok/s  ttft p50=30035 ms p95=61371 ms  prompt=34
+mlx-serve long_prompt clients=  1 ok=  1 err=  0 valid=  1 total=   24.4 tok/s  ttft p50=3696 ms p95=3696 ms  prompt=3441
+mlx-serve long_prompt clients=  8 ok=  8 err=  0 valid=  8 total=   23.7 tok/s  ttft p50=21624 ms p95=39779 ms  prompt=3402
+mlx-serve long_prompt clients= 32 ok= 32 err=  0 valid= 32 total=   24.2 tok/s  ttft p50=83584 ms p95=153926 ms  prompt=3415
+mlx-serve multi_turn  clients=  1 ok=  1 err=  0 valid=  1 total=   34.9 tok/s  ttft p50=1405 ms p95=1405 ms  prompt=1054
+mlx-serve multi_turn  clients=  8 ok=  8 err=  0 valid=  8 total=   43.8 tok/s  ttft p50=6543 ms p95=11466 ms  prompt=1030
+mlx-serve multi_turn  clients= 32 ok= 32 err=  0 valid= 32 total=   48.2 tok/s  ttft p50=23829 ms p95=49490 ms  prompt=1033
+mlx-serve json_schema clients=  1 ok=  1 err=  0 valid=  1 total=   52.4 tok/s  ttft p50=104 ms p95=104 ms  prompt=99
+mlx-serve json_schema clients=  8 ok=  8 err=  0 valid=  8 total=   53.0 tok/s  ttft p50=561 ms p95=1177 ms  prompt=99
+mlx-serve json_schema clients= 32 ok= 32 err=  0 valid= 32 total=   50.9 tok/s  ttft p50=3438 ms p95=7631 ms  prompt=99
+mlx-serve json_schema clients=128 ok=128 err=  0 valid=128 total=   50.6 tok/s  ttft p50=18542 ms p95=36456 ms  prompt=99
+mlx-serve tool_call   clients=  1 ok=  1 err=  0 valid=  1 total=   60.4 tok/s  ttft p50=427 ms p95=427 ms  prompt=287
+mlx-serve tool_call   clients=  8 ok=  8 err=  0 valid=  8 total=   60.6 tok/s  ttft p50=3094 ms p95=3414 ms  prompt=287
+mlx-serve tool_call   clients= 32 ok= 32 err=  0 valid= 32 total=   62.4 tok/s  ttft p50=10331 ms p95=12415 ms  prompt=288
+mlx-serve tool_call   clients=128 ok=128 err=  0 valid=110 total=   59.6 tok/s  ttft p50=29620 ms p95=53293 ms  prompt=289
+pid=51070  phys_footprint: 25 GB  phys_footprint_peak: 38 GB 
+swap: total = 5120.00M  used = 3751.25M  free = 1368.75M  (encrypted)

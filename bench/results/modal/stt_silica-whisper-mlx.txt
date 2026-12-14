@@ -1,0 +1,7 @@
+D.stt 10s: cold 3.27s warm median 0.33s RTF 0.0331 WER 0.000
+D.stt 60s: cold 1.23s warm median 1.22s RTF 0.0203 WER 0.010
+D.stt 10min: cold 9.44s warm median 9.44s RTF 0.0157 WER 0.017
+pid=57042  phys_footprint: 67 MB  phys_footprint_peak: 72 MB 
+pid=57053  phys_footprint: 2009 MB  phys_footprint_peak: 3009 MB 
+pid=57057  phys_footprint: 10 MB  phys_footprint_peak: 10 MB 
+pid=57058  phys_footprint: 202 MB  phys_footprint_peak: 203 MB 

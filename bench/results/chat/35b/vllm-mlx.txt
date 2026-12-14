@@ -1,0 +1,15 @@
+vllm-mlx plain       clients=  1 ok=  1 err=  0 valid=  1 total=   59.8 tok/s  ttft p50=111 ms p95=111 ms  prompt=30
+vllm-mlx plain       clients=  2 ok=  2 err=  0 valid=  2 total=   89.5 tok/s  ttft p50=205 ms p95=205 ms  prompt=29
+vllm-mlx plain       clients=  4 ok=  4 err=  0 valid=  4 total=  124.7 tok/s  ttft p50=391 ms p95=391 ms  prompt=29
+vllm-mlx plain       clients=  8 ok=  8 err=  0 valid=  8 total=  175.8 tok/s  ttft p50=757 ms p95=758 ms  prompt=29
+vllm-mlx plain       clients= 16 ok= 16 err=  0 valid= 16 total=  197.6 tok/s  ttft p50=1651 ms p95=1652 ms  prompt=30
+vllm-mlx plain       clients= 32 ok= 32 err=  0 valid= 32 total=  202.4 tok/s  ttft p50=3776 ms p95=5063 ms  prompt=30
+vllm-mlx plain       clients= 64 ok= 64 err=  0 valid= 64 total=  229.1 tok/s  ttft p50=7399 ms p95=7404 ms  prompt=30
+vllm-mlx plain       clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: empty answer (no tokens or no usage)
+vllm-mlx short       clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx long_prompt clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx multi_turn  clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx json_schema clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx tool_call   clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+pid=49244 
+swap: total = 5120.00M  used = 3911.25M  free = 1208.75M  (encrypted)

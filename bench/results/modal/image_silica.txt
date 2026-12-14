@@ -1,0 +1,6 @@
+G.image 512x512: first 16.32s warm median 12.93s per image (n=3)
+G.image 1024x1024: first 51.06s warm median 51.26s per image (n=3)
+pid=57495  phys_footprint: 17 MB  phys_footprint_peak: 20 MB 
+pid=57564  phys_footprint: 10 GB  phys_footprint_peak: 20 GB 
+pid=57580  phys_footprint: 10 MB  phys_footprint_peak: 10 MB 
+pid=57579  phys_footprint: 202 MB  phys_footprint_peak: 202 MB 

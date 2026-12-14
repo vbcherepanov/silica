@@ -1,0 +1,6 @@
+llamacpp plain       clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: {'code': 500, 'message': 'Compute error.', 'type': 'server_error'}
+llamacpp short       clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: {'code': 500, 'message': 'Compute error.', 'type': 'server_error'}
+llamacpp json_schema clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: {'code': 500, 'message': 'Compute error.', 'type': 'server_error'}
+llamacpp tool_call   clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: {'code': 500, 'message': 'Compute error.', 'type': 'server_error'}
+pid=6948  phys_footprint: 108 GB  phys_footprint_peak: 108 GB 
+swap: total = 4096.00M  used = 2391.56M  free = 1704.44M  (encrypted)

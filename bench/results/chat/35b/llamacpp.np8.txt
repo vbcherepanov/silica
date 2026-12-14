@@ -1,0 +1,8 @@
+llamacpp plain       clients=  8 ok=  8 err=  0 valid=  8 total=  149.9 tok/s  ttft p50=513 ms p95=514 ms  prompt=27
+llamacpp short       clients=  8 ok=  8 err=  0 valid=  8 total=  126.2 tok/s  ttft p50=455 ms p95=456 ms  prompt=28
+llamacpp json_schema clients=  8 ok=  8 err=  0 valid=  8 total=  108.1 tok/s  ttft p50=598 ms p95=656 ms  prompt=27
+llamacpp tool_call   clients=  8 ok=  8 err=  0 valid=  2 total=   56.6 tok/s  ttft p50=2257 ms p95=2572 ms  prompt=285
+llamacpp long_prompt clients=  8 ok=  8 err=  0 valid=  8 total=   27.0 tok/s  ttft p50=27445 ms p95=30962 ms  prompt=3400
+llamacpp multi_turn  clients=  8 ok=  8 err=  0 valid=  8 total=   39.1 tok/s  ttft p50=11525 ms p95=11647 ms  prompt=1052
+pid=46975  phys_footprint: 11 GB  phys_footprint_peak: 11 GB 
+swap: total = 4096.00M  used = 3186.50M  free = 909.50M  (encrypted)

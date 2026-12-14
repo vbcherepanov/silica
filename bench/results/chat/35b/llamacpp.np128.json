@@ -1,0 +1,62 @@
+[
+ {
+  "server": "llamacpp",
+  "model": "qwen",
+  "kind": "plain",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 118.21,
+  "tok_s": 277.2,
+  "ttft_p50_ms": 9530,
+  "ttft_p95_ms": 9876,
+  "prompt_tokens": 29,
+  "valid": 128,
+  "first_error": null
+ },
+ {
+  "server": "llamacpp",
+  "model": "qwen",
+  "kind": "short",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 51.6,
+  "tok_s": 84.3,
+  "ttft_p50_ms": 41046,
+  "ttft_p95_ms": 41409,
+  "prompt_tokens": 32,
+  "valid": 128,
+  "first_error": null
+ },
+ {
+  "server": "llamacpp",
+  "model": "qwen",
+  "kind": "json_schema",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 59.85,
+  "tok_s": 69.9,
+  "ttft_p50_ms": 44684,
+  "ttft_p95_ms": 45975,
+  "prompt_tokens": 27,
+  "valid": 128,
+  "first_error": null
+ },
+ {
+  "server": "llamacpp",
+  "model": "qwen",
+  "kind": "tool_call",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 93.22,
+  "tok_s": 44.4,
+  "ttft_p50_ms": 47893,
+  "ttft_p95_ms": 70961,
+  "prompt_tokens": 287,
+  "valid": 4,
+  "first_error": null
+ }
+]

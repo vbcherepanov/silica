@@ -1,0 +1,62 @@
+[
+ {
+  "server": "ollama",
+  "model": "qwen",
+  "kind": "plain",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 448.23,
+  "tok_s": 73.1,
+  "ttft_p50_ms": 21939,
+  "ttft_p95_ms": 38806,
+  "prompt_tokens": 31,
+  "valid": 128,
+  "first_error": null
+ },
+ {
+  "server": "ollama",
+  "model": "qwen",
+  "kind": "short",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 118.21,
+  "tok_s": 38.9,
+  "ttft_p50_ms": 32691,
+  "ttft_p95_ms": 52378,
+  "prompt_tokens": 34,
+  "valid": 128,
+  "first_error": null
+ },
+ {
+  "server": "ollama",
+  "model": "qwen",
+  "kind": "json_schema",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 78.99,
+  "tok_s": 37.1,
+  "ttft_p50_ms": 28384,
+  "ttft_p95_ms": 45764,
+  "prompt_tokens": 29,
+  "valid": 128,
+  "first_error": null
+ },
+ {
+  "server": "ollama",
+  "model": "qwen",
+  "kind": "tool_call",
+  "clients": 128,
+  "ok": 128,
+  "err": 0,
+  "wall_s": 253.47,
+  "tok_s": 10.5,
+  "ttft_p50_ms": 228594,
+  "ttft_p95_ms": 253318,
+  "prompt_tokens": 169,
+  "valid": 128,
+  "first_error": null
+ }
+]

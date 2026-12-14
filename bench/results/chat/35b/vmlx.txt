@@ -1,0 +1,15 @@
+vmlx plain       clients=  1 ok=  1 err=  0 valid=  1 total=   75.8 tok/s  ttft p50=253 ms p95=253 ms  prompt=30
+vmlx plain       clients=  2 ok=  2 err=  0 valid=  2 total=   81.7 tok/s  ttft p50=289 ms p95=290 ms  prompt=29
+vmlx plain       clients=  4 ok=  4 err=  0 valid=  4 total=  120.6 tok/s  ttft p50=412 ms p95=412 ms  prompt=29
+vmlx plain       clients=  8 ok=  8 err=  0 valid=  8 total=  173.7 tok/s  ttft p50=654 ms p95=654 ms  prompt=29
+vmlx plain       clients= 16 ok= 16 err=  0 valid= 16 total=  217.2 tok/s  ttft p50=1177 ms p95=1178 ms  prompt=30
+vmlx plain       clients= 32 ok= 32 err=  0 valid= 32 total=  255.7 tok/s  ttft p50=2204 ms p95=2206 ms  prompt=30
+vmlx plain       clients= 64 ok= 64 err=  0 valid= 64 total=  244.8 tok/s  ttft p50=4470 ms p95=4475 ms  prompt=30
+vmlx plain       clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: empty answer (no tokens or no usage)
+vmlx short       clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vmlx long_prompt clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vmlx multi_turn  clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vmlx json_schema clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vmlx tool_call   clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+pid=49528 
+swap: total = 5120.00M  used = 3887.25M  free = 1232.75M  (encrypted)

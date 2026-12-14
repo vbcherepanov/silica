@@ -1,0 +1,9 @@
+F.vision 448px ttft: median 0.420s min 0.412 max 0.484 n=5
+F.vision 448px decode tok/s: median 105.121 min 95.084 max 105.605 n=5
+F.vision 1024px ttft: median 1.783s min 1.708 max 1.920 n=5
+F.vision 1024px decode tok/s: median 94.256 min 92.385 max 95.499 n=5
+F.vision 4 parallel 448px: ttft p50 1.23s wall 6.25s
+F.vision 4 parallel 1024px: ttft p50 5.95s wall 12.46s
+pid=55809  phys_footprint: 12 MB  phys_footprint_peak: 12 MB 
+pid=55820  phys_footprint: 5550 MB  phys_footprint_peak: 7229 MB 
+pid=55824  phys_footprint: 201 MB  phys_footprint_peak: 201 MB 

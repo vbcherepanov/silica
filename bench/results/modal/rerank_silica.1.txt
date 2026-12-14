@@ -1,0 +1,5 @@
+C.rerank 16 docs pairs/s: median 25.700 min 25.195 max 26.036 n=5
+C.rerank 64 docs pairs/s: median 20.614 min 20.477 max 21.294 n=5
+pid=55482  phys_footprint: 11 MB  phys_footprint_peak: 11 MB 
+pid=55530  phys_footprint: 1031 MB  phys_footprint_peak: 1937 MB 
+pid=55531  phys_footprint: 201 MB  phys_footprint_peak: 201 MB 

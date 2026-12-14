@@ -1,0 +1,11 @@
+B.embed short batch=1 texts/s: median 88.593 min 70.633 max 95.465 n=5
+B.embed short batch=32 texts/s: median 378.113 min 371.952 max 381.958 n=5
+B.embed short batch=256 texts/s: median 388.161 min 387.083 max 397.441 n=3
+B.embed short 8 clients x batch1 texts/s: median 230.232 min 217.275 max 234.795 n=5
+B.embed 512tok batch=1 texts/s: median 9.311 min 8.759 max 9.420 n=5
+B.embed 512tok batch=32 texts/s: median 8.417 min 8.268 max 8.590 n=5
+B.embed 512tok batch=256 texts/s: median 8.529 min 8.415 max 8.552 n=3
+B.embed 512tok 8 clients x batch1 texts/s: median 8.358 min 8.326 max 8.448 n=5
+pid=55284  phys_footprint: 34 MB  phys_footprint_peak: 41 MB 
+pid=55326  phys_footprint: 790 MB  phys_footprint_peak: 1930 MB 
+pid=55330  phys_footprint: 201 MB  phys_footprint_peak: 201 MB 

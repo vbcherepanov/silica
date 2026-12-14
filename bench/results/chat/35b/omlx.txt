@@ -1,0 +1,28 @@
+omlx plain       clients=  1 ok=  1 err=  0 valid=  1 total=   74.2 tok/s  ttft p50=180 ms p95=180 ms  prompt=30
+omlx plain       clients=  2 ok=  2 err=  0 valid=  2 total=   93.6 tok/s  ttft p50=373 ms p95=388 ms  prompt=29
+omlx plain       clients=  4 ok=  4 err=  0 valid=  4 total=  127.4 tok/s  ttft p50=585 ms p95=834 ms  prompt=29
+omlx plain       clients=  8 ok=  8 err=  0 valid=  8 total=  162.3 tok/s  ttft p50=999 ms p95=1755 ms  prompt=29
+omlx plain       clients= 16 ok= 16 err=  0 valid= 16 total=  176.0 tok/s  ttft p50=1985 ms p95=3671 ms  prompt=30
+omlx plain       clients= 32 ok= 32 err=  0 valid= 32 total=  198.9 tok/s  ttft p50=4114 ms p95=8499 ms  prompt=30
+omlx plain       clients= 64 ok= 64 err=  0 valid= 64 total=  197.7 tok/s  ttft p50=8971 ms p95=22330 ms  prompt=30
+omlx plain       clients=128 ok=128 err=  0 valid=128 total=  197.1 tok/s  ttft p50=23926 ms p95=66586 ms  prompt=31
+omlx short       clients=  1 ok=  1 err=  0 valid=  1 total=   59.0 tok/s  ttft p50=141 ms p95=141 ms  prompt=30
+omlx short       clients=  8 ok=  8 err=  0 valid=  8 total=   77.7 tok/s  ttft p50=789 ms p95=1476 ms  prompt=30
+omlx short       clients= 32 ok= 32 err=  0 valid= 32 total=   76.6 tok/s  ttft p50=3699 ms p95=8059 ms  prompt=32
+omlx short       clients=128 ok=128 err=  0 valid=128 total=   70.7 tok/s  ttft p50=23687 ms p95=49488 ms  prompt=34
+omlx long_prompt clients=  1 ok=  1 err=  0 valid=  1 total=   23.5 tok/s  ttft p50=4107 ms p95=4107 ms  prompt=3441
+omlx long_prompt clients=  8 ok=  8 err=  0 valid=  8 total=   22.0 tok/s  ttft p50=24437 ms p95=44341 ms  prompt=3402
+omlx long_prompt clients= 32 ok= 32 err=  0 valid= 32 total=   21.5 tok/s  ttft p50=94790 ms p95=177669 ms  prompt=3415
+omlx multi_turn  clients=  1 ok=  1 err=  0 valid=  1 total=   39.6 tok/s  ttft p50=1424 ms p95=1424 ms  prompt=1054
+omlx multi_turn  clients=  8 ok=  8 err=  0 valid=  8 total=   42.1 tok/s  ttft p50=8039 ms p95=15524 ms  prompt=1030
+omlx multi_turn  clients= 32 ok= 32 err=  0 valid= 32 total=   40.1 tok/s  ttft p50=35451 ms p95=65521 ms  prompt=1033
+omlx json_schema clients=  1 ok=  1 err=  0 valid=  1 total=   40.9 tok/s  ttft p50=407 ms p95=407 ms  prompt=173
+omlx json_schema clients=  8 ok=  8 err=  0 valid=  8 total=   94.1 tok/s  ttft p50=909 ms p95=1353 ms  prompt=173
+omlx json_schema clients= 32 ok= 32 err=  0 valid= 32 total=   84.1 tok/s  ttft p50=3696 ms p95=7451 ms  prompt=173
+omlx json_schema clients=128 ok=128 err=  0 valid=128 total=   85.5 tok/s  ttft p50=18566 ms p95=38861 ms  prompt=173
+omlx tool_call   clients=  1 ok=  1 err=  0 valid=  1 total=   30.7 tok/s  ttft p50=846 ms p95=846 ms  prompt=291
+omlx tool_call   clients=  8 ok=  8 err=  0 valid=  8 total=   82.8 tok/s  ttft p50=2417 ms p95=2496 ms  prompt=291
+omlx tool_call   clients= 32 ok= 32 err=  0 valid= 32 total=   71.2 tok/s  ttft p50=10411 ms p95=11535 ms  prompt=292
+omlx tool_call   clients=128 ok=128 err=  0 valid=127 total=   65.7 tok/s  ttft p50=32379 ms p95=49954 ms  prompt=293
+pid=44574  phys_footprint: 28 GB  phys_footprint_peak: 45 GB 
+swap: total = 4096.00M  used = 3202.50M  free = 893.50M  (encrypted)

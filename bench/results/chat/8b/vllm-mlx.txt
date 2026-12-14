@@ -1,0 +1,15 @@
+vllm-mlx plain       clients=  1 ok=  1 err=  0 valid=  1 total=   53.6 tok/s  ttft p50=217 ms p95=217 ms  prompt=30
+vllm-mlx plain       clients=  2 ok=  2 err=  0 valid=  2 total=   70.9 tok/s  ttft p50=333 ms p95=333 ms  prompt=29
+vllm-mlx plain       clients=  4 ok=  4 err=  0 valid=  4 total=  102.3 tok/s  ttft p50=629 ms p95=659 ms  prompt=29
+vllm-mlx plain       clients=  8 ok=  8 err=  0 valid=  8 total=  176.3 tok/s  ttft p50=1073 ms p95=1110 ms  prompt=29
+vllm-mlx plain       clients= 16 ok= 16 err=  0 valid= 16 total=  203.1 tok/s  ttft p50=1905 ms p95=1905 ms  prompt=30
+vllm-mlx plain       clients= 32 ok= 32 err=  0 valid= 32 total=  256.7 tok/s  ttft p50=3514 ms p95=3826 ms  prompt=30
+vllm-mlx plain       clients= 64 ok=  4 err= 60 valid=  4 total=   17.4 tok/s  ttft p50=2405 ms p95=2405 ms  prompt=30  first error: empty answer (no tokens or no usage)
+vllm-mlx plain       clients=128 ok=  0 err=128 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx short       clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx long_prompt clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx multi_turn  clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx json_schema clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+vllm-mlx tool_call   clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+pid=7735 
+swap: total = 4096.00M  used = 2391.56M  free = 1704.44M  (encrypted)

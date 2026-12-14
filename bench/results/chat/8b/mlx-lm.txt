@@ -1,0 +1,18 @@
+mlx-lm plain       clients=  1 ok=  1 err=  0 valid=  1 total=   59.1 tok/s  ttft p50=123 ms p95=123 ms  prompt=30
+mlx-lm plain       clients=  2 ok=  2 err=  0 valid=  2 total=   81.3 tok/s  ttft p50=180 ms p95=180 ms  prompt=29
+mlx-lm plain       clients=  4 ok=  4 err=  0 valid=  4 total=  135.4 tok/s  ttft p50=274 ms p95=275 ms  prompt=29
+mlx-lm plain       clients=  8 ok=  8 err=  0 valid=  8 total=  259.1 tok/s  ttft p50=465 ms p95=467 ms  prompt=29
+mlx-lm plain       clients= 16 ok= 12 err=  4 valid= 12 total=  231.8 tok/s  ttft p50=543 ms p95=731 ms  prompt=31  first error: ConnectionResetError: [Errno 54] Connection reset by peer
+mlx-lm plain       clients= 32 ok= 18 err= 14 valid= 18 total=  182.0 tok/s  ttft p50=1001 ms p95=1258 ms  prompt=31  first error: URLError: <urlopen error [Errno 54] Connection reset by peer>
+mlx-lm plain       clients= 64 ok= 51 err= 13 valid= 51 total=  251.3 tok/s  ttft p50=3833 ms p95=5699 ms  prompt=30  first error: URLError: <urlopen error [Errno 54] Connection reset by peer>
+mlx-lm plain       clients=128 ok= 54 err= 74 valid= 54 total=  265.2 tok/s  ttft p50=2677 ms p95=5074 ms  prompt=32  first error: URLError: <urlopen error [Errno 54] Connection reset by peer>
+mlx-lm short       clients=  1 ok=  1 err=  0 valid=  1 total=   50.8 tok/s  ttft p50=109 ms p95=109 ms  prompt=30
+mlx-lm short       clients=  8 ok=  7 err=  1 valid=  7 total=   99.7 tok/s  ttft p50=856 ms p95=857 ms  prompt=30  first error: ConnectionResetError: [Errno 54] Connection reset by peer
+mlx-lm short       clients= 32 ok= 19 err= 13 valid= 19 total=  133.5 tok/s  ttft p50=1535 ms p95=1874 ms  prompt=32  first error: URLError: <urlopen error [Errno 54] Connection reset by peer>
+mlx-lm short       clients=128 ok= 29 err= 99 valid= 29 total=   52.9 tok/s  ttft p50=2812 ms p95=4508 ms  prompt=34  first error: URLError: <urlopen error [Errno 54] Connection reset by peer>
+mlx-lm long_prompt clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+mlx-lm multi_turn  clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+mlx-lm json_schema clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+mlx-lm tool_call   clients=  1 ok=  0 err=  1 valid=  0 total=    0.0 tok/s  ttft p50=None ms p95=None ms  prompt=None  first error: URLError: <urlopen error [Errno 61] Connection refused>
+pid=7493 
+swap: total = 4096.00M  used = 2391.56M  free = 1704.44M  (encrypted)

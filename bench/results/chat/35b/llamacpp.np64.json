@@ -1,0 +1,17 @@
+[
+ {
+  "server": "llamacpp",
+  "model": "qwen",
+  "kind": "plain",
+  "clients": 64,
+  "ok": 64,
+  "err": 0,
+  "wall_s": 62.41,
+  "tok_s": 262.5,
+  "ttft_p50_ms": 3276,
+  "ttft_p95_ms": 3284,
+  "prompt_tokens": 28,
+  "valid": 64,
+  "first_error": null
+ }
+]

@@ -1,0 +1,6 @@
+G.image mflux 512x512 run 1: exit 0 total 14.00s incl. model load; 2.88s/it
+G.image mflux 512x512 run 2: exit 0 total 13.95s incl. model load; 3.04s/it
+G.image mflux 512x512 run 3: exit 0 total 13.97s incl. model load; 3.05s/it
+G.image mflux 1024x1024 run 1: exit 0 total 51.42s incl. model load; 12.14s/it
+G.image mflux 1024x1024 run 2: exit 0 total 51.02s incl. model load; 12.06s/it
+G.image mflux 1024x1024 run 3: exit 0 total 51.39s incl. model load; 12.15s/it

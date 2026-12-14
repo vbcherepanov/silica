@@ -1,0 +1,10 @@
+H.switch ->small total: median 0.542s min 0.528 max 0.548 n=3
+H.switch ->qwen17 total: median 1.913s min 1.911 max 1.930 n=3
+H.switch ->qwen8 total: median 0.844s min 0.838 max 0.848 n=3
+H.switch ->vl total: median 2.096s min 2.056 max 2.253 n=3
+H.switch all: median 1.379s min 0.528 max 2.253 n=12
+pid=58413  phys_footprint: 11 MB  phys_footprint_peak: 11 MB 
+pid=58491  phys_footprint: 3634 MB  phys_footprint_peak: 3820 MB 
+pid=58492  phys_footprint: 202 MB  phys_footprint_peak: 203 MB 
+pid=58494  phys_footprint: 203 MB  phys_footprint_peak: 203 MB 
+pid=58498  phys_footprint: 60 MB  phys_footprint_peak: 60 MB 

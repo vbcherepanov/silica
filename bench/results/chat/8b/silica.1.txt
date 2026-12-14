@@ -1,0 +1,30 @@
+silica plain       clients=  1 ok=  1 err=  0 valid=  1 total=   69.9 tok/s  ttft p50=93 ms p95=93 ms  prompt=30
+silica plain       clients=  2 ok=  2 err=  0 valid=  2 total=  118.4 tok/s  ttft p50=151 ms p95=151 ms  prompt=29
+silica plain       clients=  4 ok=  4 err=  0 valid=  4 total=  174.3 tok/s  ttft p50=242 ms p95=242 ms  prompt=29
+silica plain       clients=  8 ok=  8 err=  0 valid=  8 total=  323.7 tok/s  ttft p50=408 ms p95=408 ms  prompt=29
+silica plain       clients= 16 ok= 16 err=  0 valid= 16 total=  375.4 tok/s  ttft p50=771 ms p95=772 ms  prompt=30
+silica plain       clients= 32 ok= 32 err=  0 valid= 32 total=  443.7 tok/s  ttft p50=1226 ms p95=1681 ms  prompt=30
+silica plain       clients= 64 ok= 64 err=  0 valid= 64 total=  459.4 tok/s  ttft p50=2228 ms p95=3713 ms  prompt=30
+silica plain       clients=128 ok=128 err=  0 valid=128 total=  398.4 tok/s  ttft p50=6520 ms p95=16351 ms  prompt=31
+silica short       clients=  1 ok=  1 err=  0 valid=  1 total=   63.5 tok/s  ttft p50=99 ms p95=99 ms  prompt=30
+silica short       clients=  8 ok=  8 err=  0 valid=  8 total=  167.9 tok/s  ttft p50=392 ms p95=393 ms  prompt=30
+silica short       clients= 32 ok= 32 err=  0 valid= 32 total=  258.4 tok/s  ttft p50=1176 ms p95=1616 ms  prompt=32
+silica short       clients=128 ok=128 err=  0 valid=128 total=  250.1 tok/s  ttft p50=4193 ms p95=8054 ms  prompt=34
+silica long_prompt clients=  1 ok=  1 err=  0 valid=  1 total=   16.9 tok/s  ttft p50=5575 ms p95=5575 ms  prompt=3520
+silica long_prompt clients=  8 ok=  8 err=  0 valid=  8 total=   18.9 tok/s  ttft p50=47438 ms p95=47765 ms  prompt=3497
+silica long_prompt clients= 32 ok= 32 err=  0 valid= 32 total=   14.7 tok/s  ttft p50=136799 ms p95=265713 ms  prompt=3510
+silica multi_turn  clients=  1 ok=  1 err=  0 valid=  1 total=   21.0 tok/s  ttft p50=2175 ms p95=2175 ms  prompt=1070
+silica multi_turn  clients=  8 ok=  8 err=  0 valid=  8 total=   33.5 tok/s  ttft p50=15754 ms p95=15756 ms  prompt=1055
+silica multi_turn  clients= 32 ok= 32 err=  0 valid= 32 total=   32.9 tok/s  ttft p50=48339 ms p95=65190 ms  prompt=1053
+silica json_schema clients=  1 ok=  1 err=  0 valid=  1 total=   59.2 tok/s  ttft p50=77 ms p95=77 ms  prompt=29
+silica json_schema clients=  8 ok=  8 err=  0 valid=  8 total=  185.5 tok/s  ttft p50=416 ms p95=417 ms  prompt=29
+silica json_schema clients= 32 ok= 32 err=  0 valid= 32 total=  196.0 tok/s  ttft p50=1303 ms p95=1827 ms  prompt=29
+silica json_schema clients=128 ok=128 err=  0 valid=128 total=  189.2 tok/s  ttft p50=4651 ms p95=8777 ms  prompt=29
+silica tool_call   clients=  1 ok=  1 err=  0 valid=  1 total=   62.5 tok/s  ttft p50=335 ms p95=335 ms  prompt=168
+silica tool_call   clients=  8 ok=  8 err=  0 valid=  8 total=  183.4 tok/s  ttft p50=909 ms p95=910 ms  prompt=168
+silica tool_call   clients= 32 ok= 32 err=  0 valid= 32 total=  212.3 tok/s  ttft p50=2966 ms p95=3134 ms  prompt=169
+silica tool_call   clients=128 ok=128 err=  0 valid=128 total=  132.9 tok/s  ttft p50=16202 ms p95=19994 ms  prompt=170
+pid=42188  phys_footprint: 17 MB  phys_footprint_peak: 19 MB 
+pid=42234  phys_footprint: 9310 MB  phys_footprint_peak: 18 GB 
+pid=42335  phys_footprint: 201 MB  phys_footprint_peak: 202 MB 
+swap: total = 4096.00M  used = 3274.50M  free = 821.50M  (encrypted)

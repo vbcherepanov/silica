@@ -1,0 +1,30 @@
+mlx-openai-server plain       clients=  1 ok=  1 err=  0 valid=  1 total=   65.5 tok/s  ttft p50=382 ms p95=382 ms  prompt=30
+mlx-openai-server plain       clients=  2 ok=  2 err=  0 valid=  2 total=   85.1 tok/s  ttft p50=692 ms p95=692 ms  prompt=29
+mlx-openai-server plain       clients=  4 ok=  4 err=  0 valid=  4 total=   75.2 tok/s  ttft p50=1453 ms p95=1453 ms  prompt=29
+mlx-openai-server plain       clients=  8 ok=  8 err=  0 valid=  8 total=  101.9 tok/s  ttft p50=2647 ms p95=2647 ms  prompt=29
+mlx-openai-server plain       clients= 16 ok= 16 err=  0 valid= 16 total=  125.5 tok/s  ttft p50=5790 ms p95=5973 ms  prompt=30
+mlx-openai-server plain       clients= 32 ok= 32 err=  0 valid= 32 total=  146.3 tok/s  ttft p50=11023 ms p95=13698 ms  prompt=30
+mlx-openai-server plain       clients= 64 ok= 64 err=  0 valid= 64 total=  148.7 tok/s  ttft p50=24257 ms p95=35256 ms  prompt=30
+mlx-openai-server plain       clients=128 ok=128 err=  0 valid=128 total=  136.5 tok/s  ttft p50=60343 ms p95=100886 ms  prompt=31
+mlx-openai-server short       clients=  1 ok=  1 err=  0 valid=  1 total=   30.0 tok/s  ttft p50=367 ms p95=367 ms  prompt=30
+mlx-openai-server short       clients=  8 ok=  8 err=  0 valid=  8 total=   37.4 tok/s  ttft p50=2557 ms p95=2558 ms  prompt=30
+mlx-openai-server short       clients= 32 ok= 32 err=  0 valid= 32 total=   40.2 tok/s  ttft p50=11656 ms p95=14123 ms  prompt=32
+mlx-openai-server short       clients=128 ok=128 err=  0 valid=128 total=   27.2 tok/s  ttft p50=59896 ms p95=99688 ms  prompt=34
+mlx-openai-server long_prompt clients=  1 ok=  1 err=  0 valid=  1 total=   19.0 tok/s  ttft p50=4838 ms p95=4838 ms  prompt=3441
+mlx-openai-server long_prompt clients=  8 ok=  8 err=  0 valid=  8 total=   23.1 tok/s  ttft p50=35897 ms p95=35899 ms  prompt=3402
+mlx-openai-server long_prompt clients= 32 ok= 32 err=  0 valid= 32 total=   23.6 tok/s  ttft p50=115263 ms p95=150354 ms  prompt=3415
+mlx-openai-server multi_turn  clients=  1 ok=  1 err=  0 valid=  1 total=   27.7 tok/s  ttft p50=1953 ms p95=1953 ms  prompt=1054
+mlx-openai-server multi_turn  clients=  8 ok=  8 err=  0 valid=  8 total=   33.3 tok/s  ttft p50=13946 ms p95=13947 ms  prompt=1030
+mlx-openai-server multi_turn  clients= 32 ok= 32 err=  0 valid= 32 total=   36.6 tok/s  ttft p50=44568 ms p95=60078 ms  prompt=1033
+mlx-openai-server json_schema clients=  1 ok=  1 err=  0 valid=  1 total=   23.8 tok/s  ttft p50=452 ms p95=452 ms  prompt=29
+mlx-openai-server json_schema clients=  8 ok=  8 err=  0 valid=  8 total=   27.1 tok/s  ttft p50=3445 ms p95=3509 ms  prompt=29
+mlx-openai-server json_schema clients= 32 ok= 32 err=  0 valid= 32 total=   26.8 tok/s  ttft p50=12673 ms p95=15333 ms  prompt=29
+mlx-openai-server json_schema clients=128 ok=128 err=  0 valid=128 total=   18.5 tok/s  ttft p50=70597 ms p95=118522 ms  prompt=29
+mlx-openai-server tool_call   clients=  1 ok=  1 err=  0 valid=  0 total=   20.4 tok/s  ttft p50=860 ms p95=860 ms  prompt=287
+mlx-openai-server tool_call   clients=  8 ok=  8 err=  0 valid=  0 total=   28.7 tok/s  ttft p50=4667 ms p95=4667 ms  prompt=287
+mlx-openai-server tool_call   clients= 32 ok= 32 err=  0 valid=  0 total=   27.7 tok/s  ttft p50=17163 ms p95=21562 ms  prompt=288
+mlx-openai-server tool_call   clients=128 ok=128 err=  0 valid=  0 total=   18.5 tok/s  ttft p50=78686 ms p95=145935 ms  prompt=289
+pid=49804  phys_footprint: 83 MB  phys_footprint_peak: 83 MB 
+pid=49810  phys_footprint: 9936 KB  phys_footprint_peak: 10 MB 
+pid=49811  phys_footprint: 24 GB  phys_footprint_peak: 53 GB 
+swap: total = 5120.00M  used = 3823.25M  free = 1296.75M  (encrypted)

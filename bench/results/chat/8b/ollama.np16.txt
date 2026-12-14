@@ -1,0 +1,4 @@
+ollama plain       clients= 16 ok= 16 err=  0 valid= 16 total=  239.8 tok/s  ttft p50=590 ms p95=1119 ms  prompt=30
+pid=11345  phys_footprint: 18 MB  phys_footprint_peak: 19 MB 
+pid=11388  phys_footprint: 14 GB  phys_footprint_peak: 14 GB 
+swap: total = 4096.00M  used = 2383.56M  free = 1712.44M  (encrypted)
