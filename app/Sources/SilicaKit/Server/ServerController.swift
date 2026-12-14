@@ -190,7 +190,13 @@ public final class ServerController {
     private func waitUntilReady(generation mine: Int) async -> Bool {
         let deadline = now() + startTimeout
         while now() < deadline {
-            guard let started = child, started.isRunning, state == .starting, mine == generation else { return false }
+            guard let started = child, state == .starting, mine == generation else { return false }
+            guard started.isRunning else {
+                // The process has ended but its exit was not delivered yet: report it before returning, so the
+                // caller never sees `.starting` after a failed start.
+                childExited(started, await started.waitUntilExit())
+                return false
+            }
             let answered = await probe()
             guard mine == generation, state == .starting else { return false }
             if answered {

@@ -26,10 +26,10 @@ silica version
 | `--admin-socket PATH` | `~/Library/Application Support/silica/admin.sock` | Unix socket of the admin API; empty disables it |
 | `--hub-url URL` | `https://huggingface.co` (env `SILICA_HUB_URL`) | model hub base URL; HTTPS unless loopback, see "Model hub" |
 | `--served-model-name NAME` (repeatable) | dir name | ids/aliases of positional `MODEL_PATH` |
-| `--models-dir DIR` (repeatable) | – | every sub-directory with `config.json` and `*.safetensors` becomes a model, id = directory name |
+| `--models-dir DIR` (repeatable) | – | every sub-directory with `config.json` or `*.safetensors` becomes a model, id = directory name |
 | `--gpu-memory-utilization F` | `0.70` | fraction of physical RAM all engines together may use |
 | `--memory-limit SIZE` | – | absolute alternative, e.g. `40GiB` |
-| `--swap-limit SIZE` | `1GiB` | max growth of system swap usage since the gateway started; `0` disables the check |
+| `--swap-limit SIZE` | `1GiB` | max growth of system swap usage while requests are running, measured from the last idle sample (see "Swap limit"); `0` disables the check |
 | `--require-available-memory` | `true` | refuse to load a model larger than the memory available right now (`=false` switches it off) |
 | `--max-model-len N` | model default | |
 | `--max-num-seqs N` | `32` | |
@@ -464,7 +464,7 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`.
 |---|---|
 | `GET /health`, `GET /ping` | 200 `{"status":"ok"}` when the gateway is up (does not require a loaded model); the only route without a key, no model names, versions or numbers |
 | `GET /version` | `{"version":"…"}`; needs an API key when keys are configured |
-| `GET /v1/models` | every configured model and alias; extra field `silica: {state, loaded}` |
+| `GET /v1/models` | every configured model and alias; extra field `silica: {state, loaded, kind, capabilities}` (`kind` is `unknown` until known, `capabilities` is `null` until the model was loaded once) |
 | `POST /v1/chat/completions` | streaming and non-streaming |
 | `POST /v1/completions` | `prompt`: string, `[string]`, `[int]`, `[[int]]` |
 | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `/v1/audio/voices`, `POST /v1/images/generations` | other modalities, see [Modalities](#modalities) |
@@ -617,7 +617,8 @@ and limited exactly as an image of a vision chat request (same errors: `invalid_
 `max_image_bytes`, `max_image_pixels`, `formats`) are checked before anything is written. An audio or video
 URL is a `data:` URL, or `http(s)` under the same switch and bound as remote images (errors: `invalid_media_url`
 for any other string, 415 `unsupported_media` when the bytes are not a known container, 413 `audio_too_large`,
-`audio_too_long` (known from the header of wav and flac), `video_too_large`, which are the model's
+413 `audio_too_long` (known from the header of wav and flac; an embedding input that is too long is a 413, a
+voice or reference sample that is too long is a 400, see "Voices"), 413 `video_too_large`, which are the model's
 `embedding.audio` and `embedding.video` limits; a video of tens of megabytes needs `server.body_limits.embeddings`
 raised above its 16 MiB default). An input holds images, or one audio, or one video, not a mix (400
 `unsupported_feature`, as are `file` parts). A medium sent to a model that does not list its kind in
@@ -729,6 +730,9 @@ scheme are 400 `invalid_image_url`.
 Order of checks: when the model's capabilities are already known (probe or an earlier load), the capability
 limits are enforced before the model is admitted or loaded, so a request the model cannot serve is a 400 even
 when the Mac has no room for the model; the media-dependent steps still run once the engine is leased.
+The code `insufficient_memory` has three sources with different statuses: a model that cannot be loaded now is
+503 on the OpenAI API and 409 on the admin API, and the engine's own 400 `insufficient_memory` (a sequence that
+can never fit the KV budget, see `wire-protocol.md`) passes through unchanged.
 `503 insufficient_memory` names its real cause, sizes in GiB with one decimal: `pinned models hold X of the Y
 memory limit` or `the Mac has X available ...; other applications are using the rest`. The error object also has
 `details: {cause: "pinned_models"|"other_applications", model, needed_bytes, available_bytes,
@@ -961,6 +965,7 @@ Limits: `GET /admin/api/limits`, `PUT|DELETE /admin/api/limits/global` and
 
 Errors: `{"error":{"code":"not_found|bad_request|conflict|unauthorized|insufficient_memory|invalid_rule|invalid_limits","message":"…","fields":[{"path":"when.prompt_chars.max","message":"…"}]}}`;
 `fields` is present only for `invalid_rule` (routing rules), `invalid_token_spec` and `invalid_limits` (HTTP 400).
+`insufficient_memory` is HTTP 409 here (the model cannot be loaded now), not the 503 of the OpenAI API.
 
 ## Model hub
 
