@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-310 -310 620 620" role="img" aria-label="silica">
+<title>silica</title>
+
+<g fill="currentColor">
+<rect x="-132" y="-224" width="80" height="80" rx="10"/>
+<rect x="-40" y="-224" width="80" height="80" rx="10"/>
+<rect x="52" y="-224" width="80" height="80" rx="10"/>
+<rect x="-224" y="-132" width="80" height="80" rx="10"/>
+<rect x="-132" y="-132" width="80" height="80" rx="10"/>
+<rect x="-40" y="-132" width="80" height="80" rx="10"/>
+<rect x="52" y="-132" width="80" height="80" rx="10"/>
+<rect x="144" y="-132" width="80" height="80" rx="10"/>
+<rect x="-224" y="-40" width="80" height="80" rx="10"/>
+<rect x="-132" y="-40" width="80" height="80" rx="10"/>
+<rect x="-40" y="-40" width="80" height="80" rx="10"/>
+<rect x="52" y="-40" width="80" height="80" rx="10"/>
+<rect x="144" y="-40" width="80" height="80" rx="10"/>
+<rect x="-224" y="52" width="80" height="80" rx="10"/>
+<rect x="-132" y="52" width="80" height="80" rx="10"/>
+<rect x="-40" y="52" width="80" height="80" rx="10"/>
+<rect x="52" y="52" width="80" height="80" rx="10"/>
+<rect x="144" y="52" width="80" height="80" rx="10"/>
+<rect x="-132" y="144" width="80" height="80" rx="10"/>
+<rect x="-40" y="144" width="80" height="80" rx="10"/>
+<rect x="52" y="144" width="80" height="80" rx="10"/>
+</g>
+<path d="M147.99 249.4A290 290 0 1 0 -147.99 249.4Z" fill="none" stroke="currentColor" stroke-width="16" stroke-linejoin="round"/>
+</svg>

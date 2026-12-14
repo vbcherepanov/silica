@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="silica">
+<title>silica</title>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34425F"/><stop offset="1" stop-color="#0E1630"/></linearGradient><linearGradient id="die" gradientUnits="userSpaceOnUse" x1="-290" y1="-290" x2="290" y2="290"><stop offset="0" stop-color="#D6F2FF"/><stop offset="1" stop-color="#78BEF0"/></linearGradient></defs>
+<rect width="64" height="64" rx="14.08" fill="url(#bg)"/>
+<g transform="translate(32 32) scale(0.08)">
+<path d="M147.99 249.4A290 290 0 1 0 -147.99 249.4Z" fill="#BEE1FF" fill-opacity="0.1"/>
+<g fill="url(#die)">
+<rect x="-162" y="-162" width="92" height="92" rx="10"/>
+<rect x="-46" y="-162" width="92" height="92" rx="10"/>
+<rect x="70" y="-162" width="92" height="92" rx="10"/>
+<rect x="-162" y="-46" width="92" height="92" rx="10"/>
+<rect x="-46" y="-46" width="92" height="92" rx="10"/>
+<rect x="70" y="-46" width="92" height="92" rx="10"/>
+<rect x="-162" y="70" width="92" height="92" rx="10"/>
+<rect x="-46" y="70" width="92" height="92" rx="10"/>
+<rect x="70" y="70" width="92" height="92" rx="10"/>
+</g>
+<path d="M147.99 249.4A290 290 0 1 0 -147.99 249.4Z" fill="none" stroke="#D6F2FF" stroke-width="16" stroke-linejoin="round"/>
+</g>
+</svg>

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-378 -378 2197.25 756" role="img" aria-label="silica">
+<title>silica</title>
+<defs><linearGradient id="die" gradientUnits="userSpaceOnUse" x1="-290" y1="-290" x2="290" y2="290"><stop offset="0" stop-color="#D6F2FF"/><stop offset="1" stop-color="#78BEF0"/></linearGradient></defs>
+<path d="M147.99 249.4A290 290 0 1 0 -147.99 249.4Z" fill="#BEE1FF" fill-opacity="0.1"/>
+<g fill="url(#die)">
+<rect x="-132" y="-224" width="80" height="80" rx="10"/>
+<rect x="-40" y="-224" width="80" height="80" rx="10"/>
+<rect x="52" y="-224" width="80" height="80" rx="10"/>
+<rect x="-224" y="-132" width="80" height="80" rx="10"/>
+<rect x="-132" y="-132" width="80" height="80" rx="10"/>
+<rect x="-40" y="-132" width="80" height="80" rx="10"/>
+<rect x="52" y="-132" width="80" height="80" rx="10"/>
+<rect x="144" y="-132" width="80" height="80" rx="10"/>
+<rect x="-224" y="-40" width="80" height="80" rx="10"/>
+<rect x="-132" y="-40" width="80" height="80" rx="10"/>
+<rect x="-40" y="-40" width="80" height="80" rx="10"/>
+<rect x="52" y="-40" width="80" height="80" rx="10"/>
+<rect x="144" y="-40" width="80" height="80" rx="10"/>
+<rect x="-224" y="52" width="80" height="80" rx="10"/>
+<rect x="-132" y="52" width="80" height="80" rx="10"/>
+<rect x="-40" y="52" width="80" height="80" rx="10"/>
+<rect x="52" y="52" width="80" height="80" rx="10"/>
+<rect x="144" y="52" width="80" height="80" rx="10"/>
+<rect x="-132" y="144" width="80" height="80" rx="10"/>
+<rect x="-40" y="144" width="80" height="80" rx="10"/>
+<rect x="52" y="144" width="80" height="80" rx="10"/>
+</g>
+<path d="M147.99 249.4A290 290 0 1 0 -147.99 249.4Z" fill="none" stroke="#D6F2FF" stroke-width="16" stroke-linejoin="round"/>
+<g transform="translate(418 210)" fill="#EAF6FF" stroke="none">
+<path d="M208.27 -245A95 70 0 0 0 43.73 -245A95 70 0 0 0 126 -140A95 70 0 0 1 208.27 -35A95 70 0 0 1 43.73 -35M319 -280L319 0M443 -420L443 0M567 -280L567 0M912.25 -229.99A140 140 0 0 0 708.93 -241.83A140 140 0 0 0 708.93 -38.17A140 140 0 0 0 912.25 -50.01M1290.25 -140A140 140 0 0 1 1080.25 -18.76A140 140 0 0 1 1080.25 -261.24A140 140 0 0 1 1290.25 -140M1290.25 -280L1290.25 0" fill="none" stroke="#EAF6FF" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="319" cy="-382" r="37"/>
+<circle cx="567" cy="-382" r="37"/>
+</g>
+</svg>
