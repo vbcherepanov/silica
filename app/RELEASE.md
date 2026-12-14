@@ -104,14 +104,14 @@ If notarisation says `Invalid`, read the reasons with `xcrun notarytool log <sub
 
 | | Size |
 |---|---|
-| `Silica.app` on disk (`du`) | 875 MB (860 MB of file data, 24,437 files) |
+| `Silica.app` on disk (`du`) | 883 MB (860 MB of file data, 24,437 files) |
 | of which `engine/python` | 838 MB (821 MB; 336 Mach-O files) |
 | `Silica.app` without the engine (`--no-engine`) | 11 MB |
 | zip (`ditto -c -k --keepParent`) | 323 MB |
 | DMG, UDZO (zlib, default level) | 506 MB |
 | DMG, UDZO with `-imagekey zlib-level=9` | 480 MB (97 s to write) |
 | DMG, ULFO (lzfse) | 446 MB (19 s) |
-| DMG, ULMO (lzma) | **404 MB** (160 s to write) |
+| DMG, ULMO (lzma) | **393 MB** (160 s to write) |
 
 `release.sh` writes the DMG as ULMO: the smallest, and macOS 10.15 and later read it (the app needs 14). The zip is smaller still (323 MB) but a signed, notarised app is delivered in a disk image.
 
