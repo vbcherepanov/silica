@@ -94,7 +94,7 @@ def rerank_capabilities(options: ModalityOptions) -> dict[str, Any]:
 
 # Model types whose batched generation was checked against their one-at-a-time output. Other
 # models keep working, one request at a time, unless the operator asks for concurrency.
-BATCH_VERIFIED_MODEL_TYPES: Final = frozenset({"qwen3_vl"})
+BATCH_VERIFIED_MODEL_TYPES: Final = frozenset({"qwen3_vl", "qwen4_moe"})
 DEFAULT_VISION_CONCURRENCY: Final = 4
 
 

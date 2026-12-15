@@ -27,6 +27,7 @@ def _folder(root: Path, name: str, config: dict[str, object] | None, readme: str
         ("emb", {"model_type": "qwen3"}, "tags:\n- sentence-transformers", Kind.EMBEDDING),
         ("Qwen3-Reranker-0.6B", {"model_type": "qwen3"}, "", Kind.RERANK),
         ("Qwen3-VL-4B", {"model_type": "qwen3_vl", "vision_config": {}}, "", Kind.VISION),
+        ("Qwen4-35B", {"model_type": "qwen4_moe", "vision_config": {}}, "", Kind.VISION),
         ("kokoro", {"istftnet": {}, "plbert": {}}, "", Kind.TTS),
         ("chatter", {"model_type": "chatterbox"}, "", Kind.TTS),
         ("parakeet", {"encoder": {}, "decoder": {}, "joint": {}, "preprocessor": {}}, "", Kind.ASR),

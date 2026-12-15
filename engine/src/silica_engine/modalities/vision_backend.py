@@ -154,6 +154,7 @@ PATCHED_ATTRIBUTES: Final = (
     "mlx_vlm.generate.ar:BatchGenerator._apc_pick_for",
     "mlx_vlm.generate.ar:BatchGenerator._apc_prefix_has_media_tokens",
     "mlx_vlm.apc:_free_ram_bytes",
+    "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._qsa_attention",
 )
 
 
@@ -224,8 +225,52 @@ def install_deepstack_merge() -> None:
         ar._merge_prefill_prompt_kwargs = fixed
 
 
+PADDED_DECODE_MASK: Final = "left_padded_decode"
+
+
+def _selection_applies(attention: Any, mask: Any, cache: Any, length: int) -> bool:
+    """Whether a padded decode step has rows past the sparse budget."""
+    if cache is None or not isinstance(mask, str) or mask != PADDED_DECODE_MASK:
+        return False
+    indexer = attention.indexer
+    blocks = (cache.index_offset + length) // indexer.compress_ratio
+    return bool(blocks > indexer.block_topk)
+
+
+def install_padded_sparse_decode() -> None:
+    """Keep Qwen4's sparse attention on when rows of different length decode together.
+
+    For such a batch mlx-vlm passes a marker instead of a mask. Its Qwen4 attention computes
+    which tokens a row may see and then drops the answer, because it only combines it with a
+    real mask: a row longer than the sparse budget attends to everything. With a mask that
+    allows all tokens the selection is applied, and it leaves the padding out itself. Rows
+    within the budget attend to everything anyway and keep the marker.
+    """
+    require_supported_mlx_vlm()
+    from mlx_vlm.models.qwen4_exp import language  # noqa: PLC0415
+
+    forward = language.Qwen4ExpBatchInvariantForward
+    if getattr(forward, "padded_sparse_installed", False):
+        return
+    original = forward._qsa_attention
+
+    def sparse(self: Any, attention: Any, hidden: mx.array, cache: Any, *rest: Any) -> Any:
+        position_ids, mask = rest
+        if _selection_applies(attention, mask, cache, hidden.shape[1]):
+            mask = mx.ones((1, 1, 1, 1), dtype=mx.bool_)
+        return original(self, attention, hidden, cache, position_ids, mask)
+
+    forward._qsa_attention = sparse
+    forward.padded_sparse_installed = True
+
+
 PREFIX_BLOCK_TOKENS: Final = 8
 MIN_PREFIX_BLOCKS: Final = 32
+# A model with recurrent layers cannot rebuild a prompt from blocks: its cache is kept whole, one
+# snapshot per prompt and one per reply. The memory budget bounds their size; this bounds their
+# number (mlx-vlm keeps two, which one conversation already fills).
+PREFIX_SNAPSHOTS: Final = 32
+WHOLE_SNAPSHOTS: Final = "exact"
 MEDIA_KEYS: Final = ("audio", "video", "second_per_grid_ts")
 
 
@@ -334,6 +379,7 @@ class _Record:
     ids: list[int]
     extra_hash: int
     generated: list[int]
+    whole: bool = False
 
 
 _RECORDS: dict[int, _Record] = {}
@@ -350,6 +396,9 @@ def _keep_reply(batch: Any, index: int, record: _Record) -> None:
 
     tokens = record.ids + record.generated
     try:
+        if record.whole:
+            _keep_snapshot(batch, index, record, tokens)
+            return
         apc.commit_prefix_blocks(
             record.manager,
             batch.prompt_cache,
@@ -359,6 +408,19 @@ def _keep_reply(batch: Any, index: int, record: _Record) -> None:
         )
     except Exception as exc:  # noqa: BLE001 - a cache that cannot be filled must not stop a decode
         log.get("vision").warning("reply_cache_skipped", error=str(exc))
+
+
+def _keep_snapshot(batch: Any, index: int, record: _Record, tokens: list[int]) -> None:
+    from mlx_vlm import apc  # noqa: PLC0415
+
+    row = apc.snapshot_prompt_cache_row(batch.prompt_cache, index, clone=False)
+    if row is None:
+        return
+    # A recurrent state cannot be cut back, so it is only worth keeping under the exact tokens
+    # it has seen.
+    seen = {int(layer.offset) for layer in row if hasattr(layer, "keys")}
+    if seen == {len(tokens)}:
+        record.manager.store_exact_cache(tokens, row, extra_hash=record.extra_hash)
 
 
 @dataclass(slots=True)
@@ -522,9 +584,10 @@ def install_prefix_reuse() -> None:
 
 
 class _Runner:
-    def __init__(self, inner: Any, manager: Any) -> None:
+    def __init__(self, inner: Any, manager: Any, *, whole_snapshots: bool = False) -> None:
         self._inner = inner
         self._manager = manager
+        self._whole = whole_snapshots
         self._uids: set[int] = set()
 
     def insert(
@@ -536,7 +599,7 @@ class _Runner:
         self._uids.add(int(uid))
         if self._manager is not None:
             _RECORDS[int(uid)] = _Record(
-                self._manager, list(ids), int(kwargs.get("_apc_semantic_hash", 0)), []
+                self._manager, list(ids), int(kwargs.get("_apc_semantic_hash", 0)), [], self._whole
             )
         return int(uid)
 
@@ -606,11 +669,13 @@ class MlxVlmBackend:
         self._processor = processor
         self._prefill_rows = prefill_rows
         self._prefix: Any = None
+        self._whole_snapshots = False
         self._runners = 0
         # The prefix-cache patches are installed later; refuse now, while the engine can still
         # tell the gateway why it will not start.
         require_supported_mlx_vlm()
         install_deepstack_merge()
+        install_padded_sparse_decode()
         tower = getattr(model, "vision_tower", None)
         if tower is not None and image_cache_bytes > 0:
             cache_vision_tower(tower, ImageFeatureCache(image_cache_bytes))
@@ -620,15 +685,20 @@ class MlxVlmBackend:
 
         blocks = budget_bytes // max(1, PREFIX_BLOCK_TOKENS * kv_bytes_per_token)
         self._prefix = None
-        if blocks < MIN_PREFIX_BLOCKS or not apc.model_supports_apc(self._model.language_model):
+        mode = apc.model_apc_mode(self._model.language_model)
+        if blocks < MIN_PREFIX_BLOCKS or mode is None:
             return
+        self._whole_snapshots = mode == WHOLE_SNAPSHOTS
         install_prefix_reuse()
         install_reply_harvest()
         install_deferred_harvest()
         self._prefix = apc.APCManager(
             num_blocks=int(blocks),
             block_size=PREFIX_BLOCK_TOKENS,
-            overrides={"memory_max_gb": budget_bytes / (1 << 30)},
+            overrides={
+                "memory_max_gb": budget_bytes / (1 << 30),
+                "checkpoint_entries": PREFIX_SNAPSHOTS,
+            },
         )
 
     def _semantic_hash(self, pixels: Any, digest: bytes | None) -> int:
@@ -719,7 +789,7 @@ class MlxVlmBackend:
         if not hasattr(inner, "_generation_batch"):
             raise IncompatibleMlxVlm("mlx-vlm's BatchGenerator no longer keeps _generation_batch")
         inner.uid_count = self._runners * _UID_SPAN
-        return _Runner(inner, self._prefix)
+        return _Runner(inner, self._prefix, whole_snapshots=self._whole_snapshots)
 
     def detokenizer(self) -> Detokenizer:
         from mlx_vlm.tokenizer_utils import make_streaming_detokenizer  # noqa: PLC0415

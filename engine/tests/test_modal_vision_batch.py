@@ -404,6 +404,7 @@ def test_a_guard_sees_each_sampled_token(media: MediaDir) -> None:
 def test_concurrency_resolution() -> None:
     auto = ModalityOptions()
     assert vision_concurrency(auto, "qwen3_vl") == 4
+    assert vision_concurrency(auto, "qwen4_moe") == 4
     assert vision_concurrency(auto, "gemma3") == 1
     assert vision_concurrency(ModalityOptions(vision_max_concurrency=6), "gemma3") == 6
     assert vision_concurrency(ModalityOptions(vision_max_concurrency=1), "qwen3_vl") == 1

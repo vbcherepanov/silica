@@ -17,6 +17,7 @@ from mlx.utils import tree_flatten
 from silica_engine import compute_dtype, loader
 from silica_engine.config import EngineConfig
 from silica_engine.memory import MIB, scratch_bytes
+from silica_engine.modalities import ngram_table
 from silica_engine.modalities.asr import AsrBackend
 from silica_engine.modalities.asr_families import AsrFamily, asr_family, whisper_cpp_weights
 from silica_engine.modalities.base import Handler
@@ -78,8 +79,10 @@ def _read_config(model_dir: Path) -> dict[str, Any]:
 def build_handler(cfg: EngineConfig, kind: Kind) -> Handler:
     """Load the weights and wrap them. Runs under the engine's memory ceiling."""
     LOAD_STAGES.clear()
+    table = _ngram_table(cfg) if kind is Kind.VISION else None
     with loader.loading(
-        loader.resolve_strategy(cfg.load_strategy, cfg.model, cfg.memory_limit_bytes)
+        loader.resolve_strategy(cfg.load_strategy, cfg.model, cfg.memory_limit_bytes),
+        ngram_table.is_table_tensor if table is not None else None,
     ):
         match kind:
             case Kind.EMBEDDING:
@@ -87,7 +90,7 @@ def build_handler(cfg: EngineConfig, kind: Kind) -> Handler:
             case Kind.RERANK:
                 return _rerank(cfg)
             case Kind.VISION:
-                return _vision(cfg)
+                return _vision(cfg, table)
             case Kind.ASR:
                 return _asr(cfg)
             case Kind.TTS:
@@ -187,7 +190,14 @@ def _rerank(cfg: EngineConfig) -> Handler:
     return handler
 
 
-def _vision(cfg: EngineConfig) -> Handler:
+def _ngram_table(cfg: EngineConfig) -> ngram_table.TableInfo | None:
+    try:
+        return ngram_table.find(cfg.model, _read_config(cfg.model))
+    except ngram_table.NgramTableError as exc:
+        raise UnsupportedModel(f"{cfg.model.name}: {exc}", Kind.VISION) from exc
+
+
+def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
     from silica_engine.modalities.probe import kv_bytes_per_token  # noqa: PLC0415
     from silica_engine.modalities.vision import VisionHandler, build_text_side  # noqa: PLC0415
     from silica_engine.modalities.vision_backend import MlxVlmBackend  # noqa: PLC0415
@@ -198,9 +208,11 @@ def _vision(cfg: EngineConfig) -> Handler:
             from mlx_vlm import stream_generate  # noqa: PLC0415
     except ImportError as exc:
         raise _extra_hint("vision", exc) from exc
-    with stage("weights"):
+    with stage("weights"), ngram_table.mapped_loading(table) as mapped:
         model, processor = load_vlm(str(cfg.model))
     compute_dtype.apply(model, cfg.modality.vision_dtype, "vision")
+    if mapped is not None:
+        mapped.dtype = compute_dtype.native_dtype(model) or mapped.dtype
     config = _read_config(cfg.model)
     text_config = config.get("text_config", config)
     tokenizer: Any = getattr(processor, "tokenizer", processor)

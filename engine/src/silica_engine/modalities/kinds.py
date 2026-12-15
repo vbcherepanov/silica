@@ -31,6 +31,8 @@ _ASR_MODEL_TYPES: Final = frozenset({"whisper", "parakeet", "parakeet_tdt", "wav
 _VISION_MODEL_TYPES: Final = frozenset(
     {"llava", "paligemma", "idefics3", "smolvlm", "pixtral", "mllama", "internvl_chat"}
 )
+# Text models with a vision tower that only mlx-vlm implements: they have no text path to run on.
+_MLX_VLM_ONLY_MODEL_TYPES: Final = frozenset({"qwen4_moe"})
 _TTS_MODEL_TYPES: Final = frozenset(
     {"chatterbox", "qwen3_tts", "csm", "bark", "dia", "orpheus", "kugelaudio"}
 )
@@ -96,9 +98,14 @@ def _is_asr(model_dir: Path, config: dict[str, Any], readme: str) -> bool:
 
 def _is_vision(model_dir: Path, config: dict[str, Any], readme: str) -> bool:
     # Many text LLMs carry a vision_config (Qwen3.5 and 3.6 do) and run fine on the text path,
-    # so only dedicated vision-language types are routed here; others need --kind vision.
+    # so only dedicated vision-language types and those mlx-lm lacks are routed here; others need
+    # --kind vision.
     model_type = str(config.get("model_type", "")).lower()
-    return model_type.endswith("_vl") or model_type in _VISION_MODEL_TYPES
+    return (
+        model_type.endswith("_vl")
+        or model_type in _VISION_MODEL_TYPES
+        or model_type in _MLX_VLM_ONLY_MODEL_TYPES
+    )
 
 
 def _is_rerank(model_dir: Path, config: dict[str, Any], readme: str) -> bool:

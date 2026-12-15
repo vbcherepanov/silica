@@ -63,11 +63,25 @@ def _need(folder: str) -> Path:
     return path
 
 
+# Qwen4-35B-A3B at 4 bits holds 20.6 GB of weights; its n-gram table stays in the files.
+QWEN4_LIMITS = (
+    "--hard-limit-bytes",
+    str(30 * 1024**3),
+    "--memory-limit-bytes",
+    str(28 * 1024**3),
+    "--swap-limit-bytes",
+    str(8 * 1024**3),
+)
+QWEN4_MAX_WEIGHTS = 21 * 10**9
+
+
 class Client(EngineProcess):
     """A running engine plus helpers for the modality frames."""
 
-    def __init__(self, model: Path, media: Path, *extra: str) -> None:
-        super().__init__(model, *LIMITS, "--media-dir", str(media), *extra)
+    def __init__(
+        self, model: Path, media: Path, *extra: str, limits: tuple[str, ...] = LIMITS
+    ) -> None:
+        super().__init__(model, *limits, "--media-dir", str(media), *extra)
         self.media = media
         try:
             self._check_probe(model, extra)
@@ -185,6 +199,46 @@ def _red_square(path: Path) -> None:
     image = Image.new("RGB", (448, 448), "white")
     ImageDraw.Draw(image).rectangle((112, 112, 336, 336), fill=(220, 0, 0))
     image.save(path)
+
+
+def test_qwen4_answers_text_and_images_without_holding_its_ngram_table(media: Path) -> None:
+    pytest.importorskip("PIL")
+    pytest.importorskip("mlx_vlm")
+    folder = _need("Qwen4-35B-A3B-MLX-4bit")
+    picture = media / "qwen4-red-square.png"
+    _red_square(picture)
+    engine = Client(folder, media, limits=QWEN4_LIMITS)
+    questions: list[tuple[str, Any, tuple[str, ...]]] = [
+        ("q1", "What is 17*23? Answer with the number only.", ("391",)),
+        (
+            "q2",
+            [
+                {"type": "image", "path": str(picture)},
+                {"type": "text", "text": "What shape and what color is it? One sentence."},
+            ],
+            ("red", "square"),
+        ),
+    ]
+    try:
+        assert engine.ready.model.kind == "vision"
+        assert engine.ready.model.model_bytes < QWEN4_MAX_WEIGHTS
+        for request_id, content, expected in questions:
+            events = engine.request(
+                Generate(
+                    id=request_id,
+                    kind="chat",
+                    messages=[{"role": "user", "content": content}],
+                    max_tokens=48,
+                    sampling=protocol.Sampling(temperature=0.0),
+                    chat_template_kwargs={"enable_thinking": False},
+                ),
+                request_id,
+            )
+            text = "".join(d.t for e in events if isinstance(e, protocol.Step) for d in e.d)
+            assert all(word in text.lower() for word in expected), text
+        assert engine.shutdown() == 0
+    finally:
+        engine.close()
 
 
 def test_vision_describes_a_generated_image(media: Path) -> None:

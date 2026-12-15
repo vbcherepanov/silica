@@ -16,7 +16,7 @@ import mmap
 import os
 import struct
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +62,10 @@ _DTYPES: Final[dict[str, tuple[Any, Any]]] = {
     "U64": (np.uint64, None),
     "BOOL": (np.bool_, None),
 }
+
+
+# Says by name which tensors are left out of a load.
+Skip = Callable[[str], bool]
 
 
 class SafetensorsError(ValueError):
@@ -154,8 +158,8 @@ def _to_array(buffer: mmap.mmap, lead: int, spec: TensorSpec) -> mx.array:
     return array
 
 
-def load_safetensors(path: str | os.PathLike[str]) -> dict[str, mx.array]:
-    """Load every tensor of one shard into evaluated MLX arrays without caching file pages.
+def load_safetensors(path: str | os.PathLike[str], skip: Skip | None = None) -> dict[str, mx.array]:
+    """Load the tensors of one shard into evaluated MLX arrays without caching file pages.
 
     A reader thread fetches the next tensor while the current one is copied into MLX memory.
     """
@@ -164,6 +168,8 @@ def load_safetensors(path: str | os.PathLike[str]) -> dict[str, mx.array]:
         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
         file_size = os.fstat(fd).st_size
         specs, data_start = parse_header(fd, file_size)
+        if skip is not None:
+            specs = [spec for spec in specs if not skip(spec.name)]
         buffer_size = (
             _round_up(max((spec.end - spec.start for spec in specs), default=0))
             + 2 * IO_ALIGN_BYTES
@@ -199,7 +205,7 @@ def load_safetensors(path: str | os.PathLike[str]) -> dict[str, mx.array]:
 
 
 @contextlib.contextmanager
-def uncached_loading() -> Iterator[None]:
+def uncached_loading(skip: Skip | None = None) -> Iterator[None]:
     """Route ``mx.load`` of ``.safetensors`` files through :func:`load_safetensors`.
 
     Anything the reader cannot handle (other formats, extra arguments, unsupported dtypes)
@@ -215,7 +221,7 @@ def uncached_loading() -> Iterator[None]:
             and not kwargs
         ):
             try:
-                return load_safetensors(file)
+                return load_safetensors(file, skip)
             except SafetensorsError:
                 return original(str(file))
         return original(file, *args, **kwargs)
@@ -258,7 +264,7 @@ def evict_file_cache(path: str | os.PathLike[str]) -> bool:
 
 
 @contextlib.contextmanager
-def evicting_loading() -> Iterator[None]:
+def evicting_loading(skip: Skip | None = None) -> Iterator[None]:
     """Load shards with the stock reader, then drop each shard's cached pages."""
     original = mx.load
 
@@ -269,6 +275,8 @@ def evicting_loading() -> Iterator[None]:
             and Path(file).suffix == SAFETENSORS_SUFFIX
             and isinstance(result, dict)
         ):
+            if skip is not None:
+                result = {name: value for name, value in result.items() if not skip(name)}
             mx.eval(list(result.values()))
             evict_file_cache(file)
         return result
@@ -302,13 +310,17 @@ def resolve_strategy(
     return "stock" if cached else "evict"
 
 
-def loading(strategy: str) -> contextlib.AbstractContextManager[None]:
-    """Context manager for the named load strategy: ``evict``, ``nocache`` or ``stock``."""
+def loading(strategy: str, skip: Skip | None = None) -> contextlib.AbstractContextManager[None]:
+    """Context manager for the named load strategy: ``evict``, ``nocache`` or ``stock``.
+
+    `skip` names tensors the model will not take from the load, so they are never read. The stock
+    reader is lazy and needs no telling.
+    """
     match strategy:
         case "evict":
-            return evicting_loading()
+            return evicting_loading(skip)
         case "nocache":
-            return uncached_loading()
+            return uncached_loading(skip)
         case "stock":
             return contextlib.nullcontext()
         case _:

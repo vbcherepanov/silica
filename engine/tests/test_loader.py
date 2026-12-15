@@ -91,6 +91,15 @@ def test_strategy_loads_identical_weights(shard: Path, strategy: str) -> None:
     _assert_equal(got, mx.load(str(shard)))
 
 
+@pytest.mark.parametrize("strategy", ["evict", "nocache"])
+def test_skipped_tensors_are_left_out(shard: Path, strategy: str) -> None:
+    with loader.loading(strategy, lambda name: name == "big"):
+        got = mx.load(str(shard))
+    want = _tensors()
+    del want["big"]
+    _assert_equal(got, want)
+
+
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_strategy_restores_mx_load(strategy: str) -> None:
     original = mx.load
@@ -119,7 +128,7 @@ def test_unsupported_dtype_falls_back_to_stock_loader(tmp_path: Path) -> None:
     mx.save_safetensors(str(path), {"x": mx.arange(8, dtype=mx.float32)})
     original = loader.load_safetensors
 
-    def refuse(_path: object) -> dict[str, mx.array]:
+    def refuse(_path: object, _skip: object) -> dict[str, mx.array]:
         raise loader.SafetensorsError("unsupported dtype")
 
     loader.load_safetensors = refuse  # type: ignore[assignment]

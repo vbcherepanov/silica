@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from silica_engine.guided.lazy import available as guides_available
 from silica_engine.llamacpp.binary import INSTALL_HINT, find_llama_server, server_version
 from silica_engine.llamacpp.embedding import EMBEDDING_SLOTS, capabilities_of, read_embedding_model
 from silica_engine.llamacpp.gguf import GgufError, GgufFolderError, gguf_weights, read_info
+from silica_engine.modalities import ngram_table
 from silica_engine.modalities import options as modality_options
 from silica_engine.modalities.asr import AsrFeatures
 from silica_engine.modalities.asr_backends import (
@@ -96,6 +98,7 @@ MIB: Final = 1 << 20
 # Embedding and rerank: activations of one packed batch of BATCH_TOKEN_BUDGET tokens, with
 # ACTIVATION_WIDTHS hidden-sized and MLP_WIDTHS intermediate-sized bf16 tensors live at once,
 # plus the allocator's fixed slack.
+LINEAR_ATTENTION: Final = "linear_attention"
 BYTES_PER_ELEMENT: Final = 2
 ACTIVATION_WIDTHS: Final = 4
 MLP_WIDTHS: Final = 2
@@ -192,6 +195,8 @@ def probe_model(model_dir: Path, options: ModalityOptions) -> Probe:
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         reason = f"{model_dir.name}/config.json does not describe a {kind.value} model: {exc!r}"
         return Probe(kind, source, None, weights, 0, False, reason)
+    if kind is Kind.VISION:
+        weights -= _mapped_bytes(model_dir, config)
     return Probe(kind, source, capabilities, weights, scratch, True, "")
 
 
@@ -358,11 +363,36 @@ def kv_bytes_per_token(text: dict[str, Any]) -> int:
     heads = int(text["num_attention_heads"])
     kv_heads = int(text.get("num_key_value_heads", heads))
     head_dim = int(text.get("head_dim", int(text["hidden_size"]) // heads))
-    return 2 * int(text["num_hidden_layers"]) * kv_heads * head_dim * BYTES_PER_ELEMENT
+    width = 2 * kv_heads * head_dim
+    # Sparse attention keeps its indexer's keys next to the KV: one per token, and one more
+    # for every compressed block of tokens.
+    if text.get("indexer_compress_ratio"):
+        index = int(text.get("indexer_kv_heads", 1)) * int(text["indexer_head_dim"])
+        width += index + math.ceil(index / int(text["indexer_compress_ratio"]))
+    return _attention_layers(text) * width * BYTES_PER_ELEMENT
+
+
+def _attention_layers(text: dict[str, Any]) -> int:
+    """Layers whose cache grows with the prompt; a recurrent layer keeps a state of fixed size."""
+    layers = int(text["num_hidden_layers"])
+    types = text.get("layer_types")
+    if not isinstance(types, list) or len(types) != layers:
+        return layers
+    return layers - types.count(LINEAR_ATTENTION)
+
+
+def _mapped_bytes(model_dir: Path, config: dict[str, Any]) -> int:
+    """Weights the engine reads from the files on demand instead of holding them."""
+    try:
+        table = ngram_table.find(model_dir, config)
+    except ngram_table.NgramTableError as exc:
+        raise UnsupportedModel(f"{model_dir.name}: {exc}") from exc
+    return table.nbytes if table is not None else 0
 
 
 def _vision(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -> Built:
     _need_safetensors(model_dir, config)
+    _mapped_bytes(model_dir, config)
     vision_config = config.get("vision_config")
     if not isinstance(vision_config, dict):
         raise UnsupportedModel(f"{model_dir.name} has no vision_config; it is not a vision model")
