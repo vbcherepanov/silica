@@ -14,10 +14,10 @@ from typing import Any, Final
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
-from silica_engine import compute_dtype, loader
-from silica_engine.config import EngineConfig
+from silica_engine import compute_dtype, loader, log
+from silica_engine.config import DRAFT_OFF, EngineConfig
 from silica_engine.memory import MIB, scratch_bytes
-from silica_engine.modalities import ngram_table
+from silica_engine.modalities import mtp, ngram_table
 from silica_engine.modalities.asr import AsrBackend
 from silica_engine.modalities.asr_families import AsrFamily, asr_family, whisper_cpp_weights
 from silica_engine.modalities.base import Handler
@@ -197,6 +197,23 @@ def _ngram_table(cfg: EngineConfig) -> ngram_table.TableInfo | None:
         raise UnsupportedModel(f"{cfg.model.name}: {exc}", Kind.VISION) from exc
 
 
+def _mtp_head(cfg: EngineConfig, model: Any, model_type: str) -> Any:
+    """The model's MTP head in the model's dtype, or None: the model works without it."""
+    folder = mtp.find_head(cfg.model, model_type) if cfg.draft != DRAFT_OFF else None
+    if folder is None:
+        return None
+    try:
+        with stage("mtp_head"):
+            head = mtp.load_head(folder, model)
+    except (OSError, ValueError, KeyError) as exc:
+        log.get("vision").warning("mtp_head_skipped", folder=str(folder), error=str(exc))
+        return None
+    dtype = compute_dtype.native_dtype(model)
+    if dtype is not None:
+        head.set_dtype(dtype)
+    return head
+
+
 def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
     from silica_engine.modalities.probe import kv_bytes_per_token  # noqa: PLC0415
     from silica_engine.modalities.vision import VisionHandler, build_text_side  # noqa: PLC0415
@@ -218,6 +235,7 @@ def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
     tokenizer: Any = getattr(processor, "tokenizer", processor)
     model_type = str(config.get("model_type", ""))
     batched = vision_batched(cfg.modality, model_type)
+    head = _mtp_head(cfg, model, model_type) if batched else None
     try:
         kv_bytes = kv_bytes_per_token(text_config)
     except (KeyError, ValueError):
@@ -234,6 +252,7 @@ def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
             processor,
             image_cache_bytes=cfg.modality.vision_image_cache_bytes,
             prefill_rows=cfg.modality.vision_prefill_rows,
+            mtp=mtp.MtpDecoder(model, head) if head is not None else None,
         )
         if batched
         else None,
@@ -242,7 +261,7 @@ def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
         samplers=SamplerFactory(SamplingDefaults.from_model(cfg.model), len(tokenizer)),
         media=MediaDir(_media_dir(cfg)),
         options=cfg.modality,
-        model_bytes=parameter_bytes(model),
+        model_bytes=parameter_bytes(model) + (parameter_bytes(head) if head is not None else 0),
         max_model_len=cfg.max_model_len
         or int(text_config.get("max_position_embeddings", FALLBACK_MAX_MODEL_LEN)),
         tokens_per_image=tokens_per_image(config.get("vision_config", {}), cfg.modality),

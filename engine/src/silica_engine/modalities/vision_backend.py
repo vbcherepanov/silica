@@ -21,7 +21,9 @@ import mlx.core as mx
 import numpy as np
 
 from silica_engine import log
+from silica_engine.draft.stats import DraftStats
 from silica_engine.modalities.kinds import UnsupportedModel
+from silica_engine.modalities.mtp import MtpDecoder
 
 Sampler = Callable[[mx.array], mx.array]
 Processor = Callable[[mx.array, mx.array], mx.array]
@@ -82,7 +84,16 @@ class BatchBackend(Protocol):
 
     def embed_ids(self, ids: list[int]) -> Embedded: ...
 
-    def runner(self, sampler: Sampler, *, greedy: bool, capacity: int) -> Runner: ...
+    def runner(
+        self, sampler: Sampler, *, greedy: bool, capacity: int, draft: bool = True
+    ) -> Runner:
+        """`draft` allows decoding with the model's MTP head, when it has one."""
+        ...
+
+    @property
+    def draft_stats(self) -> DraftStats | None:
+        """What drafting has done since the model was loaded; None without a head."""
+        ...
 
     def detokenizer(self) -> Detokenizer: ...
 
@@ -155,6 +166,8 @@ PATCHED_ATTRIBUTES: Final = (
     "mlx_vlm.generate.ar:BatchGenerator._apc_prefix_has_media_tokens",
     "mlx_vlm.apc:_free_ram_bytes",
     "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._qsa_attention",
+    "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._linear",
+    "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._linears",
 )
 
 
@@ -262,6 +275,35 @@ def install_padded_sparse_decode() -> None:
 
     forward._qsa_attention = sparse
     forward.padded_sparse_installed = True
+
+
+def install_plain_projections() -> None:
+    """Multiply several positions or rows of Qwen4 with MLX's own kernels.
+
+    mlx-vlm uses kernels of its own there, which repeat the rounding of a single-token step. They
+    cost a third of the pass (27 ms against 20 ms for two positions of the 35B on an M2 Max), and
+    the rest of the pass rounds differently anyway: on the 4-bit model in float16 the logits
+    differ from single steps by as much with them as without.
+    """
+    require_supported_mlx_vlm()
+    from mlx_vlm.models.qwen4_exp import language  # noqa: PLC0415
+
+    forward = language.Qwen4ExpBatchInvariantForward
+    if getattr(forward, "plain_projections_installed", False):
+        return
+    single, singles = forward._linear, forward._linears
+
+    def linear(self: Any, layer: Any, x: mx.array) -> Any:
+        return single(self, layer, x) if x.shape[0] == x.shape[1] == 1 else layer(x)
+
+    def linears(self: Any, layers: Any, x: mx.array) -> Any:
+        if x.shape[0] == x.shape[1] == 1:
+            return singles(self, layers, x)
+        return tuple(layer(x) for layer in layers)
+
+    forward._linear = linear
+    forward._linears = linears
+    forward.plain_projections_installed = True
 
 
 PREFIX_BLOCK_TOKENS: Final = 8
@@ -584,8 +626,16 @@ def install_prefix_reuse() -> None:
 
 
 class _Runner:
-    def __init__(self, inner: Any, manager: Any, *, whole_snapshots: bool = False) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        manager: Any,
+        *,
+        whole_snapshots: bool = False,
+        mtp: MtpDecoder | None = None,
+    ) -> None:
         self._inner = inner
+        self._mtp = mtp
         self._manager = manager
         self._whole = whole_snapshots
         self._uids: set[int] = set()
@@ -611,11 +661,37 @@ class _Runner:
         return removed
 
     def decode_step(self) -> list[Response]:
+        mtp, batch = self._mtp, self._inner._generation_batch
+        lone = mtp is not None and mtp.applies(batch)
+        if mtp is not None and lone and mtp.wants(batch):
+            return self._mtp_step(mtp, batch)
         responses: list[Response] = self._inner.decode_step()
+        if mtp is not None:
+            if lone:
+                mtp.plain_step()
+            else:
+                mtp.interrupted()
         return responses
+
+    def _mtp_step(self, mtp: MtpDecoder, batch: Any) -> list[Response]:
+        uid = int(batch.uids[0])
+        with mx.stream(self._inner.stream):
+            result = mtp.run(batch)
+            record = _RECORDS.get(uid)
+            if record is not None:
+                record.generated.extend(result.tokens)
+            if result.reason is not None:
+                batch.filter([])
+        last = len(result.tokens) - 1
+        return [
+            batch.Response(uid, token, 0.0, result.reason if index == last else None)
+            for index, token in enumerate(result.tokens)
+        ]
 
     def prefill_step(self) -> dict[int, int]:
         self._store_deferred()
+        if self._mtp is not None and self._inner.has_pending_prompts:
+            self._mtp.interrupted()
         progress = self._inner.prefill_step()
         return {int(row.uid): int(row.cached_tokens) for row in progress}
 
@@ -663,8 +739,15 @@ class _Runner:
 
 class MlxVlmBackend:
     def __init__(
-        self, model: Any, processor: Any, *, image_cache_bytes: int = 0, prefill_rows: int = 2
+        self,
+        model: Any,
+        processor: Any,
+        *,
+        image_cache_bytes: int = 0,
+        prefill_rows: int = 2,
+        mtp: MtpDecoder | None = None,
     ) -> None:
+        self._mtp = mtp
         self._model = model
         self._processor = processor
         self._prefill_rows = prefill_rows
@@ -676,6 +759,7 @@ class MlxVlmBackend:
         require_supported_mlx_vlm()
         install_deepstack_merge()
         install_padded_sparse_decode()
+        install_plain_projections()
         tower = getattr(model, "vision_tower", None)
         if tower is not None and image_cache_bytes > 0:
             cache_vision_tower(tower, ImageFeatureCache(image_cache_bytes))
@@ -767,7 +851,13 @@ class MlxVlmBackend:
             kwargs["_apc_semantic_hash"] = self._semantic_hash(pixels, digest)
         return Embedded(ids=cast(list[int], input_ids.squeeze(0).tolist()), kwargs=kwargs)
 
-    def runner(self, sampler: Sampler, *, greedy: bool, capacity: int) -> Runner:
+    @property
+    def draft_stats(self) -> DraftStats | None:
+        return self._mtp.stats if self._mtp is not None else None
+
+    def runner(
+        self, sampler: Sampler, *, greedy: bool, capacity: int, draft: bool = True
+    ) -> Runner:
         from mlx_vlm.generate.ar import BatchGenerator  # noqa: PLC0415
 
         self._runners += 1
@@ -789,7 +879,12 @@ class MlxVlmBackend:
         if not hasattr(inner, "_generation_batch"):
             raise IncompatibleMlxVlm("mlx-vlm's BatchGenerator no longer keeps _generation_batch")
         inner.uid_count = self._runners * _UID_SPAN
-        return _Runner(inner, self._prefix, whole_snapshots=self._whole_snapshots)
+        return _Runner(
+            inner,
+            self._prefix,
+            whole_snapshots=self._whole_snapshots,
+            mtp=self._mtp if draft else None,
+        )
 
     def detokenizer(self) -> Detokenizer:
         from mlx_vlm.tokenizer_utils import make_streaming_detokenizer  # noqa: PLC0415

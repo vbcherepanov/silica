@@ -583,6 +583,9 @@ class ModalityRuntime:
             prompt_tokens_total=c.prompt_tokens,
             generation_tokens_total=c.generation_tokens,
             steps_total=c.steps,
+            draft_tokens_total=c.draft_tokens,
+            draft_accepted_total=c.draft_accepted,
+            draft_passes_total=c.draft_passes,
             modality=c.fields(self._handler.kind, busy=self.busy, queued=self.queued),
         )
 

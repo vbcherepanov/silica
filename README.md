@@ -226,7 +226,7 @@ Known weak spots, in the order they will be worked on:
 6. Invalid tool calls at 128 clients on the 35B model.
 7. Smaller gaps: vision generation speed, switching to a very small model.
 
-Not planned yet: a draft model for speculative decoding (prompt-lookup is the default), and image generation inside the bundled app (it needs a separate Python because of torch).
+Not planned yet: a separate draft model for speculative decoding (prompt-lookup is the default; Qwen4 can use its own MTP head from a `mtp` folder next to the weights), and image generation inside the bundled app (it needs a separate Python because of torch).
 
 ## Contributing
 

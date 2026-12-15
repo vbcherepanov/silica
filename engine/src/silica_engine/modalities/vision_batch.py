@@ -207,6 +207,9 @@ class BatchEngine:
                     self._samplers.sampler(sampling),
                     greedy=resolved.temperature == 0,
                     capacity=self._capacity,
+                    # A seed promises the same stream every time; guesses change how the
+                    # random numbers are spent.
+                    draft=not seeded,
                 )
             )
         processors = self._samplers.logits_processors(sampling)
@@ -228,7 +231,9 @@ class BatchEngine:
         for key, group in list(self._groups.items()):
             self._cancel(group, done)
             if group.rows:
-                for response in group.runner.decode_step():
+                responses = group.runner.decode_step()
+                self._count_drafts(group)
+                for response in responses:
                     row = group.rows.get(response.uid)
                     if row is not None:
                         self._token(group, response.uid, row, response, done)
@@ -243,6 +248,15 @@ class BatchEngine:
             self._wired.close()
             self._wired = ExitStack()
         return done
+
+    def _count_drafts(self, group: Group) -> None:
+        stats = self._backend.draft_stats
+        if stats is None:
+            return
+        counters = next(iter(group.rows.values())).ctx.counters
+        counters.draft_tokens = stats.drafted
+        counters.draft_accepted = stats.accepted
+        counters.draft_passes = stats.passes
 
     def _cancel(self, group: Group, done: list[RowDone]) -> None:
         for uid, row in list(group.rows.items()):

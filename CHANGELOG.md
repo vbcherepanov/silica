@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Qwen4-35B-A3B (`qwen4_moe`), text and image input, through the vision kind and mlx-vlm. Up to four requests decode together, and a conversation reuses the cache of its earlier turns, replies included. Use a conversion made with mlx-vlm, such as `lmstudio-community/Qwen4-35B-A3B-MLX-4bit`; the mlx-lm layout is refused with the reason. The model's n-gram table (11.5 GB of the 4-bit build) is read from the checkpoint files on demand instead of being held in memory: 20.6 GB of weights instead of 32.1 GB, with identical output.
+- Qwen4 decodes with its own next-token head (MTP) when the head lies in a `mtp` folder next to the weights, as mlx-vlm's `split_qwen4_exp_mtp` writes it. It works for a lone request without output constraints, penalties or a seed; the engine measures whether guessing pays and stops when it does not. 35B 4-bit on an M2 Max, 300-token greedy answers: JSON 101 tok/s (58 without the head), code 79 (58), English 72 (57), Russian 62 (57).
+
+### Changed
+
+- Qwen4: passes over several tokens or requests use MLX's own matmul kernels instead of mlx-vlm's; a two-token pass takes 20 ms instead of 27.
 
 ### Fixed
 

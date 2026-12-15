@@ -9,6 +9,7 @@ import mlx.core as mx
 import pytest
 from test_modal_vision import FakeProcessor, FakeText
 
+from silica_engine.draft.stats import DraftStats
 from silica_engine.modalities.base import ContinuousHandler, Counters, JobContext
 from silica_engine.modalities.capabilities import vision_batched, vision_concurrency
 from silica_engine.modalities.media import MediaDir
@@ -92,6 +93,8 @@ class FakeBackend:
         self.wired_depth = 0
         self.max_wired_depth = 0
         self.prefix_budget = -1
+        self.drafting: list[bool] = []
+        self.draft_stats: DraftStats | None = None
 
     def embed(self, prompt: str, images: list[Any]) -> Embedded:
         return Embedded(ids=list(range(10 + 5 * len(images))), kwargs={})
@@ -99,8 +102,11 @@ class FakeBackend:
     def embed_ids(self, ids: list[int]) -> Embedded:
         return Embedded(ids=ids, kwargs={})
 
-    def runner(self, sampler: Callable[..., Any], *, greedy: bool, capacity: int) -> FakeRunner:
+    def runner(
+        self, sampler: Callable[..., Any], *, greedy: bool, capacity: int, draft: bool = True
+    ) -> FakeRunner:
         runner = FakeRunner(self)
+        self.drafting.append(draft)
         self.runners.append(runner)
         return runner
 
@@ -267,6 +273,26 @@ def test_seeded_hot_requests_never_share_a_batch(media: MediaDir) -> None:
     _start(handler, _op("b", sampling=hot))
     assert len(backend.runners) == 2
     _drain(handler)
+
+
+def test_seeded_hot_requests_are_not_drafted(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _handler(media, backend)
+    _start(handler, _op("a", sampling=Sampling(temperature=0.7, seed=3)))
+    _start(handler, _op("b", sampling=Sampling(temperature=0.7)))
+    _start(handler, _op("c", sampling=Sampling(temperature=0.0, seed=3)))
+    assert backend.drafting == [False, True, True]
+    _drain(handler)
+
+
+def test_draft_totals_reach_the_engine_counters(media: MediaDir) -> None:
+    backend = FakeBackend()
+    backend.draft_stats = DraftStats(drafted=9, accepted=6, passes=3)
+    handler = _handler(media, backend)
+    _, ctx = _start(handler, _op("a"))
+    _drain(handler)
+    counters = ctx.ctx.counters
+    assert (counters.draft_tokens, counters.draft_accepted, counters.draft_passes) == (9, 6, 3)
 
 
 def test_room_follows_the_number_of_rows(media: MediaDir) -> None:

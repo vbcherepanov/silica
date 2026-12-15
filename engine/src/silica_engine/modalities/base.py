@@ -44,6 +44,9 @@ class Counters:
     prompt_tokens: int = 0
     generation_tokens: int = 0
     steps: int = 0
+    draft_tokens: int = 0
+    draft_accepted: int = 0
+    draft_passes: int = 0
 
     def fields(self, kind: Kind, *, busy: bool, queued: int) -> dict[str, Any]:
         return {
