@@ -115,6 +115,11 @@ VISION_ROW_PROMPT_TOKENS: Final = 512
 VISION_ROW_NEW_TOKENS: Final = 1024
 ENCODER_WIDTHS: Final = 16
 DEFAULT_ENCODER_HIDDEN: Final = 1024
+# A text model with hyper-connections carries `hc_count` hidden streams through every layer, so
+# reading a prompt holds far more than the KV cache. Streams x hidden size x one chunk of the
+# prompt, HYPER_WIDTHS tensors at once; calibrated on Qwen4-35B-A3B (tests/test_modal_peaks.py).
+HYPER_CHUNK_TOKENS: Final = 2048
+HYPER_WIDTHS: Final = 48
 
 # ASR: the decoded float32 audio of max_audio_seconds, plus the encoder working set of one
 # chunk, calibrated on Parakeet-TDT 0.6B (1.5 GiB for a 120 s chunk), plus the slack.
@@ -372,6 +377,15 @@ def kv_bytes_per_token(text: dict[str, Any]) -> int:
     return _attention_layers(text) * width * BYTES_PER_ELEMENT
 
 
+def _hyper_connection_bytes(text: dict[str, Any]) -> int:
+    streams = int(text.get("hc_count", 1))
+    if streams <= 1:
+        return 0
+    return (
+        streams * int(text["hidden_size"]) * HYPER_CHUNK_TOKENS * HYPER_WIDTHS * BYTES_PER_ELEMENT
+    )
+
+
 def _attention_layers(text: dict[str, Any]) -> int:
     """Layers whose cache grows with the prompt; a recurrent layer keeps a state of fixed size."""
     layers = int(text["num_hidden_layers"])
@@ -409,7 +423,7 @@ def _vision(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -
     row = (per_image + VISION_ROW_PROMPT_TOKENS + VISION_ROW_NEW_TOKENS) * kv
     row += patches * hidden * ENCODER_WIDTHS * BYTES_PER_ELEMENT
     concurrency = vision_concurrency(options, str(config.get("model_type", "")))
-    scratch += (concurrency - 1) * row
+    scratch += (concurrency - 1) * row + _hyper_connection_bytes(_text_config(config))
     structured = STRUCTURED_OUTPUT if guides_available(model_dir) else ()
     return vision_capabilities(options, structured, concurrency), int(
         scratch * VISION_SAFETY_FACTOR

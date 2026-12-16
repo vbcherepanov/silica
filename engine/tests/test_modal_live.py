@@ -63,7 +63,8 @@ def _need(folder: str) -> Path:
     return path
 
 
-# Qwen4-35B-A3B at 4 bits holds 20.6 GB of weights; its n-gram table stays in the files.
+# Qwen4-35B-A3B at 4 bits holds 20.6 GB of weights and 0.5 GB of its MTP head, when one is
+# installed; its n-gram table (11.5 GB) stays in the files.
 QWEN4_LIMITS = (
     "--hard-limit-bytes",
     str(30 * 1024**3),
@@ -72,7 +73,7 @@ QWEN4_LIMITS = (
     "--swap-limit-bytes",
     str(8 * 1024**3),
 )
-QWEN4_MAX_WEIGHTS = 21 * 10**9
+QWEN4_MAX_WEIGHTS = 21_500_000_000
 
 
 class Client(EngineProcess):

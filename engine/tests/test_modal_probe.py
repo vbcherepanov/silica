@@ -74,6 +74,14 @@ def test_embedding_folder(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert out["capabilities"]["embedding"]["max_batch"] == options.max_batch
 
 
+def test_hyper_connections_reserve_memory_for_every_stream() -> None:
+    plain = {"hidden_size": 2048}
+    assert probe._hyper_connection_bytes(plain) == 0
+    assert probe._hyper_connection_bytes({**plain, "hc_count": 1}) == 0
+    one_stream = 2048 * probe.HYPER_CHUNK_TOKENS * probe.HYPER_WIDTHS * probe.BYTES_PER_ELEMENT
+    assert probe._hyper_connection_bytes({**plain, "hc_count": 4}) == 4 * one_stream
+
+
 def test_kind_override_is_reported(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     folder = tmp_path / "toy"
     make_embedding(folder)

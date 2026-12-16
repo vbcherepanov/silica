@@ -91,7 +91,9 @@ TEXT_MLP_WIDTHS: Final = 2
 # Hidden-sized float16 tensors alive per patch (vision) or frame (audio) while a tower runs.
 TOWER_ACTIVATION_WIDTHS: Final = 16
 HALF_BYTES: Final = 2
-SLACK_BYTES: Final = 256 * 1024 * 1024
+# What the process holds besides weights and activations: the load alone peaks 3 GB above the
+# weights. Measured with tests/test_modal_peaks.py, with 15 percent of headroom.
+BASE_BYTES: Final = 1408 * 1024 * 1024
 
 
 def omni_scratch_bytes(config: OmniConfig, options: ModalityOptions) -> int:
@@ -109,4 +111,4 @@ def omni_scratch_bytes(config: OmniConfig, options: ModalityOptions) -> int:
         * TOWER_ACTIVATION_WIDTHS
         * HALF_BYTES
     )
-    return BATCH_TOKEN_BUDGET * per_token + max(vision, audio) + SLACK_BYTES
+    return BATCH_TOKEN_BUDGET * per_token + max(vision, audio) + BASE_BYTES
