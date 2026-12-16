@@ -1,6 +1,6 @@
 [project]
 name = "silica-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Silica inference engine: continuous batching, length lanes and a two-tier prefix cache on MLX"
 authors = [
     { name = "Vitalii Cherepanov", email = "vbcherepanov@gmail.com" }

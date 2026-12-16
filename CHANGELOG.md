@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
 
 - Qwen4-35B-A3B (`qwen4_moe`), text and image input, through the vision kind and mlx-vlm. Up to four requests decode together, and a conversation reuses the cache of its earlier turns, replies included. Use a conversion made with mlx-vlm, such as `lmstudio-community/Qwen4-35B-A3B-MLX-4bit`; the mlx-lm layout is refused with the reason. The model's n-gram table (11.5 GB of the 4-bit build) is read from the checkpoint files on demand instead of being held in memory: 20.6 GB of weights instead of 32.1 GB, with identical output.
@@ -17,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Qwen4: rows of different length that decode together keep the model's sparse attention; mlx-vlm drops it for a row longer than 2048 tokens.
+- The first token after a pause no longer waits for macOS to bring the weights back to the GPU. The engine keeps them resident for three minutes after the last request. Qwen4-35B-A3B on an M2 Max after 5 to 15 idle seconds: 0.2 s to the first token, 0.6 to 0.8 s before; Qwen3.6-35B-A3B: 0.13 to 0.15 s, 0.5 s before.
+- WeMM-Embedding-Omni reserves 1.1 GiB more working memory. A full batch of long texts could pass the old reserve (5.38 GB used, 5.07 GB granted), and the system stops a process that does.
 
 ## [0.1.0] - 2026-12-14
 
@@ -38,4 +42,5 @@ First public release.
 - GGUF chat models need `llama-server` from llama.cpp (`brew install llama.cpp`).
 - See the roadmap in the README for performance gaps measured on 2026-12-14.
 
+[0.2.0]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.0
 [0.1.0]: https://github.com/vbcherepanov/silica/releases/tag/v0.1.0

@@ -34,6 +34,7 @@ If you are looking for a **vLLM alternative for Mac** or an **Ollama alternative
 - **Custom Metal kernels** for hot decode paths such as fused mixture-of-experts (see [performance notes](docs/performance-notes.md)).
 - **Grammar-guided output**: JSON schema, `json_object`, regex, GBNF and Lark grammars, and forced tool calls that are valid by construction.
 - **Prompt-lookup drafting** (speculative decoding without a draft model).
+- **Qwen4-35B-A3B**, text and images, with its own next-token head (MTP) when one is installed: 101 tok/s on JSON, 79 on code and 72 on English prose for one client on an M2 Max, against 57 to 58 without the head. See [Qwen4](https://runsilica.com/docs/vision/#qwen4).
 - **Model lifecycle**: lazy load, idle unload, standby engines, automatic switching, aliases, routing rules (send short chats to a small model, long ones to a big one).
 - **Model hub**: `silica search` and `silica pull` for Hugging Face, with pause, resume and a fit check.
 - **Observability**: Prometheus metrics with vLLM-compatible names (`vllm:*`) plus `silica:*`.
