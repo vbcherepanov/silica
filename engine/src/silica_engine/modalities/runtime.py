@@ -25,6 +25,7 @@ from silica_engine import log
 from silica_engine.config import DEFAULT_PRIORITY_AGING_S
 from silica_engine.early_cancel import EarlyCancels
 from silica_engine.errors import InvalidRequest, Overloaded, RequestRejected
+from silica_engine.keepwarm import KeepWarm
 from silica_engine.memory import MemoryGovernor, Reading, SwapPolicy, SwapWatch
 from silica_engine.modalities.base import (
     ContinuousHandler,
@@ -202,6 +203,7 @@ class ModalityRuntime:
         self._admitting.set()
         self._contexts: dict[str, JobContext] = {}
         self._early_cancels = EarlyCancels()
+        self._keep_warm = KeepWarm()
         self._lock = threading.Lock()
         self._fatal: FatalEngineError | None = None
         self._failures = 0
@@ -319,6 +321,8 @@ class ModalityRuntime:
                 item = self._queue.get(WORKER_POLL_S)
                 if item is not None:
                     self._run_job(*item)
+                else:
+                    self._keep_warm.tick()
         for waiting in self._queue.drain():
             self._counters.cancelled += 1
             self._emit(self._handler.cancelled(waiting))
@@ -350,6 +354,7 @@ class ModalityRuntime:
             self._counters.compute_ms += ctx.elapsed_ms()
             self._end(job.id)
             mx.clear_cache()
+            self._keep_warm.used()
 
     def _run_merging(self, handler: MergingHandler) -> None:
         """Serve queued requests in groups: the first one, plus whatever fits next to it."""
@@ -357,6 +362,7 @@ class ModalityRuntime:
         while not self._stopped.is_set():
             first = self._queue.get(WORKER_POLL_S)
             if first is None:
+                self._keep_warm.tick()
                 continue
             items, tokens = handler.size(first[0])
 
@@ -392,6 +398,7 @@ class ModalityRuntime:
         self._counters.compute_ms += (time.perf_counter() - started) * 1000.0
         if sum(handler.size(job)[1] for job, _ in group) >= CLEAR_CACHE_MIN_TOKENS:
             mx.clear_cache()
+        self._keep_warm.used()
 
     def _settle(
         self, job: Prepared[Any], ctx: JobContext, exc: Exception, *, count_failure: bool = True
@@ -438,6 +445,8 @@ class ModalityRuntime:
                     self._run_job(*item)
             if handler.active() > 0:
                 self._advance(handler)
+            elif item is None:
+                self._keep_warm.tick()
         # Rows still decoding are cancelled, which sends each its terminal frame.
         with self._lock:
             for ctx in self._contexts.values():
@@ -496,6 +505,7 @@ class ModalityRuntime:
             self._end(row.id)
         if done:
             mx.clear_cache()
+            self._keep_warm.used()
 
     @staticmethod
     def _discard(ctx: JobContext) -> None:

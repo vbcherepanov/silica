@@ -43,6 +43,7 @@ from silica_engine.early_cancel import EarlyCancels
 from silica_engine.errors import InvalidRequest
 from silica_engine.guided.batch import MAX_STATE_DEFER_STEPS
 from silica_engine.guided.guard import Guard
+from silica_engine.keepwarm import KeepWarm
 from silica_engine.memory import (
     MemoryGovernor,
     Pressure,
@@ -299,6 +300,7 @@ class Scheduler:
         self._counters = _Counters()
         self._draft_stats = DraftStats()
         self._early_cancels = EarlyCancels()
+        self._keep_warm = KeepWarm()
 
     # --- thread-safe entry points --------------------------------------------------------------
 
@@ -345,6 +347,7 @@ class Scheduler:
             deltas: list[Delta] = []
             if self._lanes:
                 self._step(deltas)
+                self._keep_warm.used()
             elif not self._waiting:
                 self._cache.persist_one()
             if deltas:
@@ -358,7 +361,7 @@ class Scheduler:
         elif self._waiting:
             timeout = BLOCKED_POLL_S
         else:
-            timeout = self._config.stats_interval_s
+            timeout = self._keep_warm.wait_s(self._config.stats_interval_s)
         quiet_s = self._config.admission_gather_ms / 1000.0
         gather_until: float | None = None
         was_idle = not self._running
@@ -370,6 +373,8 @@ class Scheduler:
                     else self._inbox.get(timeout=timeout)
                 )
             except queue.Empty:
+                if was_idle:
+                    self._keep_warm.tick()
                 return
             timeout = None
             if isinstance(command, _Submit):
