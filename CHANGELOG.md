@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
+### Added
+
+- The app updates itself: it looks for a new version at launch and once a day, shows what is new, and downloads and installs it when you press Update. The server is stopped only after the new version has been downloaded and verified, and it starts again afterwards. An update must be signed by the same developer and notarized by Apple. The automatic check can be turned off under Settings, About.
+- Settings, About: version, updates, links and ways to support the project.
+
+### Fixed
+
+- A `<think>` in a message no longer turns the whole answer into reasoning. Models whose template leaves thinking to the model, such as Qwen3-8B, returned an empty answer to a question that mentioned the tag.
+
+### Security
+
+- Control tokens such as `<|im_end|>` in the text of `user` and `tool` messages reach the model as ordinary text, so such text cannot close its turn and open a system one. This covers chat models on MLX, Qwen4 and other vision models included when the request has no image. Requests with images and GGUF models are not covered yet.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
@@ -42,5 +57,6 @@ First public release.
 - GGUF chat models need `llama-server` from llama.cpp (`brew install llama.cpp`).
 - See the roadmap in the README for performance gaps measured on 2026-12-14.
 
+[0.2.1]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.1
 [0.2.0]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.0
 [0.1.0]: https://github.com/vbcherepanov/silica/releases/tag/v0.1.0

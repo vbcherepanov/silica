@@ -110,15 +110,17 @@ public final class FakeUnixServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let toClose: [Int32] = lock.withLock {
+        let listener: Int32 = lock.withLock {
             stopped = true
-            let all = Array(clients) + (listenFD >= 0 ? [listenFD] : [])
-            listenFD = -1
-            return all
+            // Each connection is closed by the thread that serves it, which this wakes. Closing it here as well would
+            // close the number twice, and by then it may belong to a pipe of another test.
+            for client in clients { shutdown(client, SHUT_RDWR) }
+            defer { listenFD = -1 }
+            return listenFD
         }
-        for fd in toClose {
-            shutdown(fd, SHUT_RDWR)
-            close(fd)
+        if listener >= 0 {
+            shutdown(listener, SHUT_RDWR)
+            close(listener)
         }
         unlink(path)
     }
@@ -144,8 +146,11 @@ public final class FakeUnixServer: @unchecked Sendable {
 
     private func serve(_ fd: Int32) {
         defer {
-            let owned = lock.withLock { clients.remove(fd) != nil }
-            if owned { close(fd) }
+            // Under the lock, so `stop` never shuts down a number that has already been given to someone else.
+            lock.withLock {
+                clients.remove(fd)
+                close(fd)
+            }
         }
         guard let request = readRequest(fd) else { return }
         lock.withLock { recorded.append(request) }

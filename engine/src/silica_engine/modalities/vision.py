@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 import msgspec
 from mlx_lm.generate import make_text_state_machine
 
+from silica_engine.control_tokens import ControlTokens
 from silica_engine.errors import ContextLengthExceeded, TemplateError
 from silica_engine.modalities.base import (
     Description,
@@ -54,6 +55,7 @@ from silica_engine.modalities.vision_batch import (
 from silica_engine.prompt import (
     STATE_NORMAL,
     THINKING_NONE,
+    generation_prompt,
     initial_state,
     normalize_tool_calls,
     thinking_of,
@@ -128,6 +130,9 @@ class Plan:
     echo_text: str | None
     wanted: int
     bound: int
+    # The model is fed `tokens`, not `prompt`: a completion, or a chat whose text had to be
+    # encoded piece by piece to keep control tokens in it from taking effect.
+    from_tokens: bool = False
 
 
 class VisionHandler:
@@ -156,6 +161,7 @@ class VisionHandler:
         self._processor = processor
         self._tokenizer = getattr(processor, "tokenizer", processor)
         self._text = text.tokenizer
+        self._control = ControlTokens(self._text)
         self._guides = text.guides
         self._machine = make_text_state_machine(text.tokenizer)
         self._stream_generate = stream_generate
@@ -351,13 +357,12 @@ class VisionHandler:
         self, request_id: str, op: Tokenize, messages: list[dict[str, Any]] | None, ctx: JobContext
     ) -> None:
         if messages is not None:
-            rendered = self._render(
+            _, tokens, _ = self._encode_chat(
                 messages,
                 op.chat_template_kwargs or {},
                 tools=op.tools or None,
                 add_generation_prompt=op.add_generation_prompt,
             )
-            tokens = list(self._tokenizer.encode(rendered, add_special_tokens=False))
         elif op.text is not None:
             tokens = list(self._tokenizer.encode(op.text, add_special_tokens=op.add_special_tokens))
         else:
@@ -387,6 +392,36 @@ class VisionHandler:
         except Exception as exc:
             raise TemplateError(f"chat template failed: {exc}") from exc
         return str(rendered)
+
+    def _encode_chat(
+        self,
+        messages: list[dict[str, Any]],
+        kwargs: dict[str, Any],
+        *,
+        tools: list[dict[str, Any]] | None,
+        add_generation_prompt: bool,
+        images: bool = False,
+    ) -> tuple[str, list[int], bool]:
+        """The prompt, its tokens, and whether the model must be fed those tokens. With images
+        the processor has to tokenize the prompt itself, so its text is taken as it is."""
+        shielded, found = (messages, False) if images else self._control.shield(messages)
+        prompt = self._render(
+            shielded, kwargs, tools=tools, add_generation_prompt=add_generation_prompt
+        )
+        if found:
+            return prompt, self._control.encode(prompt), True
+        return prompt, list(self._tokenizer.encode(prompt, add_special_tokens=False)), False
+
+    def _reply_opening(self, job: VisionJob, messages: list[dict[str, Any]]) -> list[int]:
+        """The tokens the template adds for the reply to continue from."""
+        if not (self._text.has_thinking and job.add_generation_prompt):
+            return []
+        text = generation_prompt(
+            lambda add: self._render(
+                messages, job.template_kwargs, tools=job.tools, add_generation_prompt=add
+            )
+        )
+        return list(self._tokenizer.encode(text, add_special_tokens=False))
 
     def _scale(self, size: tuple[int, int]) -> float:
         """Factor (<= 1) that brings an image of `size` under the pixel budget."""
@@ -424,18 +459,19 @@ class VisionHandler:
         """Render and measure a request: its tokens, where its reply starts, the room it needs."""
         echo_text: str | None = None
         if job.messages is not None:
-            prompt = self._render(
+            prompt, tokens, from_tokens = self._encode_chat(
                 job.messages,
                 job.template_kwargs,
                 tools=job.tools,
                 add_generation_prompt=job.add_generation_prompt,
+                images=bool(job.image_paths),
             )
-            tokens = list(self._tokenizer.encode(prompt, add_special_tokens=False))
-            state = initial_state(self._text, tokens)
-            thinking = thinking_of(self._text, tokens, state)
+            opening = self._reply_opening(job, job.messages)
+            state = initial_state(self._text, opening)
+            thinking = thinking_of(self._text, opening, state)
         else:
             tokens, text = self._completion_tokens(job.prompt)
-            prompt, state, thinking = "", STATE_NORMAL, THINKING_NONE
+            prompt, state, thinking, from_tokens = "", STATE_NORMAL, THINKING_NONE, True
             echo_text = text if job.echo else None
         images = len(job.image_paths)
         bound = len(tokens) + images * self._tokens_per_image
@@ -447,7 +483,7 @@ class VisionHandler:
                 f"{images} images) plus {max(wanted, 1)} to generate; the model's context "
                 f"is {self._max_model_len}"
             )
-        return Plan(prompt, tokens, state, thinking, echo_text, wanted, bound)
+        return Plan(prompt, tokens, state, thinking, echo_text, wanted, bound, from_tokens)
 
     def _run_of(self, job: VisionJob, plan: Plan) -> Run:
         return Run(
@@ -467,10 +503,10 @@ class VisionHandler:
         images = self._load_images(job.image_paths)
         run = self._run_of(job, plan)
         inputs: dict[str, Any] = {}
-        if job.messages is not None:
-            inputs["image"] = images or None
-        else:
+        if plan.from_tokens:
             inputs["input_ids"] = _as_input_ids(plan.tokens)
+        else:
+            inputs["image"] = images or None
         processors = self._samplers.logits_processors(job.sampling)
         ctx.counters.images += len(images)
         ctx.counters.items += len(images)
@@ -579,9 +615,7 @@ class VisionHandler:
         self._waiting_plans.pop(job.id, None)
         images = self._load_images(data.image_paths)
         embedded = (
-            engine.embed(plan.prompt, images)
-            if data.messages is not None
-            else engine.embed_ids(plan.tokens)
+            engine.embed_ids(plan.tokens) if plan.from_tokens else engine.embed(plan.prompt, images)
         )
         ctx.counters.images += len(images)
         ctx.counters.items += len(images)

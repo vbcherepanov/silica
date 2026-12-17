@@ -98,6 +98,14 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 scripts/verify-bundle.sh build/rele
 
 It starts the gateway and the Python from inside the bundle, sends one request each for chat, vision, text to speech, speech to text, embeddings and rerank, then requires that `codesign --verify --deep --strict` still passes and that no file appeared in the bundle. Run it once without the two variables to prove that the precompiled bytecode alone keeps the bundle untouched. The state directory path must be short (a Unix socket path is limited to 103 bytes).
 
+Publish in this order, because installed copies (0.2.1 and later) act on the last step:
+
+1. The GitHub release `v<version>` with the disk image. Check that the download address answers.
+2. The Homebrew cask: `version` and `sha256`.
+3. The site: `release` in `site.config.json` (`version`, `file`, `size` in bytes, `sizeMb`, `sha256`, `notes`), `downloadUrl`, then build and deploy. The build writes `https://runsilica.com/updates.json`, which the app reads at launch and once a day. Deployed before step 1, it would offer an update that cannot be downloaded.
+
+`notes` needs at least `en`; the app shows the interface language when it is there and English otherwise.
+
 If notarisation says `Invalid`, read the reasons with `xcrun notarytool log <submission-id> --keychain-profile silica-notary`.
 
 ## Sizes (Developer ID build with the engine; Python 3.13.5, engine 0.1.0)

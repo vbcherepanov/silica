@@ -12,6 +12,8 @@ struct SettingsTabs: View {
                 .tag(SettingsTab.connection)
             ServerSettingsView(model: app.serverSettings, hubToken: app.hubToken).tabItem { Label("Server", systemImage: "server.rack") }
                 .tag(SettingsTab.server)
+            AboutView(app: app).tabItem { Label("About", systemImage: "info.circle") }
+                .tag(SettingsTab.about)
         }
         .frame(width: 640, height: 700)
         .environment(\.locale, Loc.locale)

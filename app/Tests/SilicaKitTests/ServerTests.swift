@@ -264,7 +264,7 @@ import Testing
         defer { cleanup() }
         let server = controller(script: try script("trap '' TERM\n" + Self.serving), grace: 0.5)
         #expect(await server.start())
-        guard case .running(let pid) = server.state else { Issue.record("not running"); return }
+        guard case .running(let pid) = server.state else { Issue.record("state \(server.state)"); return }
         let began = Date()
         await server.stop()
         #expect(Date().timeIntervalSince(began) >= 0.45)
@@ -284,7 +284,7 @@ import Testing
         defer { cleanup() }
         let server = controller(script: try script("trap '' TERM\n" + Self.serving), grace: 0.3)
         #expect(await server.start())
-        guard case .running(let pid) = server.state else { Issue.record("not running"); return }
+        guard case .running(let pid) = server.state else { Issue.record("state \(server.state)"); return }
         await server.shutdownForQuit()
         #expect(!alive(pid) && server.state == .stopped)
     }

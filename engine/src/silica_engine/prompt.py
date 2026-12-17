@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
 import jinja2
 
+from silica_engine.control_tokens import ControlTokens
 from silica_engine.errors import ContextLengthExceeded, InvalidRequest, TemplateError
 from silica_engine.protocol import Generate, Tokenize
 
@@ -53,7 +55,7 @@ class BuiltPrompt:
     stable_prefix: int = 0
 
 
-def common_prefix_length(a: list[int], b: list[int]) -> int:
+def common_prefix_length(a: Sequence[int | str], b: Sequence[int | str]) -> int:
     limit = min(len(a), len(b))
     for index in range(limit):
         if a[index] != b[index]:
@@ -114,8 +116,20 @@ def normalize_messages(messages: list[dict[str, Any]] | None) -> list[dict[str, 
     return normalized
 
 
+def generation_prompt(render: Callable[[bool], str]) -> str:
+    """What the template adds after the last message for the model to continue from.
+
+    `render` renders the same messages with or without that addition. Only this part tells
+    where the reply starts: `<think>` anywhere before it is text of the conversation."""
+    full, closed = render(True), render(False)
+    if full.startswith(closed):
+        return full[len(closed) :]
+    return full[common_prefix_length(full, closed) :]
+
+
 def initial_state(tokenizer: Any, tokens: list[int]) -> str:
-    """The state a reply starts in: inside the reasoning block when the template opened one."""
+    """The state a reply starts in: inside the reasoning block when `tokens`, the part of the
+    prompt that opens the reply, leaves one open."""
     state = STATE_NORMAL
     if tokenizer.has_thinking and tokenizer.rfind_think_start(tokens) > tokenizer.rfind_think_end(
         tokens
@@ -152,10 +166,38 @@ class PromptBuilder:
         self._tokenizer = tokenizer
         self._max_model_len = max_model_len
         self._default_kwargs = default_template_kwargs
+        self._control = ControlTokens(tokenizer)
 
     @property
     def max_model_len(self) -> int:
         return self._max_model_len
+
+    def _apply_template(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        template_kwargs: dict[str, Any] | None,
+        *,
+        add_generation_prompt: bool,
+        continue_final_message: bool,
+        tokenize: bool,
+    ) -> Any:
+        if not self._tokenizer.has_chat_template:
+            raise InvalidRequest("this model has no chat template; use /v1/completions")
+        kwargs: dict[str, Any] = {**self._default_kwargs, **(template_kwargs or {})}
+        if continue_final_message:
+            kwargs["continue_final_message"] = True
+            add_generation_prompt = False
+        try:
+            return self._tokenizer.apply_chat_template(
+                messages,
+                tools=tools or None,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=tokenize,
+                **kwargs,
+            )
+        except (jinja2.TemplateError, ValueError, TypeError, KeyError) as exc:
+            raise TemplateError(f"chat template failed: {exc}") from exc
 
     def _render_chat(
         self,
@@ -166,31 +208,44 @@ class PromptBuilder:
         add_generation_prompt: bool,
         continue_final_message: bool,
     ) -> list[int]:
-        if not self._tokenizer.has_chat_template:
-            raise InvalidRequest("this model has no chat template; use /v1/completions")
-        kwargs: dict[str, Any] = {**self._default_kwargs, **(template_kwargs or {})}
-        if continue_final_message:
-            kwargs["continue_final_message"] = True
-            add_generation_prompt = False
-        try:
-            rendered = self._tokenizer.apply_chat_template(
-                normalize_messages(messages),
-                tools=tools or None,
-                add_generation_prompt=add_generation_prompt,
-                tokenize=True,
-                **kwargs,
-            )
-        except (jinja2.TemplateError, ValueError, TypeError, KeyError) as exc:
-            raise TemplateError(f"chat template failed: {exc}") from exc
+        shielded, found = self._control.shield(normalize_messages(messages))
+        rendered = self._apply_template(
+            shielded,
+            tools,
+            template_kwargs,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
+            tokenize=not found,
+        )
+        if found:
+            return self._control.encode(str(rendered))
         if not isinstance(rendered, list):
             rendered = rendered["input_ids"]
         return [int(token) for token in rendered]
 
-    def _initial_state(self, tokens: list[int]) -> str:
-        return initial_state(self._tokenizer, tokens)
-
-    def _thinking(self, tokens: list[int], state: str) -> str:
-        return thinking_of(self._tokenizer, tokens, state)
+    def _reply_opening(self, op: Generate) -> list[int]:
+        """The tokens that decide whether the reply starts inside a reasoning block."""
+        if not self._tokenizer.has_thinking:
+            return []
+        messages = normalize_messages(op.messages)
+        if op.continue_final_message:
+            text = str(messages[-1]["content"])
+        elif op.add_generation_prompt:
+            text = generation_prompt(
+                lambda add: str(
+                    self._apply_template(
+                        messages,
+                        op.tools,
+                        op.chat_template_kwargs,
+                        add_generation_prompt=add,
+                        continue_final_message=False,
+                        tokenize=False,
+                    )
+                )
+            )
+        else:
+            return []
+        return [int(token) for token in self._tokenizer.encode(text, add_special_tokens=False)]
 
     def build(self, op: Generate) -> BuiltPrompt:
         if op.kind == "chat":
@@ -201,13 +256,14 @@ class PromptBuilder:
                 add_generation_prompt=op.add_generation_prompt,
                 continue_final_message=op.continue_final_message,
             )
-            state = self._initial_state(tokens)
+            opening = self._reply_opening(op)
+            state = initial_state(self._tokenizer, opening)
             built = BuiltPrompt(
                 tokens,
                 state,
                 True,
                 None,
-                self._thinking(tokens, state),
+                thinking_of(self._tokenizer, opening, state),
                 self._stable_prefix(op, tokens),
             )
         elif op.kind == "completion":

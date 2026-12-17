@@ -7,10 +7,12 @@
 
 **A local LLM server for Apple Silicon: continuous batching, an OpenAI-compatible API, and a hard memory limit that keeps your Mac alive.**
 
-[Website](https://runsilica.com) · [Releases](https://github.com/vbcherepanov/silica/releases) · [Docs](docs/gateway-spec.md) · [Changelog](CHANGELOG.md)
+[Website](https://runsilica.com) · [Releases](https://github.com/vbcherepanov/silica/releases) · [Docs](docs/gateway-spec.md) · [Changelog](CHANGELOG.md) · [Donate](#support-the-project)
 
 [![CI](https://github.com/vbcherepanov/silica/actions/workflows/ci.yml/badge.svg)](https://github.com/vbcherepanov/silica/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Donate with PayPal](https://img.shields.io/badge/donate-PayPal-0070ba.svg)](https://www.paypal.com/paypalme/vbcherepanov)
+[![GitHub Sponsors](https://img.shields.io/badge/sponsor-GitHub-ea4aaa.svg)](https://github.com/sponsors/vbcherepanov)
 
 </div>
 
@@ -39,7 +41,7 @@ If you are looking for a **vLLM alternative for Mac** or an **Ollama alternative
 - **Model hub**: `silica search` and `silica pull` for Hugging Face, with pause, resume and a fit check.
 - **Observability**: Prometheus metrics with vLLM-compatible names (`vllm:*`) plus `silica:*`.
 - **Security**: API tokens with scopes, loopback by default, TLS and a built-in local CA for network access, allow-lists, lockout.
-- **Native macOS app**: menu-bar control, model library and catalog, downloads, limits, routing rules, a Try window for testing models. Signed and notarized, with the Python runtime inside; no Python install needed. Interface in English, Russian, German, Spanish, French, Japanese, Brazilian Portuguese and Simplified Chinese.
+- **Native macOS app**: menu-bar control, model library and catalog, downloads, limits, routing rules, a Try window for testing models. Signed and notarized, with the Python runtime inside; no Python install needed. From 0.2.1 it finds new versions itself and installs them when you press Update. Interface in English, Russian, German, Spanish, French, Japanese, Brazilian Portuguese and Simplified Chinese.
 
 ## Benchmarks
 
@@ -86,6 +88,8 @@ brew install --cask vbcherepanov/tap/silica
 ```
 
 Homebrew 7 and later refuses a cask from a third-party tap until you trust it. If the install stops with that message, run `brew trust --cask vbcherepanov/tap/silica` and repeat it.
+
+From 0.2.1 the app checks runsilica.com for a new version at launch and once a day, and installs it when you press Update. The check sends nothing about you and can be turned off under Settings, About. An update is installed only if it is signed by the same developer and notarized by Apple.
 
 The app is arm64-only and carries its own Python runtime, so nothing else needs to be installed. GGUF chat models run through `llama-server` (`brew install llama.cpp`), and image generation needs the engine's `image` extra in a Python of your own; see [app/RELEASE.md](app/RELEASE.md) for exactly what is inside.
 
@@ -228,6 +232,15 @@ Known weak spots, in the order they will be worked on:
 7. Smaller gaps: vision generation speed, switching to a very small model.
 
 Not planned yet: a separate draft model for speculative decoding (prompt-lookup is the default; Qwen4 can use its own MTP head from a `mtp` folder next to the weights), and image generation inside the bundled app (it needs a separate Python because of torch).
+
+## Support the project
+
+silica is free and open source, with no ads and no subscription. If it is useful to you, support its development with any amount:
+
+- [PayPal](https://www.paypal.com/paypalme/vbcherepanov): a one-time donation.
+- [GitHub Sponsors](https://github.com/sponsors/vbcherepanov): monthly or one-time, needs a GitHub account.
+
+A star on GitHub, a bug report or a benchmark from another Mac helps too.
 
 ## Contributing
 

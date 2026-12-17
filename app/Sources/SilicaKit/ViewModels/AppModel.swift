@@ -49,7 +49,12 @@ public enum LibraryTab: String, CaseIterable, Identifiable, Sendable {
 
 /// The tabs of the Settings window, so a banner can open the right one.
 public enum SettingsTab: String, Sendable, Hashable {
-    case general, connection, server
+    case general, connection, server, about
+}
+
+/// Installing an update stops the server and cancels what it is running; asked before it starts.
+public struct UpdatePrompt: Equatable, Sendable {
+    public var runningRequests: Int
 }
 
 /// What the quit dialog asks when the app is closed while it watches a server it did not start.
@@ -165,6 +170,8 @@ public final class AppModel {
     public let catalog: CatalogViewModel
     public let downloads: DownloadsViewModel
     public let hubToken: HubTokenViewModel
+    /// Nil when this copy has no version (a development run) and so cannot know what is newer.
+    public let updater: Updater?
     /// Which half of the Library screen shows; the menu-bar panel sets it when it opens the downloads.
     public var libraryTab: LibraryTab = .local
     /// The models folder the connected server reports; the library reads it when the app has none of its own.
@@ -176,6 +183,10 @@ public final class AppModel {
     public var quitHandler: @MainActor () -> Void = {}
     /// The tab the Settings window shows; banners set it before they open the window.
     public var settingsTab: SettingsTab = .general
+    /// Set while an update waits for the user to accept that running requests are cancelled.
+    public var updatePrompt: UpdatePrompt?
+    /// True once an update is in place and the app is quitting to start again: the quit asks nothing.
+    public private(set) var isRelaunching = false
 
     private let settingsStore: any ConnectionSettingsStore
     private let secrets: any SecretStore
@@ -188,9 +199,11 @@ public final class AppModel {
     /// `socketOverride` (command line) replaces the saved local socket path for this run only.
     public init(
         settingsStore: any ConnectionSettingsStore, secrets: any SecretStore, factory: any AdminClientFactory,
-        dependencies: ServerDependencies, socketOverride: String? = nil, language: LanguageChoice = .system
+        dependencies: ServerDependencies, socketOverride: String? = nil, language: LanguageChoice = .system,
+        updater: Updater? = nil
     ) {
         self.language = language
+        self.updater = updater
         self.settingsStore = settingsStore
         self.secrets = secrets
         self.factory = factory
@@ -303,6 +316,16 @@ public final class AppModel {
                 _ = try await model.client.load(modelID: id)
             })
         menuPanel = MenuPanelViewModel(environment: Self.panelEnvironment(holder: holder, store: store))
+        updater?.control = UpdateServerControl(
+            isRunning: { [weak self] in
+                guard let server = self?.server else { return false }
+                return server.state.ownsProcess || server.state == .starting
+            },
+            activeModel: { [weak self] in
+                self?.menuPanel.activeModel.flatMap { $0.state == .ready ? $0.id : nil }
+            },
+            stop: { [weak self] in await self?.stopServer() },
+            start: { [weak self] id in await self?.startServer(thenActivate: id) })
     }
 
     /// Downloads feed the catalog and the library: a finished one marks its row installed and rescans the folders.
@@ -471,7 +494,11 @@ public final class AppModel {
     /// Called once at launch. Starts a server only when the user turned that on; otherwise it just
     /// connects (and attaches to a server that is already running).
     public func launch() async {
-        if dependencies.serveStore.load().startServerOnLaunch, managesLocalServer {
+        updater?.startAutomaticChecks()
+        // An update stopped the server for the swap: it starts once, with the model that was active.
+        if let restart = updater?.settings.consumeRestart(), managesLocalServer {
+            await startServer(thenActivate: restart.model)
+        } else if dependencies.serveStore.load().startServerOnLaunch, managesLocalServer {
             await startServer()
         } else {
             await connect()
@@ -517,7 +544,42 @@ public final class AppModel {
     public func closeSheets() {
         catalog.closeDetail()
         serverPrompt = nil
+        updatePrompt = nil
     }
+
+    /// The button of the update: asks first when requests are running, because the server stops.
+    public func requestUpdate() {
+        guard let updater, updater.isAvailable || updater.needsOnlyRestart else { return }
+        let running = runningRequests
+        if ServerAction.needsConfirmation(runningRequests: running) {
+            updatePrompt = UpdatePrompt(runningRequests: running)
+        } else {
+            Task { await installUpdate() }
+        }
+    }
+
+    public func confirmUpdate() async {
+        updatePrompt = nil
+        await installUpdate()
+    }
+
+    public func cancelUpdatePrompt() { updatePrompt = nil }
+
+    /// Downloads and installs the update, then quits so that the new copy opens. The quit asks nothing.
+    public func installUpdate() async {
+        guard let updater else { return }
+        if !updater.needsOnlyRestart {
+            guard await updater.install() else { return }
+        }
+        do { try updater.prepareRelaunch() } catch {
+            updater.problem = Self.message(of: error)
+            return
+        }
+        isRelaunching = true
+        quitHandler()
+    }
+
+    private static func message(of error: any Error) -> String { ModelsViewModel.message(of: error) }
 
     private func perform(_ action: ServerAction) async {
         switch action {

@@ -105,6 +105,9 @@ struct MenuBarContent: View {
         VStack(alignment: .leading, spacing: 12) {
             PanelHeader(panel: panel, showSettings: showSettings, showMain: show)
             if let pending = panel.pending { PanelConfirm(panel: panel, pending: pending) }
+            if let release = app.updater?.availableRelease {
+                PanelUpdateLine(version: release.version, open: showAbout)
+            }
             Divider()
             PanelModelBlock(panel: panel)
             if let summary = app.downloads.summary {
@@ -144,6 +147,11 @@ struct MenuBarContent: View {
         app.selection = .library
         app.libraryTab = .catalog
         show()
+    }
+
+    private func showAbout() {
+        app.settingsTab = .about
+        showSettings()
     }
 
     private func showSettings() {
@@ -213,6 +221,21 @@ private struct PanelHeader: View {
         case .error: .red
         case .stopped: .secondary
         }
+    }
+}
+
+/// One line, shown only while an update waits: it opens the About tab, where the update is installed.
+private struct PanelUpdateLine: View {
+    let version: String
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Label(Loc.format("Update %@ is available", version), systemImage: "arrow.down.circle")
+                .font(.callout).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open About to install the update")
     }
 }
 

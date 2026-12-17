@@ -28,7 +28,8 @@ final class QuitCoordinator: NSObject, NSApplicationDelegate {
     /// A server the app only watches keeps its models in memory after the app is gone. Asks what to do with them;
     /// false when the user cancels the quit.
     private static func confirmQuit(_ model: AppModel) async -> Bool {
-        guard let prompt = model.quitPrompt else { return true }
+        // After an update the app quits to start again; the server it watched is not its to ask about.
+        guard !model.isRelaunching, let prompt = model.quitPrompt else { return true }
         NSApplication.shared.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -85,14 +86,18 @@ struct SilicaApp: App {
                 recorder: MicrophoneRecorder(), player: WAVPlayer()),
             socketOverride: Self.socketArgument()
                 ?? instance.map { ConnectionSettings.defaultSocketPath(instance: $0) },
-            language: Loc.restore())
+            language: Loc.restore(), updater: Self.makeUpdater(defaults: defaults))
         if let code = Self.languageArgument() { Loc.override = code }
         if let name = Self.appearanceArgument() {
             NSApplication.shared.appearance = NSAppearance(named: name == "light" ? .aqua : .darkAqua)
         }
         _model = State(initialValue: model)
         QuitCoordinator.model = model
-        model.quitHandler = { NSApplication.shared.terminate(nil) }
+        // From the run loop, never from inside a task: `terminate` waits for `applicationShouldTerminate` to answer, and
+        // that answer is a task which cannot start while another one holds the main queue.
+        model.quitHandler = {
+            RunLoop.main.perform { MainActor.assumeIsolated { NSApplication.shared.terminate(nil) } }
+        }
         if let section = Self.sectionArgument() { model.selection = section }
         if let kind = Self.tryKindArgument() { model.tryOut.kind = kind }
         Task { await model.launch() }
@@ -133,6 +138,19 @@ struct SilicaApp: App {
             return nil
         }
         return arguments[index + 1]
+    }
+
+    /// `--update-feed URL` reads the update from another feed, with its image next to it, to try a release before it
+    /// is published. The signature rules stay as they are.
+    private static func makeUpdater(defaults: UserDefaults) -> Updater? {
+        let settings = UpdateSettings(defaults: defaults)
+        let arguments = CommandLine.arguments
+        guard let index = arguments.firstIndex(of: "--update-feed"), arguments.indices.contains(index + 1),
+            let feed = URL(string: arguments[index + 1]), feed.scheme == "https" || feed.scheme == "http",
+            feed.host() != nil
+        else { return Updater(settings: settings) }
+        let folder = feed.deletingLastPathComponent().absoluteString
+        return Updater(feed: feed, allowedPrefix: folder, settings: settings)
     }
 
     private static func instanceArgument() -> String? {
@@ -182,6 +200,7 @@ struct SilicaApp: App {
 
 struct AppCommands: Commands {
     let model: AppModel
+    @Environment(\.openSettings) private var openSettings
 
     var body: some Commands {
         CommandMenu("Server") {
@@ -191,6 +210,16 @@ struct AppCommands: Commands {
                 .disabled(!model.server.state.ownsProcess)
             Button("Restart server") { model.requestServerAction(.restart) }
                 .disabled(!model.server.state.ownsProcess)
+        }
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") {
+                showAbout()
+                Task { await model.updater?.check() }
+            }
+            .disabled(model.updater == nil || model.updater?.isBusy == true)
+        }
+        CommandGroup(after: .help) {
+            Button("Support Silica…") { showAbout() }
         }
         CommandGroup(after: .sidebar) {
             ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
@@ -206,5 +235,11 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
         }
+    }
+
+    private func showAbout() {
+        model.settingsTab = .about
+        openSettings()
+        NSApplication.shared.activate()
     }
 }
