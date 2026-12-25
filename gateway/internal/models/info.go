@@ -73,9 +73,10 @@ type MemoryStats struct {
 	// SwapLimitBytes is memory.swap_limit (0 = disabled); EngineFootprintBytes sums the running engines.
 	SwapLimitBytes       int64
 	EngineFootprintBytes int64
-	// SwapGrowthBytes is the growth of system swap usage since the baseline; it is also reported as
-	// the overview's engine_swapped_bytes.
-	SwapGrowthBytes int64
+	// SwapGrowthBytes is the swap growth counted against the engines (the smaller of the system growth and the
+	// growth of the memory they hold); it is also reported as the overview's engine_swapped_bytes.
+	// SwapSystemGrowthBytes is the growth of system swap usage since the baseline, whoever caused it.
+	SwapGrowthBytes, SwapSystemGrowthBytes int64
 }
 
 func (m *Manager) infoLocked(e *entry) Info {
@@ -167,7 +168,7 @@ func (m *Manager) Names() map[string]Info {
 func (m *Manager) Memory() MemoryStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ms := MemoryStats{LimitBytes: m.cfg.MemoryLimit, ReservedBytes: m.reservedLocked(), SwapLimitBytes: m.cfg.SwapLimit, SwapGrowthBytes: m.swapGrowth}
+	ms := MemoryStats{LimitBytes: m.cfg.MemoryLimit, ReservedBytes: m.reservedLocked(), SwapLimitBytes: m.cfg.SwapLimit, SwapGrowthBytes: m.swapGrowth, SwapSystemGrowthBytes: m.swapSystemGrowth}
 	for _, e := range m.entries {
 		if e.stats != nil {
 			ms.EngineActiveBytes += e.stats.ActiveMemoryBytes

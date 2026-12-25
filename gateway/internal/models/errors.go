@@ -87,6 +87,10 @@ type MemoryError struct {
 	// for other_applications, the limit left beside the pinned models for pinned_models); LimitBytes the
 	// gateway's memory limit; PinnedBytes what the pinned models hold.
 	NeedBytes, AvailableBytes, LimitBytes, PinnedBytes int64
+	// OffloadMinimumBytes is, for other_applications, the smallest hard limit the model runs under with its
+	// experts on disk, which the memory the Mac could give did not cover either; 0 when the model cannot keep
+	// its experts on disk.
+	OffloadMinimumBytes int64
 }
 
 func (e *MemoryError) Is(target error) bool { return target == ErrInsufficientMemory }
@@ -97,8 +101,12 @@ func (e *MemoryError) Error() string {
 		return fmt.Sprintf("insufficient memory: %s needs %s, but pinned models hold %s of the %s memory limit",
 			e.Model, GiB(e.NeedBytes), GiB(e.PinnedBytes), GiB(e.LimitBytes))
 	default:
-		return fmt.Sprintf("insufficient memory: %s needs %s, the Mac has %s available right now; other applications are using the rest and no loaded model can be unloaded to make room",
+		msg := fmt.Sprintf("insufficient memory: %s needs %s, the Mac has %s available right now; other applications are using the rest and no loaded model can be unloaded to make room",
 			e.Model, GiB(e.NeedBytes), GiB(e.AvailableBytes))
+		if e.OffloadMinimumBytes > 0 {
+			msg += fmt.Sprintf("; with its experts on disk it needs at least %s, which is not available either", GiB(e.OffloadMinimumBytes))
+		}
+		return msg
 	}
 }
 

@@ -248,8 +248,18 @@ type entry struct {
 	offloadFeature bool
 	flags          variantFlags
 	offloadPlan    offloadPlan
-	kv             int64
-	footprint      int64
+	// availCeiling is the memory the Mac could really give the model when its load was planned with its experts
+	// on disk for that reason (0: not planned that way) and availWhole the footprint the plan would have had with
+	// every expert resident. Both last for one load: setStateLocked drops them when the model holds no memory.
+	availCeiling, availWhole int64
+	// swapCeiling is the memory the engine of the model could keep without pushing the Mac into swap, set when
+	// the swap limit stopped it (0: none). The next load plans the model under it (see noteSwapStopLocked);
+	// swapLoaded is true once a load started under it, and the ceiling ends with that load: setStateLocked drops
+	// both when the model holds no memory again. It is never persisted and never a user's cap.
+	swapCeiling int64
+	swapLoaded  bool
+	kv          int64
+	footprint   int64
 	// loadKV is the KV memory the request that triggered the load reserves until the engine is ready.
 	loadKV int64
 	// sizing is what kv and footprint were planned with. idle is what the loaded model takes with no KV in use
@@ -357,11 +367,13 @@ type Manager struct {
 	pendingRuntimes int
 	standbyRule     engine.StandbyRule
 
-	// Swap accounting: growth = max(0, swap used now - swapBaseline).
-	swapBaseline   int64
-	baselineSet    bool
-	swapGrowth     int64
-	swapReadFailed bool
+	// Swap accounting: the system growth is max(0, swap used now - swapBaseline) and the engines' own growth is
+	// max(0, ownMemoryLocked() - ownBaseline). swapGrowth is what counts against the engines: the smaller of
+	// the two, since an engine cannot push out more memory than it took.
+	swapBaseline, ownBaseline                   int64
+	baselineSet                                 bool
+	swapGrowth, swapSystemGrowth, swapOwnGrowth int64
+	swapReadFailed                              bool
 }
 
 // NewManager builds a Manager over the given specs. Unknown default models are rejected.
@@ -834,6 +846,10 @@ func (m *Manager) setStateLocked(e *entry, s State) {
 		m.readyEpoch++
 	}
 	if !holdsMemory(s) {
+		e.availCeiling, e.availWhole = 0, 0
+		if e.swapLoaded {
+			e.swapCeiling, e.swapLoaded = 0, false
+		}
 		m.replanLocked(e)
 	}
 	if r := m.reservedLocked(); r > m.peak {

@@ -106,7 +106,7 @@ func toError(err error) *openai.Error {
 		if errors.As(err, &me) {
 			e.Details = map[string]any{
 				"cause": me.Cause, "model": me.Model, "needed_bytes": me.NeedBytes, "available_bytes": me.AvailableBytes,
-				"memory_limit_bytes": me.LimitBytes, "pinned_bytes": me.PinnedBytes,
+				"memory_limit_bytes": me.LimitBytes, "pinned_bytes": me.PinnedBytes, "offload_minimum_bytes": me.OffloadMinimumBytes,
 			}
 		}
 		return e

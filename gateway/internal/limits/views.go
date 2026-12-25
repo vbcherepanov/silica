@@ -18,7 +18,11 @@ type GlobalView struct {
 	MinimumMemoryLimitBytes int64   `json:"minimum_memory_limit_bytes"`
 	SwapLimitBytes          int64   `json:"swap_limit_bytes"`
 	SwapLimitSource         string  `json:"swap_limit_source"`
-	SwapGrowthBytes         int64   `json:"swap_growth_bytes"`
+	// SwapGrowthBytes is the swap growth counted against the engines, the figure the limit is checked on: the
+	// smaller of SwapSystemGrowthBytes, the growth of system swap since the baseline, and the growth of the
+	// memory the engines hold.
+	SwapGrowthBytes       int64 `json:"swap_growth_bytes"`
+	SwapSystemGrowthBytes int64 `json:"swap_system_growth_bytes"`
 	// SwapEnforcing is true while requests or loads are running; SwapLimitNote is the wording to show.
 	SwapEnforcing          bool   `json:"swap_enforcing"`
 	SwapLimitNote          string `json:"swap_limit_note"`
@@ -117,6 +121,17 @@ type OffloadView struct {
 	// Active is true when the running engine has its experts on disk; ActiveCacheBytes is its cache.
 	Active           bool  `json:"active"`
 	ActiveCacheBytes int64 `json:"active_cache_bytes"`
+	// ForAvailable is true when the experts are on disk because the Mac could give this load only
+	// AvailableCeilingBytes, whatever the setting and the memory limit say; WholeBytes is the smallest hard limit
+	// with all experts in memory. It lasts for that load: the next one is planned afresh. Absent otherwise.
+	ForAvailable          bool  `json:"for_available_memory,omitempty"`
+	AvailableCeilingBytes int64 `json:"available_ceiling_bytes,omitempty"`
+	WholeBytes            int64 `json:"whole_bytes,omitempty"`
+	// ForSwapStop is true when the experts are on disk because the swap limit stopped this model: its load is
+	// planned under SwapCeilingBytes, the memory it held less the swap growth counted against it. It lasts for
+	// that load. Absent otherwise.
+	ForSwapStop      bool  `json:"for_swap_stop,omitempty"`
+	SwapCeilingBytes int64 `json:"swap_ceiling_bytes,omitempty"`
 	// HitRate (0..1) and BytesReadPerToken are those of the running engine; null until it has served a request.
 	HitRate           *float64 `json:"hit_rate"`
 	BytesReadPerToken *float64 `json:"bytes_read_per_token"`

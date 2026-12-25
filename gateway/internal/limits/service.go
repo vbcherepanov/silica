@@ -144,7 +144,7 @@ func (s *Service) globalView() GlobalView {
 	need, _ := s.d.Models.RequiredLimit()
 	v := GlobalView{
 		MemoryLimitBytes: g.MemoryLimit, PhysicalMemoryBytes: s.d.Physical, MinimumMemoryLimitBytes: need,
-		SwapLimitBytes: g.SwapLimit, SwapGrowthBytes: g.SwapGrowth, SwapEnforcing: g.SwapEnforcing, SwapLimitNote: SwapLimitNote, RequireAvailable: g.RequireAvailable,
+		SwapLimitBytes: g.SwapLimit, SwapGrowthBytes: g.SwapGrowth, SwapSystemGrowthBytes: g.SwapSystemGrowth, SwapEnforcing: g.SwapEnforcing, SwapLimitNote: SwapLimitNote, RequireAvailable: g.RequireAvailable,
 		Source:                 models.SourceOverride,
 		SwapLimitSource:        models.OriginOf(ov.SwapLimit != nil, s.d.Base.SwapFromConfig),
 		RequireAvailableSource: models.OriginOf(ov.RequireAvailable != nil, s.d.Base.RequireFromConfig),
@@ -187,7 +187,8 @@ func offloadView(o *models.OffloadLimits) *OffloadView {
 		Setting: o.Setting, Mode: mode, Auto: o.Auto, Reason: o.Reason,
 		CacheBytes: o.CacheBytes, MinimumCacheBytes: o.MinimumCacheBytes, ResidentBytes: o.ResidentBytes, ExpertsBytes: o.ExpertsBytes, MinimumBytes: o.MinimumBytes,
 		MaxNumSeqs: o.MaxNumSeqs, SlotsPerLayer: o.SlotsPerLayer, ExpertsPerLayer: o.ExpertsPerLayer, FullLayers: o.FullLayers, PagedLayers: o.PagedLayers,
-		Active: o.Active, ActiveCacheBytes: o.ActiveCacheBytes, HitRate: o.HitRate, BytesReadPerToken: o.BytesReadPerToken,
+		Active: o.Active, ActiveCacheBytes: o.ActiveCacheBytes,
+		ForAvailable: o.ForAvailable, AvailableCeilingBytes: o.AvailableCeilingBytes, WholeBytes: o.WholeBytes, ForSwapStop: o.ForSwapStop, SwapCeilingBytes: o.SwapCeilingBytes, HitRate: o.HitRate, BytesReadPerToken: o.BytesReadPerToken,
 		ReadBytesPerS: positive(o.ReadBytesPerS), TokensPerSecondCold: positive(o.Speed.ColdTokensPerS), TokensPerSecond: positive(o.Speed.TokensPerS),
 		SpeedBasis: o.Speed.Basis,
 	}

@@ -29,7 +29,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "0.2.2-dev"
+var version = "0.2.3-dev"
 
 const (
 	exitOK       = 0

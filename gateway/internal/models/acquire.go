@@ -132,6 +132,10 @@ func (m *Manager) leave(e *entry, w *waiter) {
 		e.demand--
 		if e.demand == 0 {
 			m.dropPendingLocked(e)
+			if !holdsMemory(e.state) {
+				// Nobody waits for the load the ceiling was made for.
+				m.dropAvailCeilingLocked(e)
+			}
 		}
 	}
 	// A request that leaves, woken or not, may be what the next one was waiting behind: pass the queue on.
@@ -267,10 +271,28 @@ func (m *Manager) shortLocked(need int64) (short int64, checked bool) {
 	return short, checked
 }
 
+// stepLoadLocked decides one step of a load. It owns the choice to load a model with its experts on disk because
+// the Mac has too little available memory: that plan is made afresh at every step (the ceiling of an earlier step
+// is dropped first) and only after eviction of what can be evicted was taken into account.
 func (m *Manager) stepLoadLocked(e *entry, w *waiter, o acquireOpts) (stepResult, error) {
+	m.dropAvailCeilingLocked(e)
+	return m.loadStepLocked(e, w, o)
+}
+
+func (m *Manager) loadStepLocked(e *entry, w *waiter, o acquireOpts) (stepResult, error) {
 	kv := kvBytesFor(e, o.need)
 	need := needOf(e, kv)
 	if err := m.checkFitsLocked(e, need); err != nil {
+		return stepResult{}, err
+	}
+	if e.swapCeiling > 0 && e.offloadPlan.short {
+		// The swap limit stopped the model at its offload minimum: there is no smaller plan to load. The refusal
+		// ends the load the ceiling was for.
+		avail, _ := m.availableLocked()
+		err := m.shortageLocked(e, need, avail)
+		err.OffloadMinimumBytes = e.offloadPlan.minimum
+		e.swapCeiling, e.swapLoaded = 0, false
+		m.replanLocked(e)
 		return stepResult{}, err
 	}
 	if !w.demanded {
@@ -300,7 +322,16 @@ func (m *Manager) stepLoadLocked(e *entry, w *waiter, o acquireOpts) (stepResult
 		if at, ok := m.reclaimWakeLocked(); ok {
 			return m.waitLocked(e, w, o, at, park)
 		}
-		return stepResult{}, m.shortageLocked(e, need, avail)
+		var minimum int64
+		if e.availCeiling == 0 {
+			var planned bool
+			if planned, minimum = m.offloadForAvailableLocked(e, avail, reclaiming+m.evictableLocked(e)); planned {
+				return m.loadStepLocked(e, w, o)
+			}
+		}
+		err := m.shortageLocked(e, need, avail)
+		err.OffloadMinimumBytes = minimum
+		return stepResult{}, err
 	}
 	wake, _ := m.evictLocked(e, w, short-reclaiming)
 	return m.waitLocked(e, w, o, wake, park)

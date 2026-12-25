@@ -3,6 +3,7 @@ package models
 import (
 	"cmp"
 	"fmt"
+	"log/slog"
 
 	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
@@ -58,12 +59,68 @@ func (m *Manager) offloadModeLocked(e *entry) string {
 	return cmp.Or(e.spec.Offload, m.cfg.Defaults.Offload, wire.DefaultOffload)
 }
 
-// ceilingLocked is the most the footprint of e may be: the memory limit, or the model's memory cap when lower.
+// ceilingLocked is the most the footprint of e may be: the memory limit, or the model's memory cap when lower, or
+// the memory the Mac could give its current load when that is lower still (see offloadForAvailableLocked), or what
+// the model could keep without swap after the swap limit stopped it (see noteSwapStopLocked).
 func (m *Manager) ceilingLocked(e *entry) int64 {
+	c := m.cfg.MemoryLimit
 	if e.ov.MemoryCap != nil {
-		return min(m.cfg.MemoryLimit, *e.ov.MemoryCap)
+		c = min(c, *e.ov.MemoryCap)
 	}
-	return m.cfg.MemoryLimit
+	if e.availCeiling > 0 {
+		c = min(c, e.availCeiling)
+	}
+	if e.swapCeiling > 0 {
+		c = min(c, e.swapCeiling)
+	}
+	return c
+}
+
+// dropAvailCeilingLocked forgets the available-memory ceiling of e and plans it afresh; it reports whether there
+// was one. Only a model that holds no memory has one to drop.
+func (m *Manager) dropAvailCeilingLocked(e *entry) bool {
+	if e.availCeiling == 0 {
+		return false
+	}
+	e.availCeiling, e.availWhole = 0, 0
+	m.replanLocked(e)
+	return true
+}
+
+// offloadForAvailableLocked is the last resort before a load is refused for lack of available memory: it plans the
+// load of e with its experts on disk under a ceiling of what the Mac can really give it, the available memory plus
+// gettable (what is being torn down or can still be evicted), never above the ceiling e has otherwise. It
+// returns true when e now holds that plan, with its footprint and reservations following it, and false, leaving
+// e as it was, when the model cannot keep its experts on disk or even its offload minimum does not fit; minimum
+// is then that minimum, 0 when offload does not apply.
+//
+// There is no margin on top of avail: the admission check loads a model whose need (idle weights, the request's
+// KV and the headroom of the sizing) is at most the available memory, and the hard limit it is planned under
+// already carries the sizing's own margins, so a ceiling of avail keeps the same promise as a load of a whole model.
+func (m *Manager) offloadForAvailableLocked(e *entry, avail, gettable int64) (ok bool, minimum int64) {
+	if m.offloadModeLocked(e) != wire.OffloadAuto {
+		return false, 0
+	}
+	b, applies := m.offloadBoundsLocked(e, m.ceilingLocked(e))
+	if !applies {
+		return false, 0
+	}
+	ceiling := avail + gettable
+	if ceiling < b.MinimumBytes {
+		return false, b.MinimumBytes
+	}
+	sw, _ := m.sizingLocked(e, variantFlags{ngram: m.ngramFlagLocked(e, true)})
+	whole := sw.Hard(e.weights, sw.MinKV(e.kvCost))
+	e.availCeiling, e.availWhole = ceiling, whole
+	m.replanLocked(e)
+	if !e.offloadPlan.on || e.offloadPlan.short || e.footprint > ceiling {
+		m.dropAvailCeilingLocked(e)
+		return false, b.MinimumBytes
+	}
+	m.log.Info("load planned with the experts on disk for lack of available memory", slog.String("model", e.spec.ID),
+		slog.Int64("available_bytes", avail), slog.Int64("ceiling_bytes", ceiling), slog.Int64("cache_bytes", e.offloadPlan.cache),
+		slog.Int64("resident_bytes", e.offloadPlan.resident), slog.Int64("full_resident_minimum_bytes", whole))
+	return true, b.MinimumBytes
 }
 
 // resolveOffloadLocked decides whether the experts of e stay on disk and sizes their cache; p is the plan so
@@ -249,6 +306,16 @@ type OffloadLimits struct {
 	// Active is true when the running engine has its experts on disk; ActiveCacheBytes is its cache.
 	Active           bool
 	ActiveCacheBytes int64
+	// ForAvailable is true when the experts are on disk because the Mac had only AvailableCeilingBytes to give
+	// this load, not because of the setting or the memory limit; WholeBytes is the smallest hard limit the model
+	// needs with all its experts in memory. Both end with the load.
+	ForAvailable                      bool
+	AvailableCeilingBytes, WholeBytes int64
+	// ForSwapStop is true when the experts are on disk because the swap limit stopped the model: its load is
+	// planned under SwapCeilingBytes, the memory it held less the swap growth counted against it. It ends with
+	// that load.
+	ForSwapStop      bool
+	SwapCeilingBytes int64
 	// HitRate and BytesReadPerToken are those of the running engine, nil while it has served nothing.
 	HitRate, BytesReadPerToken *float64
 	// ReadBytesPerS is the measured read rate of the weight files, 0 while unknown.
@@ -266,6 +333,12 @@ func (m *Manager) offloadLimitsLocked(e *entry, p plan) *OffloadLimits {
 		Setting: m.offloadModeLocked(e), On: o.on, Auto: o.auto, Reason: o.reason,
 		CacheBytes: o.cache, MinimumCacheBytes: o.floor, ResidentBytes: o.resident, ExpertsBytes: o.shape.ExpertsBytes,
 		ExpertsPerLayer: o.shape.Experts, Speed: OffloadSpeed{Basis: OffloadSpeedNone},
+	}
+	if e.availCeiling > 0 && o.on {
+		l.ForAvailable, l.AvailableCeilingBytes, l.WholeBytes = true, e.availCeiling, e.availWhole
+	}
+	if e.swapCeiling > 0 && o.on {
+		l.ForSwapStop, l.SwapCeilingBytes = true, e.swapCeiling
 	}
 	if o.on {
 		l.MinimumBytes, l.MaxNumSeqs = o.minimum, p.numSeqs

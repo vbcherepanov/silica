@@ -65,6 +65,15 @@ type autoOptions struct {
 	standby     int
 	calibration *models.Calibration
 	logs        *lockedBuffer
+	// sys is the system the available memory is read from; others are further models, each of the given probe.
+	sys    *enginetest.System
+	others []otherModel
+}
+
+// otherModel is a model besides "m" of an autoHarness.
+type otherModel struct {
+	id    string
+	probe wire.ProbeResult
 }
 
 // autoHarness builds a manager under automatic sizing with one model "m": its probe reports the weights and the
@@ -90,8 +99,12 @@ func autoHarness(t *testing.T, o autoOptions) *harness {
 	if o.probe != nil {
 		o.probe(&pr)
 	}
+	byName, ids := map[string]wire.ProbeResult{"m": pr}, []string{"m"}
+	for _, x := range o.others {
+		byName[x.id], ids = x.probe, append(ids, x.id)
+	}
 	opts := options{
-		ids: []string{"m"}, limit: o.limit, prober: &fakeProber{byName: map[string]wire.ProbeResult{"m": pr}}, config: autoConfig,
+		ids: ids, limit: o.limit, prober: &fakeProber{byName: byName}, config: autoConfig, sys: o.sys,
 		behavior: o.behavior, calibration: o.calibration, standbyFootprint: autoRuntime,
 		specs: func(s *models.Spec) {
 			s.KVBudget = 0

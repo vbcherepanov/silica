@@ -35,8 +35,9 @@ type GlobalLimits struct {
 	MemoryLimit      int64
 	SwapLimit        int64
 	RequireAvailable bool
-	// SwapGrowth is the current growth of system swap usage (read only).
-	SwapGrowth int64
+	// SwapGrowth is the swap growth counted against the engines (read only): the smaller of SwapSystemGrowth, the
+	// growth of system swap usage since the baseline, and the growth of the memory the engines hold.
+	SwapGrowth, SwapSystemGrowth int64
 	// SwapEnforcing is true while requests or loads are running; the swap limit is not applied when idle.
 	SwapEnforcing bool
 }
@@ -374,7 +375,7 @@ func cloneOverride(o ModelOverride) ModelOverride {
 func (m *Manager) GlobalLimits() GlobalLimits {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return GlobalLimits{MemoryLimit: m.cfg.MemoryLimit, SwapLimit: m.cfg.SwapLimit, RequireAvailable: m.cfg.RequireAvailable, SwapGrowth: m.swapGrowth, SwapEnforcing: m.cfg.SwapLimit > 0 && m.workLocked()}
+	return GlobalLimits{MemoryLimit: m.cfg.MemoryLimit, SwapLimit: m.cfg.SwapLimit, RequireAvailable: m.cfg.RequireAvailable, SwapGrowth: m.swapGrowth, SwapSystemGrowth: m.swapSystemGrowth, SwapEnforcing: m.cfg.SwapLimit > 0 && m.workLocked()}
 }
 
 // SetGlobalLimits applies new global limits at once. Lowering the memory limit stops idle unpinned

@@ -7,10 +7,10 @@ import (
 )
 
 type gauges struct {
-	src                                                       Source
-	running, waiting, kvUsage, state, limit, reserved, active *prometheus.Desc
-	prefixBytes, footprint, swapped, swapLimit, swapGrowth    *prometheus.Desc
-	hardLimit, kind                                           *prometheus.Desc
+	src                                                                      Source
+	running, waiting, kvUsage, state, limit, reserved, active                *prometheus.Desc
+	prefixBytes, footprint, swapped, swapLimit, swapGrowth, swapSystemGrowth *prometheus.Desc
+	hardLimit, kind                                                          *prometheus.Desc
 }
 
 func newGauges(src Source) *gauges {
@@ -18,26 +18,27 @@ func newGauges(src Source) *gauges {
 		return prometheus.NewDesc(name, help, labels, nil)
 	}
 	return &gauges{
-		src:         src,
-		running:     d("vllm:num_requests_running", "Requests running in the engine.", labelModel),
-		waiting:     d("vllm:num_requests_waiting", "Requests waiting (engine queue plus gateway queue).", labelModel),
-		kvUsage:     d("vllm:kv_cache_usage_perc", "KV cache usage, 1 means full.", labelModel),
-		state:       d("silica:model_state", "1 for the current lifecycle state of a model.", labelModel, labelState),
-		limit:       d("silica:memory_limit_bytes", "Global engine memory limit."),
-		reserved:    d("silica:memory_reserved_bytes", "Memory reserved by non-unloaded models."),
-		active:      d("silica:engine_active_memory_bytes", "Active MLX memory reported by the engine.", labelModel),
-		footprint:   d("silica:engine_footprint_bytes", "Whole-process footprint reported by the engine (resident + compressed + swapped).", labelModel),
-		swapped:     d("silica:engine_swapped_bytes", "Engine bytes compressed or swapped out by the kernel.", labelModel),
-		swapLimit:   d("silica:swap_limit_bytes", "Limit on the summed swapped bytes of all engines; 0 means disabled."),
-		swapGrowth:  d("silica:swap_growth_bytes", "Growth of system swap usage since the gateway started or the last swap eviction."),
-		hardLimit:   d("silica:model_hard_limit_bytes", "Kernel hard limit of the model: the running engine's, or the one its next load gets.", labelModel),
-		kind:        d("silica:model_kind", "1 for the kind of a model (unknown until known).", labelModel, labelKind),
-		prefixBytes: d("silica:prefix_cache_bytes", "Prefix cache size.", labelModel, labelTier),
+		src:              src,
+		running:          d("vllm:num_requests_running", "Requests running in the engine.", labelModel),
+		waiting:          d("vllm:num_requests_waiting", "Requests waiting (engine queue plus gateway queue).", labelModel),
+		kvUsage:          d("vllm:kv_cache_usage_perc", "KV cache usage, 1 means full.", labelModel),
+		state:            d("silica:model_state", "1 for the current lifecycle state of a model.", labelModel, labelState),
+		limit:            d("silica:memory_limit_bytes", "Global engine memory limit."),
+		reserved:         d("silica:memory_reserved_bytes", "Memory reserved by non-unloaded models."),
+		active:           d("silica:engine_active_memory_bytes", "Active MLX memory reported by the engine.", labelModel),
+		footprint:        d("silica:engine_footprint_bytes", "Whole-process footprint reported by the engine (resident + compressed + swapped).", labelModel),
+		swapped:          d("silica:engine_swapped_bytes", "Engine bytes compressed or swapped out by the kernel.", labelModel),
+		swapLimit:        d("silica:swap_limit_bytes", "Limit on the summed swapped bytes of all engines; 0 means disabled."),
+		swapGrowth:       d("silica:swap_growth_bytes", "Swap growth counted against the engines since the gateway started or the last swap eviction: the smaller of the system growth and the growth of the memory the engines hold."),
+		swapSystemGrowth: d("silica:swap_system_growth_bytes", "Growth of system swap usage since the gateway started or the last swap eviction, whoever caused it."),
+		hardLimit:        d("silica:model_hard_limit_bytes", "Kernel hard limit of the model: the running engine's, or the one its next load gets.", labelModel),
+		kind:             d("silica:model_kind", "1 for the kind of a model (unknown until known).", labelModel, labelKind),
+		prefixBytes:      d("silica:prefix_cache_bytes", "Prefix cache size.", labelModel, labelTier),
 	}
 }
 
 func (g *gauges) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{g.running, g.waiting, g.kvUsage, g.state, g.limit, g.reserved, g.active, g.prefixBytes, g.footprint, g.swapped, g.swapLimit, g.swapGrowth, g.hardLimit, g.kind} {
+	for _, d := range []*prometheus.Desc{g.running, g.waiting, g.kvUsage, g.state, g.limit, g.reserved, g.active, g.prefixBytes, g.footprint, g.swapped, g.swapLimit, g.swapGrowth, g.swapSystemGrowth, g.hardLimit, g.kind} {
 		ch <- d
 	}
 }
@@ -48,6 +49,7 @@ func (g *gauges) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(g.reserved, prometheus.GaugeValue, float64(mem.ReservedBytes))
 	ch <- prometheus.MustNewConstMetric(g.swapLimit, prometheus.GaugeValue, float64(mem.SwapLimitBytes))
 	ch <- prometheus.MustNewConstMetric(g.swapGrowth, prometheus.GaugeValue, float64(mem.SwapGrowthBytes))
+	ch <- prometheus.MustNewConstMetric(g.swapSystemGrowth, prometheus.GaugeValue, float64(mem.SwapSystemGrowthBytes))
 	for _, info := range g.src.List() {
 		for _, s := range models.AllStates {
 			v := 0.0

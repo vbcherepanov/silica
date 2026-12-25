@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vbcherepanov/silica/gateway/internal/engine"
+	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
 
 // maxBackoffShift bounds the doubling of the hold-off so the shift cannot overflow.
@@ -21,6 +22,7 @@ func (m *Manager) startLoadLocked(e *entry) {
 	e.cancelLoad, e.userCancelled = cancel, false
 	e.attempt++
 	e.err = nil
+	e.swapLoaded = e.swapCeiling > 0
 	m.loading = e
 	m.dropPendingLocked(e)
 	m.setStateLocked(e, StateLoading)
@@ -264,8 +266,10 @@ func (m *Manager) beginStopLocked(e *entry) {
 		if err := r.inst.Stop(); err != nil {
 			m.log.Warn("engine stop", slog.String("model", e.spec.ID), slog.String("error", err.Error()))
 		}
-		if r.evicted {
-			m.resetSwapBaseline()
+		var used int64
+		var usedErr error
+		if r.evicted && m.deps.System != nil {
+			used, usedErr = m.deps.System.SwapUsedBytes()
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -280,6 +284,10 @@ func (m *Manager) beginStopLocked(e *entry) {
 		m.log.Info("model unloaded", slog.String("model", e.spec.ID), slog.Int64("prefix_disk_full_total", diskFull))
 		m.setStateLocked(e, StateUnloaded)
 		m.updateStandbyTiersLocked()
+		if r.evicted && m.deps.System != nil {
+			// The engine is gone from the books now: its memory must not stay in the new baseline.
+			m.resetSwapBaselineLocked(used, usedErr)
+		}
 	})
 }
 
@@ -411,15 +419,43 @@ func (m *Manager) PollSwap() {
 		return
 	}
 	m.swapReadFailed = false
-	if !m.baselineSet {
-		m.swapBaseline, m.baselineSet = used, true
+	// Swap that other apps push up while nothing runs here is not ours to police.
+	if !m.baselineSet || !m.workLocked() {
+		m.moveSwapBaselineLocked(used)
 	}
-	if !m.workLocked() {
-		// Swap that other apps push up while nothing runs here is not ours to police.
-		m.swapBaseline = used
-	}
-	m.swapGrowth = max(0, used-m.swapBaseline)
+	m.measureSwapLocked(used)
 	m.enforceSwapLimitLocked()
+}
+
+// ownMemoryLocked is the memory the engines hold: the footprint a running engine reports in its stats, and for an
+// engine that has not reported yet (one still loading reports nothing before it is ready) the hard limit its
+// load was planned with, the most it may take.
+func (m *Manager) ownMemoryLocked() int64 {
+	var sum int64
+	for _, e := range m.entries {
+		switch {
+		case !holdsMemory(e.state):
+		case e.stats != nil:
+			sum += e.stats.FootprintBytes
+		default:
+			sum += e.footprint
+		}
+	}
+	return sum
+}
+
+// moveSwapBaselineLocked starts counting swap growth from the swap used now and the memory the engines hold now.
+func (m *Manager) moveSwapBaselineLocked(used int64) {
+	m.swapBaseline, m.ownBaseline, m.baselineSet = used, m.ownMemoryLocked(), true
+}
+
+// measureSwapLocked sets the swap growth since the baseline. The part counted against the engines is at most the
+// growth of the memory they hold over the same interval: an engine cannot push out more memory than it took, and
+// the rest of the swap is some other program's.
+func (m *Manager) measureSwapLocked(used int64) {
+	m.swapSystemGrowth = max(0, used-m.swapBaseline)
+	m.swapOwnGrowth = max(0, m.ownMemoryLocked()-m.ownBaseline)
+	m.swapGrowth = min(m.swapSystemGrowth, m.swapOwnGrowth)
 }
 
 // workLocked reports whether any engine has work: a request in flight or waiting, or a load in progress.
@@ -467,9 +503,11 @@ func (m *Manager) enforceSwapLimitLocked() {
 	}
 	m.log.Warn("swap growth over the limit, stopping engine",
 		slog.String("model", victim.spec.ID), slog.Int64("footprint_bytes", actualFootprint(victim)),
-		slog.Int64("swap_growth_bytes", m.swapGrowth), slog.Int64("swap_limit_bytes", limit),
+		slog.Int64("swap_growth_bytes", m.swapGrowth), slog.Int64("swap_system_growth_bytes", m.swapSystemGrowth),
+		slog.Int64("own_memory_growth_bytes", m.swapOwnGrowth), slog.Int64("swap_limit_bytes", limit),
 		slog.Int("inflight", victim.run.inflight))
 	m.deps.Observer.MemoryEviction(EvictionReasonSwap)
+	m.noteSwapStopLocked(victim)
 	victim.run.evicted = true
 	if victim.run.inflight > 0 {
 		victim.run.inst.Client.Fail(fmt.Errorf("%w: system swap grew by %d bytes, limit %d; model %s was stopped",
@@ -478,18 +516,39 @@ func (m *Manager) enforceSwapLimitLocked() {
 	m.beginStopLocked(victim)
 }
 
-// resetSwapBaseline starts counting swap growth anew after an eviction: swap already written does
-// not come back at once, so without this the gateway would evict every engine and then refuse forever.
-func (m *Manager) resetSwapBaseline() {
-	if m.deps.System == nil {
+// noteSwapStopLocked remembers for the next load of e how much memory it could keep: its footprint at the stop
+// less the swap growth counted against the engines. The ceiling lasts for one load (see entry.swapCeiling); a
+// model that cannot keep its experts on disk gets none. A model stopped for swap under a ceiling gets a lower
+// one, from the latest figures; below the offload minimum the plan is short and the load is refused.
+func (m *Manager) noteSwapStopLocked(e *entry) {
+	if m.offloadModeLocked(e) != wire.OffloadAuto {
 		return
 	}
-	used, err := m.deps.System.SwapUsedBytes()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	b, applies := m.offloadBoundsLocked(e, m.ceilingLocked(e))
+	if !applies {
+		return
+	}
+	held := cmp.Or(actualFootprint(e), e.footprint)
+	ceiling := held - m.swapGrowth
+	if ceiling < b.MinimumBytes {
+		// The first stop leaves the model its offload minimum to try; one that was stopped there has nothing
+		// lower, so its next load is planned below the minimum and refused.
+		ceiling = b.MinimumBytes
+		if e.swapCeiling > 0 && e.swapCeiling <= b.MinimumBytes {
+			ceiling--
+		}
+	}
+	e.swapCeiling, e.swapLoaded = ceiling, false
+}
+
+// resetSwapBaselineLocked starts counting swap growth anew after an eviction: swap already written does not come
+// back at once, so without this the gateway would evict every engine and then refuse forever. used is the swap
+// read after the engine stopped.
+func (m *Manager) resetSwapBaselineLocked(used int64, err error) {
 	if err != nil {
 		m.log.Warn("cannot reset swap baseline", slog.String("error", err.Error()))
 		return
 	}
-	m.swapBaseline, m.baselineSet, m.swapGrowth = used, true, 0
+	m.moveSwapBaselineLocked(used)
+	m.swapGrowth, m.swapSystemGrowth, m.swapOwnGrowth = 0, 0, 0
 }

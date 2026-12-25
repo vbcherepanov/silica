@@ -146,7 +146,8 @@ func TestSwapBaselineResetsAfterEviction(t *testing.T) {
 	if got := h.obs.evictions(); len(got) != 1 {
 		t.Fatalf("evictions = %v", got)
 	}
-	// growth counted from the new baseline evicts again
+	// growth counted from the new baseline evicts again, once the engine's own memory grew past the limit too
+	h.sendFootprint("b", footprint+swapLimit+1)
 	h.growSwap(o.sys, swapLimit+500+swapLimit+1)
 	h.waitState("b", models.StateUnloaded)
 	if got := h.obs.evictions(); len(got) != 2 {
@@ -487,6 +488,7 @@ func TestSwapGrowthWhileIdleStopsNothingAndRebaselines(t *testing.T) {
 	if !h.m.GlobalLimits().SwapEnforcing {
 		t.Fatal("a request is running, the limit must be enforced")
 	}
+	h.sendFootprint("b", footprint+swapLimit+1)
 	h.growSwap(o.sys, 50*swapLimit+swapLimit+1)
 	h.waitState("b", models.StateUnloaded)
 	if got := h.obs.evictions(); len(got) != 1 {
