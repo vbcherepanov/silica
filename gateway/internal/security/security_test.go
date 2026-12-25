@@ -90,6 +90,25 @@ func TestLimiterLocksAfterNFailuresAndGrowsExponentially(t *testing.T) {
 	}
 }
 
+func TestLimiterKeepsHostNamesApart(t *testing.T) {
+	l, _, _ := newTestLimiter(LimiterConfig{MaxFailures: 2}, nil)
+	under := func(host string) *http.Request {
+		r := reqFrom("127.0.0.1:1")
+		r.Host = host
+		return r
+	}
+	l.Failed(under("host.docker.internal:8082"), "x")
+	l.Failed(under("Host.Docker.Internal"), "x")
+	if _, locked := l.Locked(under("host.docker.internal.")); !locked {
+		t.Fatal("one name with and without port, case or dot is one client")
+	}
+	for _, host := range []string{"localhost", "127.0.0.1:8082", "[::1]"} {
+		if _, locked := l.Locked(under(host)); locked {
+			t.Fatalf("Host %s was locked out by another name", host)
+		}
+	}
+}
+
 func TestLimiterWindowRestartsTheCounter(t *testing.T) {
 	l, now, _ := newTestLimiter(LimiterConfig{MaxFailures: 3, Window: time.Minute, Lockout: time.Minute, MaxLockout: time.Hour}, nil)
 	r := reqFrom("203.0.113.5:1")
@@ -492,5 +511,63 @@ func TestLimiterBoundsMemoryWhenEveryClientIsLockedOut(t *testing.T) {
 	}
 	if _, locked := l.Locked(reqFrom(ipAt(total - 1))); !locked {
 		t.Fatal("the newest lockout must be kept")
+	}
+}
+
+func TestHostNameAndLoopbackHost(t *testing.T) {
+	tests := []struct {
+		header   string
+		name     string
+		loopback bool
+	}{
+		{"localhost", "localhost", true},
+		{"LOCALHOST:8000", "localhost", true},
+		{"localhost.:8000", "localhost", true},
+		{"127.0.0.1:1", "127.0.0.1", true},
+		{"[::1]:8000", "::1", true},
+		{"[0:0:0:0:0:0:0:1]", "::1", true},
+		{"host.docker.internal:8082", "host.docker.internal", false},
+		{"Host.Docker.Internal.", "host.docker.internal", false},
+		{"192.168.1.9", "192.168.1.9", false},
+		{"[::1]", "::1", true},
+		{"[::1]:8082", "::1", true},
+		{"::ffff:127.0.0.1", "::ffff:127.0.0.1", false},
+		{"[::ffff:127.0.0.1]", "::ffff:127.0.0.1", false},
+		{"127.0.0.2", "127.0.0.2", false},
+		{"0.0.0.0", "0.0.0.0", false},
+		{"[localhost]", "[localhost]", false},
+		{"[localhost]:8082", "[localhost]:8082", false},
+		{"[host.docker.internal]", "[host.docker.internal]", false},
+		{"[::1", "[::1", false},
+		{"[::1]x", "[::1]x", false},
+		{"localhost.evil.com", "localhost.evil.com", false},
+		{"", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.header, func(t *testing.T) {
+			if got := HostName(tc.header); got != tc.name {
+				t.Errorf("HostName = %q, want %q", got, tc.name)
+			}
+			if got := LoopbackHost(tc.header); got != tc.loopback {
+				t.Errorf("LoopbackHost = %v, want %v", got, tc.loopback)
+			}
+		})
+	}
+}
+
+func TestParseAllowedHost(t *testing.T) {
+	good := map[string]string{
+		"host.docker.internal": "host.docker.internal", " Mac.Example. ": "mac.example", "10.0.0.5": "10.0.0.5",
+		"::1": "::1", "FD00::0001": "fd00::1", "localhost": "localhost", "my_host": "my_host",
+	}
+	for in, want := range good {
+		if got, err := ParseAllowedHost(in); err != nil || got != want {
+			t.Errorf("%q -> %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "  ", "http://a.example", "a.example:8082", "a.example/x", "*.example", "a b", "[::1]", "-a.example", "a..example", "fe80::1%en0", strings.Repeat("a", 64) + ".example"} {
+		if got, err := ParseAllowedHost(in); err == nil {
+			t.Errorf("%q accepted as %q", in, got)
+		}
 	}
 }

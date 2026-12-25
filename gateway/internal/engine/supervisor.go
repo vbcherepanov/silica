@@ -60,6 +60,8 @@ type Options struct {
 	StandbyLogLevel string
 	// StandbyIdle is how long a tier nobody loaded a model from keeps its standbys; default DefaultStandbyIdle.
 	StandbyIdle time.Duration
+	// StandbyRule bounds how far a standby ceiling may be above a model's limit; the zero value is the fixed rule.
+	StandbyRule StandbyRule
 }
 
 // MediaSource hands out the media directory of one engine instance; *media.Store implements it.
@@ -107,6 +109,14 @@ func NewSupervisor(o Options) *Supervisor {
 func (s *Supervisor) SetStandbyTiers(python string, ceilings []int64) {
 	if s.standby != nil {
 		s.standby.setTiers(python, ceilings)
+	}
+}
+
+// SetStandbySizing sets the --sizing value the standbys of an interpreter are started with; "" passes none, which
+// is what an engine without the sizing feature needs. Without Options.Standby it does nothing.
+func (s *Supervisor) SetStandbySizing(python, sizing string) {
+	if s.standby != nil {
+		s.standby.setSizing(python, sizing)
 	}
 }
 

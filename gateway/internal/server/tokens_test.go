@@ -421,6 +421,7 @@ func TestNetworkViewForLoopbackAndForALocalCA(t *testing.T) {
 	want(t, body, "listen.loopback", true)
 	want(t, body, "tls.mode", "none")
 	want(t, body, "tokens.required", false)
+	want(t, body, "tokens.hosts_required", false)
 	want(t, body, "base_urls.0", "http://127.0.0.1:8123")
 
 	state := t.TempDir()

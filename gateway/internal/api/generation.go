@@ -158,11 +158,13 @@ type Run struct {
 	prompt     map[int]int
 	cached     map[int]int
 	completion map[int]int
-	finish     string
-	timing     *wire.Timing
-	failure    error
-	allDone    bool
-	release    func()
+	// reasoning is what each sequence's final usage said about its reasoning, by sequence index.
+	reasoning map[int]openai.CompletionTokensDetails
+	finish    string
+	timing    *wire.Timing
+	failure   error
+	allDone   bool
+	release   func()
 }
 
 // Start acquires the model and submits every sequence; errors here are plain HTTP errors.
@@ -172,7 +174,7 @@ func (g *Generator) Start(parent context.Context, spec RunSpec) (*Run, error) {
 	timer := time.AfterFunc(g.timeout, func() { cancel(ErrRequestTimeout) })
 	r := &Run{
 		g: g, spec: spec, Model: spec.Model, Created: started.Unix(), ctx: ctx, started: started,
-		prompt: make(map[int]int), cached: make(map[int]int), completion: make(map[int]int),
+		prompt: make(map[int]int), cached: make(map[int]int), completion: make(map[int]int), reasoning: make(map[int]openai.CompletionTokensDetails),
 	}
 	r.cancel = func(cause error) {
 		timer.Stop()
@@ -575,6 +577,7 @@ func (r *Run) noteFinish(s *sequence, d wire.Delta) error {
 		r.prompt[s.promptIndex] = d.Usage.PromptTokens
 		r.cached[s.promptIndex] = d.Usage.CachedTokens
 		r.completion[s.index] = d.Usage.CompletionTokens
+		r.reasoning[s.index] = reasoningOf(d.Usage)
 	}
 	if s.index == 0 {
 		r.finish = d.Fin
@@ -602,7 +605,34 @@ func (r *Run) Usage() openai.Usage {
 		prompt += n
 		cached += r.cached[p]
 	}
-	return openai.NewUsage(prompt, r.completionTokens(), cached)
+	u := openai.NewUsage(prompt, r.completionTokens(), cached)
+	u.CompletionTokensDetails = r.reasoningDetails()
+	return u
+}
+
+// reasoningOf is what one sequence's final usage says about its reasoning.
+func reasoningOf(u *wire.Usage) openai.CompletionTokensDetails {
+	d := openai.CompletionTokensDetails{ReasoningTokens: u.ReasoningTokens, ThinkingBudgetAuto: u.ThinkingBudgetAuto, ThinkingTruncated: u.ThinkingCut}
+	if u.ThinkingBudget != nil {
+		budget := *u.ThinkingBudget
+		d.ThinkingBudget = &budget
+	}
+	return d
+}
+
+// reasoningDetails sums the reasoning tokens of the sequences. The budget is each sequence's own and the same
+// for all of them (one request, one limit), so the first sequence's stands for the request; the reasoning counts
+// as truncated when the budget ended it in any sequence.
+func (r *Run) reasoningDetails() *openai.CompletionTokensDetails {
+	out := openai.CompletionTokensDetails{}
+	if first, ok := r.reasoning[0]; ok {
+		out.ThinkingBudget, out.ThinkingBudgetAuto = first.ThinkingBudget, first.ThinkingBudgetAuto
+	}
+	for _, d := range r.reasoning {
+		out.ReasoningTokens += d.ReasoningTokens
+		out.ThinkingTruncated = out.ThinkingTruncated || d.ThinkingTruncated
+	}
+	return &out
 }
 
 func (r *Run) completionTokens() int {

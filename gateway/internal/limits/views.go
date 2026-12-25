@@ -53,8 +53,10 @@ type ModelView struct {
 	KVBudgetBytes     int64  `json:"kv_budget_bytes"`
 	KVBudgetSource    string `json:"kv_budget_source"`
 	// KVBudgetBasis (only for a default budget): "ready", "config_estimate" or "constant".
-	KVBudgetBasis        string `json:"kv_budget_basis"`
-	KVLimitedByCap       bool   `json:"kv_limited_by_cap"`
+	KVBudgetBasis  string `json:"kv_budget_basis"`
+	KVLimitedByCap bool   `json:"kv_limited_by_cap"`
+	// KVShrunkToFit is true when the derived KV budget was lowered so the model fits the global memory limit.
+	KVShrunkToFit        bool   `json:"kv_shrunk_to_fit"`
 	MaxNumSeqs           int    `json:"max_num_seqs"`
 	MaxNumSeqsSource     string `json:"max_num_seqs_source"`
 	MaxModelLen          int    `json:"max_model_len"`
@@ -70,6 +72,63 @@ type ModelView struct {
 	// KernelLimitBytes is the kernel limit in force on the running process: its standby tier's ceiling when it started
 	// as a standby, else active_hard_limit_bytes; 0 when nothing runs.
 	KernelLimitBytes int64 `json:"kernel_limit_bytes"`
+	// MinimumKVBudgetBytes is the smallest KV budget an override may set (0: any budget above 0).
+	MinimumKVBudgetBytes int64 `json:"minimum_kv_budget_bytes"`
+	// Sizing is how the figures of the next load are derived, "auto" or "fixed", and SizingBasis from what:
+	// "fixed" allowances, a "prior" from the weights and the measured runtime, or "calibrated" by an earlier load.
+	// LimitKills counts the kernel kills at the limit the plan was widened for and PressureKills those put down
+	// to memory pressure on the Mac.
+	Sizing        string `json:"sizing"`
+	SizingBasis   string `json:"sizing_basis"`
+	LimitKills    int    `json:"limit_kills"`
+	PressureKills int    `json:"pressure_kills"`
+	// Offload is how the experts of a mixture-of-experts model are held; null for a model without experts that
+	// can stay on disk, and for one whose engine cannot page them.
+	Offload *OffloadView `json:"offload"`
+}
+
+// OffloadView is the "offload" object of a model: its experts on disk behind a cache in memory.
+type OffloadView struct {
+	// Setting is the configured mode, "auto", "on" or "off". Mode is what the next load runs with, "on" or "off",
+	// and Auto true when the gateway chose it: on only for a model that does not fit its memory limit. Reason
+	// says why the experts stay in memory although the setting is "on"; empty otherwise.
+	Setting string `json:"setting"`
+	Mode    string `json:"mode"`
+	Auto    bool   `json:"auto"`
+	Reason  string `json:"reason"`
+	// CacheBytes is the expert cache of the next load and MinimumCacheBytes the smallest one the model runs with;
+	// ResidentBytes is the weights that stay in memory besides the cache and ExpertsBytes all experts.
+	// MinimumBytes is the smallest hard limit the model runs under with its experts on disk. All 0 while the
+	// mode is "off", but ExpertsBytes.
+	CacheBytes        int64 `json:"cache_bytes"`
+	MinimumCacheBytes int64 `json:"minimum_cache_bytes"`
+	ResidentBytes     int64 `json:"resident_bytes"`
+	ExpertsBytes      int64 `json:"experts_bytes"`
+	MinimumBytes      int64 `json:"minimum_bytes"`
+	// MaxNumSeqs is the sequences one step holds with that cache: the model's max_num_seqs is lowered to it.
+	// 0 while the mode is "off".
+	MaxNumSeqs int `json:"max_num_seqs"`
+	// SlotsPerLayer of ExpertsPerLayer experts are held per layer; FullLayers hold all their experts and
+	// PagedLayers read on a miss. They are the running engine's when Active is true, else those of the plan.
+	SlotsPerLayer   int `json:"slots_per_layer"`
+	ExpertsPerLayer int `json:"experts_per_layer"`
+	FullLayers      int `json:"full_layers"`
+	PagedLayers     int `json:"paged_layers"`
+	// Active is true when the running engine has its experts on disk; ActiveCacheBytes is its cache.
+	Active           bool  `json:"active"`
+	ActiveCacheBytes int64 `json:"active_cache_bytes"`
+	// HitRate (0..1) and BytesReadPerToken are those of the running engine; null until it has served a request.
+	HitRate           *float64 `json:"hit_rate"`
+	BytesReadPerToken *float64 `json:"bytes_read_per_token"`
+	// ReadBytesPerS is the measured read rate of the weight files; null while not measured.
+	ReadBytesPerS *float64 `json:"read_bytes_per_s"`
+	// TokensPerSecondCold is the generation speed with an empty cache, every expert read for every token, and
+	// TokensPerSecond the estimate from the measured hit rate; each null while its inputs are not measured.
+	// SpeedBasis tells where they come from: "none", "cold" (the read rate alone), "calibrated" (an earlier
+	// engine) or "live" (the running one).
+	TokensPerSecondCold *float64 `json:"tokens_per_second_cold"`
+	TokensPerSecond     *float64 `json:"tokens_per_second"`
+	SpeedBasis          string   `json:"speed_basis"`
 }
 
 // View is the answer of GET /admin/api/limits.

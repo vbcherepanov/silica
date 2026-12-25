@@ -16,6 +16,11 @@ func (h *Handlers) registerLimits(r *api.Router) {
 	r.Handle("DELETE "+limitsPath+"/global", "admin_limits_global_reset", http.HandlerFunc(h.limitsGlobalReset))
 	r.Handle("PUT "+limitsPath+"/models/{id}", "admin_limits_model_set", http.HandlerFunc(h.limitsModelSet))
 	r.Handle("DELETE "+limitsPath+"/models/{id}", "admin_limits_model_reset", http.HandlerFunc(h.limitsModelReset))
+	r.Handle("DELETE "+limitsPath+"/calibration", "admin_limits_calibration_reset", http.HandlerFunc(h.limitsCalibrationReset))
+}
+
+func (h *Handlers) limitsCalibrationReset(w http.ResponseWriter, _ *http.Request) {
+	api.WriteJSON(w, http.StatusOK, h.lim.ResetCalibration())
 }
 
 func (h *Handlers) limitsGet(w http.ResponseWriter, _ *http.Request) {

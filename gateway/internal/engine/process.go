@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -33,6 +34,18 @@ const (
 	logKeyEvent           = "event"
 )
 
+// errNoPython is the error of a load or probe with no interpreter to run.
+const errNoPython = "engine python interpreter is not configured (--engine-python, engine.python or SILICA_ENGINE_PYTHON), and no bundled runtime was found next to the binary either"
+
+// interpreterEnv is the environment for python: the process environment, plus extra when python is the default
+// interpreter extra belongs to. nil lets exec inherit the environment untouched.
+func interpreterEnv(python, def string, extra []string) []string {
+	if len(extra) == 0 || python != def {
+		return nil
+	}
+	return append(os.Environ(), extra...)
+}
+
 // Process is a running engine process.
 type Process interface {
 	// Done is closed once the process has exited and its output was drained.
@@ -51,7 +64,10 @@ type Starter interface {
 // ExecStarter runs `PYTHON -m silica_engine` and relays its JSON stderr logs to slog.
 type ExecStarter struct {
 	Python string
-	Log    *slog.Logger
+	// Env is added to the environment of an engine that runs Python; it belongs to Python (the bundled runtime),
+	// so an engine with an interpreter of its own does not get it.
+	Env []string
+	Log *slog.Logger
 }
 
 type execProcess struct {
@@ -75,10 +91,11 @@ func (p *execProcess) SetModel(id string) { p.model.Store(&id) }
 func (s ExecStarter) Start(ctx context.Context, spec Spec) (Process, error) {
 	python := cmp.Or(spec.Python, s.Python)
 	if python == "" {
-		return nil, errors.New("engine python interpreter is not configured (--engine-python or SILICA_ENGINE_PYTHON)")
+		return nil, errors.New(errNoPython)
 	}
 	args := append([]string{"-m", engineModule}, spec.Args()...)
 	cmd := exec.Command(python, args...)
+	cmd.Env = interpreterEnv(python, s.Python, s.Env)
 	// Own process group: a terminal Ctrl-C must not reach engines before the gateway stops them.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Stderr is a writer, not a pipe read by us: Wait then bounds, by WaitDelay, the time a leftover

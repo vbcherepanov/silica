@@ -59,6 +59,30 @@ type RemoteImages struct {
 	MaxRedirects int           `yaml:"max_redirects"`
 }
 
+// VisionTuning are the engine options of vision models: image prefill, prefix-cache checkpoints, the n-gram table
+// and the MTP head. Unset (empty, nil, 0) is not passed, so the engine default applies. VisionCheckpointTokens is
+// a pointer because 0 is a value. The field set and types match engine.VisionTuning.
+type VisionTuning struct {
+	// MtpSampling (speculative or match) and MtpDraftVocab (full or short) are the MTP head's modes.
+	MtpSampling   string `yaml:"mtp_sampling"`
+	MtpDraftVocab string `yaml:"mtp_draft_vocab"`
+	MtpWideVerify *bool  `yaml:"mtp_wide_verify"`
+	// QsaPreallocIndex, MtpHeadPrefill, MtpCostRecovery, MtpSeeded, VisionPrefillPlain, NgramReadahead and NgramResidentScales are booleans.
+	QsaPreallocIndex    *bool `yaml:"qsa_prealloc_index"`
+	MtpHeadPrefill      *bool `yaml:"mtp_head_prefill"`
+	MtpCostRecovery     *bool `yaml:"mtp_cost_recovery"`
+	MtpSeeded           *bool `yaml:"mtp_seeded"`
+	VisionPrefillPlain  *bool `yaml:"vision_prefill_plain"`
+	NgramReadahead      *bool `yaml:"ngram_readahead"`
+	NgramResidentScales *bool `yaml:"ngram_resident_scales"`
+	// VisionPrefillTokens is auto or 64..32768; VisionCheckpointTokens is auto, 0 or 8..1048576;
+	// VisionPrefillRows is at least 1. Unset and auto leave the value to the engine; auto also overrides a number
+	// set in modalities.engine for one model.
+	VisionPrefillTokens    wire.TokenStep  `yaml:"vision_prefill_tokens"`
+	VisionCheckpointTokens *wire.TokenStep `yaml:"vision_checkpoint_tokens"`
+	VisionPrefillRows      int             `yaml:"vision_prefill_rows"`
+}
+
 // ModalEngine are the engine options of the non-chat kinds; 0 keeps the engine default.
 type ModalEngine struct {
 	MaxBatch        int   `yaml:"max_batch"`
@@ -73,6 +97,8 @@ type ModalEngine struct {
 	MaxTTSChars     int   `yaml:"max_tts_chars"`
 	// VisionDtype (auto, float16 or native) is the default of vision models; empty keeps the engine default.
 	VisionDtype string `yaml:"vision_dtype"`
+	// VisionTuning is the default of vision models' prefill, checkpoint, n-gram and MTP options.
+	VisionTuning `yaml:",inline"`
 }
 
 // Modalities configures the embedding, rerank, vision, speech-to-text and text-to-speech routes.
@@ -171,6 +197,9 @@ func (c *Config) validateModalities() error {
 		if v < 0 {
 			return fieldErr("modalities.engine."+name, "must not be negative (0 keeps the engine default)")
 		}
+	}
+	if err := validateVisionTuning("modalities.engine", e.VisionTuning); err != nil {
+		return err
 	}
 	return validateVisionDtype("modalities.engine.vision_dtype", e.VisionDtype)
 }

@@ -76,6 +76,40 @@ type EngineOptionsView struct {
 	MoeRescale       string `json:"moe_rescale"`
 	Draft            string `json:"draft"`
 	DraftSeeded      bool   `json:"draft_seeded"`
+	// ThinkingBudget is the model's reasoning budget: a number of tokens, "auto" or "off"; null while none is
+	// set, and the engine then uses auto.
+	ThinkingBudget *wire.ThinkingBudget `json:"thinking_budget"`
+	// FastPath and the fields below are the effective values of the fast-path, MTP and vision options; the engine
+	// default stands in for what is not set. Set tells which are passed.
+	FastPath            bool   `json:"fast_path"`
+	MtpSampling         string `json:"mtp_sampling"`
+	MtpDraftVocab       string `json:"mtp_draft_vocab"`
+	MtpWideVerify       bool   `json:"mtp_wide_verify"`
+	QsaPreallocIndex    bool   `json:"qsa_prealloc_index"`
+	MtpHeadPrefill      bool   `json:"mtp_head_prefill"`
+	MtpCostRecovery     bool   `json:"mtp_cost_recovery"`
+	MtpSeeded           bool   `json:"mtp_seeded"`
+	VisionPrefillPlain  bool   `json:"vision_prefill_plain"`
+	NgramReadahead      bool   `json:"ngram_readahead"`
+	NgramResidentScales bool   `json:"ngram_resident_scales"`
+	// NgramScalesBytes is the size of the n-gram scales (0 while unknown: the option is then not resolved);
+	// NgramResidentScalesAuto is true when the gateway chose the value above.
+	NgramScalesBytes        int64 `json:"ngram_scales_bytes"`
+	NgramResidentScalesAuto bool  `json:"ngram_resident_scales_auto"`
+	// Offload is how the experts of a mixture-of-experts model are held on its next load: "on" (on disk behind a
+	// cache of OffloadCacheBytes) or "off"; for a model without experts that can stay on disk it is "off" with
+	// OffloadAvailable false. OffloadAuto is true when the gateway chose the value.
+	Offload           string `json:"offload"`
+	OffloadAuto       bool   `json:"offload_auto"`
+	OffloadAvailable  bool   `json:"offload_available"`
+	OffloadCacheBytes int64  `json:"offload_cache_bytes"`
+	// VisionPrefillTokens and VisionCheckpointTokens are the number set, or with the matching Auto field true
+	// the number `auto` starts from (the engine may lower the prefill step to what its working memory holds).
+	VisionPrefillTokens        int  `json:"vision_prefill_tokens"`
+	VisionPrefillTokensAuto    bool `json:"vision_prefill_tokens_auto"`
+	VisionCheckpointTokens     int  `json:"vision_checkpoint_tokens"`
+	VisionCheckpointTokensAuto bool `json:"vision_checkpoint_tokens_auto"`
+	VisionPrefillRows          int  `json:"vision_prefill_rows"`
 	// Set names the options that are passed to the engine, in the engine's flag spelling.
 	Set []string `json:"set"`
 }
@@ -90,23 +124,66 @@ func newEngineOptionsView(o models.EngineOptions) EngineOptionsView {
 	if o.DraftSeeded != nil {
 		v.DraftSeeded = *o.DraftSeeded
 	}
+	fillTuning(&v, o)
+	v.NgramScalesBytes, v.NgramResidentScalesAuto = o.NgramScales.Bytes, o.NgramScales.Auto
+	v.Offload, v.OffloadAuto = cmp.Or(o.Offload.Mode, wire.OffloadOff), o.Offload.Auto
+	v.OffloadAvailable, v.OffloadCacheBytes = o.Offload.Mode != "", o.Offload.CacheBytes
+	if o.ThinkingBudget != nil {
+		budget := *o.ThinkingBudget
+		v.ThinkingBudget = &budget
+	}
 	if o.MoeActiveExperts > 0 {
 		n := o.MoeActiveExperts
 		v.MoeActiveExperts = &n
 	}
+	t := o.Vision
 	for _, opt := range []struct {
 		flag string
 		set  bool
 	}{
 		{"compute-dtype", o.ComputeDtype != ""}, {"vision-dtype", o.VisionDtype != ""},
 		{"moe-active-experts", o.MoeActiveExperts > 0}, {"moe-rescale", o.MoeRescale != ""},
-		{"draft", o.Draft != ""}, {"draft-seeded", o.DraftSeeded != nil},
+		{"offload", o.Offload.Mode != ""}, {"offload-cache-bytes", o.Offload.CacheBytes > 0},
+		{"draft", o.Draft != ""}, {"draft-seeded", o.DraftSeeded != nil}, {"thinking-budget", o.ThinkingBudget != nil},
+		{"fast-path", o.FastPath != nil}, {"mtp-sampling", t.MtpSampling != ""}, {"mtp-draft-vocab", t.MtpDraftVocab != ""},
+		{"mtp-wide-verify", t.MtpWideVerify != nil}, {"qsa-prealloc-index", t.QsaPreallocIndex != nil},
+		{"mtp-head-prefill", t.MtpHeadPrefill != nil}, {"mtp-cost-recovery", t.MtpCostRecovery != nil}, {"mtp-seeded", t.MtpSeeded != nil}, {"vision-prefill-plain", t.VisionPrefillPlain != nil},
+		{"ngram-readahead", t.NgramReadahead != nil}, {"ngram-resident-scales", t.NgramResidentScales != nil},
+		{"vision-prefill-tokens", t.VisionPrefillTokens.Explicit()},
+		{"vision-checkpoint-tokens", t.VisionCheckpointTokens != nil && *t.VisionCheckpointTokens != wire.TokenStepAuto},
+		{"vision-prefill-rows", t.VisionPrefillRows > 0},
 	} {
 		if opt.set {
 			v.Set = append(v.Set, opt.flag)
 		}
 	}
 	return v
+}
+
+// fillTuning sets the fast-path, MTP and vision fields of v: the option when set, else the engine default.
+func fillTuning(v *EngineOptionsView, o models.EngineOptions) {
+	on := func(set *bool, def bool) bool {
+		if set != nil {
+			return *set
+		}
+		return def
+	}
+	t := o.Vision
+	v.FastPath = on(o.FastPath, wire.DefaultFastPath)
+	v.MtpSampling, v.MtpDraftVocab = cmp.Or(t.MtpSampling, wire.DefaultMtpSampling), cmp.Or(t.MtpDraftVocab, wire.DefaultMtpDraftVocab)
+	v.MtpWideVerify, v.QsaPreallocIndex = on(t.MtpWideVerify, wire.DefaultMtpWideVerify), on(t.QsaPreallocIndex, wire.DefaultQsaPreallocIndex)
+	v.MtpHeadPrefill, v.VisionPrefillPlain = on(t.MtpHeadPrefill, wire.DefaultMtpHeadPrefill), on(t.VisionPrefillPlain, wire.DefaultVisionPrefillPlain)
+	v.MtpCostRecovery, v.MtpSeeded = on(t.MtpCostRecovery, wire.DefaultMtpCostRecovery), on(t.MtpSeeded, wire.DefaultMtpSeeded)
+	v.NgramReadahead, v.NgramResidentScales = on(t.NgramReadahead, wire.DefaultNgramReadahead), on(t.NgramResidentScales, wire.DefaultNgramResidentScales)
+	v.VisionPrefillTokens, v.VisionPrefillTokensAuto = wire.DefaultVisionPrefillTokens, true
+	if t.VisionPrefillTokens.Explicit() {
+		v.VisionPrefillTokens, v.VisionPrefillTokensAuto = int(t.VisionPrefillTokens), false
+	}
+	v.VisionPrefillRows = cmp.Or(t.VisionPrefillRows, wire.DefaultVisionPrefillRows)
+	v.VisionCheckpointTokens, v.VisionCheckpointTokensAuto = wire.DefaultVisionCheckpointTokens, true
+	if c := t.VisionCheckpointTokens; c != nil && *c != wire.TokenStepAuto {
+		v.VisionCheckpointTokens, v.VisionCheckpointTokensAuto = int(*c), false
+	}
 }
 
 func kindName(kind string) string {

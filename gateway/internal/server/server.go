@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -41,6 +42,8 @@ type Options struct {
 	Prober models.Prober
 	// System reads swap usage and available memory; nil disables the swap limit and the admission check.
 	System sysinfo.System
+	// Disk reads the size and free space of the volume holding a directory; nil reads the real disk.
+	Disk func(dir string) (sysinfo.DiskSpace, error)
 	// Transport describes how the TCP listener is secured; the zero value is plain loopback HTTP.
 	Transport Transport
 	Log       *slog.Logger
@@ -108,10 +111,11 @@ func New(o Options) (*Server, error) {
 		return nil, fmt.Errorf("discover models: %w", err)
 	}
 	limitStore := limits.OpenStore(limitsStatePath(cfg), o.Log)
-	baseCfg := models.ConfigFrom(cfg, o.MemoryLimit)
+	baseCfg := models.ConfigFrom(cfg, o.MemoryLimit, o.Host.MemoryTotalBytes)
 	base := limits.BaseOf(cfg, baseCfg)
+	calibration := models.OpenCalibration(calibrationPath(cfg), o.Host.MemoryTotalBytes, o.Log)
 	mgr, err := models.NewManager(limits.ApplyGlobal(baseCfg, limitStore.Snapshot().Global, o.Host.MemoryTotalBytes, o.Log), specs,
-		models.Deps{Launcher: o.Launcher, Prober: o.Prober, Observer: mx, Log: o.Log, System: o.System})
+		models.Deps{Launcher: o.Launcher, Prober: o.Prober, Observer: mx, Log: o.Log, System: o.System, Disk: o.Disk, Calibration: calibration})
 	if err != nil {
 		return nil, fmt.Errorf("build model manager: %w", err)
 	}
@@ -123,8 +127,10 @@ func New(o Options) (*Server, error) {
 	svc := admin.NewService(admin.ServiceDeps{Models: mgr, Journal: journal, Host: o.Host, Version: o.Version})
 	hub := admin.NewHub(svc, o.Log, admin.SnapshotInterval)
 	host := hubHost{mgr: mgr, limits: limitSvc}
+	hubCfg := cfg.Hub
+	hubCfg.MinFree = config.AutoSize(hubMinFree(cfg, o))
 	hubSvc, err := modelhub.New(modelhub.Deps{
-		Config: cfg.Hub, ModelsRoot: cfg.ModelsRoot(), StateDir: cfg.StateDir(), Version: o.Version,
+		Config: hubCfg, ModelsRoot: cfg.ModelsRoot(), StateDir: cfg.StateDir(), Version: o.Version,
 		Host: host, Registry: host, Observer: mx, Log: o.Log,
 	})
 	if err != nil {
@@ -225,6 +231,40 @@ func bodyLimits(cfg config.Config) api.BodyLimits {
 	}
 }
 
+// calibrationPath is where the measurements of the engines are kept; "" (no state directory) keeps them in memory.
+func calibrationPath(cfg config.Config) string {
+	if dir := cfg.StateDir(); dir != "" {
+		return filepath.Join(dir, models.CalibrationFileName)
+	}
+	return ""
+}
+
+// hubMinFree is the free space downloads leave on the volume of the models directory. A value that is not set
+// follows the size of that volume, which is read from the nearest existing folder of the models root; when it
+// cannot be read the fixed default applies.
+func hubMinFree(cfg config.Config, o Options) int64 {
+	if cfg.Hub.MinFree != config.SizeAuto || cfg.Memory.Sizing != config.SizingAuto {
+		return cfg.HubMinFreeBytes(0)
+	}
+	read := o.Disk
+	if read == nil {
+		read = sysinfo.Disk
+	}
+	dir := cfg.ModelsRoot()
+	for {
+		space, err := read(dir)
+		if err == nil {
+			return cfg.HubMinFreeBytes(space.TotalBytes)
+		}
+		parent := filepath.Dir(dir)
+		if !errors.Is(err, fs.ErrNotExist) || parent == dir {
+			o.Log.Warn("cannot read the size of the models volume, using the fixed hub.min_free", slog.String("error", err.Error()))
+			return cfg.HubMinFreeBytes(0)
+		}
+		dir = parent
+	}
+}
+
 func limitsStatePath(cfg config.Config) string {
 	if dir := cfg.StateDir(); dir != "" {
 		return filepath.Join(dir, limits.FileName)
@@ -258,9 +298,13 @@ func newPerimeter(cfg config.Config, tr Transport, log *slog.Logger) *security.P
 // networkView is the answer of GET /admin/api/network.
 func networkView(cfg config.Config, tr Transport, auth *tokens.Auth) admin.NetworkView {
 	v := admin.NetworkView{
-		Listen: admin.ListenView{Host: cfg.Server.Host, Port: cfg.Server.Port, Loopback: !cfg.NetworkBind()},
+		Listen: admin.ListenView{Host: cfg.Server.Host, Port: cfg.Server.Port, Loopback: !cfg.NetworkBind(), AllowedHosts: append([]string{}, cfg.Server.AllowedHosts...)},
 		TLS:    admin.TLSView{Mode: ModeNone},
-		Tokens: admin.TokensView{Required: cfg.NetworkBind() || !auth.Open(), Usable: auth.Usable()},
+		Tokens: admin.TokensView{
+			Required:      cfg.NetworkBind() || !auth.Open(),
+			HostsRequired: cfg.NetworkBind() || !auth.Open() || len(cfg.Server.AllowedHosts) > 0 || tr.Certs != nil,
+			Usable:        auth.Usable(),
+		},
 	}
 	port := strconv.Itoa(cfg.Server.Port)
 	if tr.Certs == nil {

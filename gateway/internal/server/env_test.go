@@ -32,6 +32,9 @@ const (
 	testKV     = gib
 )
 
+// testVolumeBytes is the size of the volume the test server sees: 1% of it is the fixed hub.min_free default.
+const testVolumeBytes = 100 * gib
+
 var testFootprint = models.Footprint(testWeight, testKV)
 
 // testElastic is what an idle chat model reserves: weights, scratch, process overhead and headroom.
@@ -49,6 +52,9 @@ type envOptions struct {
 	mediaMax int64
 	// prober answers the model probes; nil means no probing.
 	prober models.Prober
+	// physical is the physical memory of the machine the server sees (default 64 GiB) and volume the size of
+	// the volume its models directory is on (default testVolumeBytes).
+	physical, volume int64
 }
 
 type env struct {
@@ -108,8 +114,19 @@ func newEnv(t *testing.T, o envOptions) *env {
 	if o.sys != nil {
 		system = o.sys
 	}
-	srv, err := server.New(server.Options{System: system,
-		Config: cfg, Version: "test-1.2.3", MemoryLimit: o.limit, Host: sysinfo.Host{Chip: "Test Chip", MemoryTotalBytes: 64 * gib},
+	// The models volume is a fixed 100 GiB, so that what follows from its size does not depend on the disk the
+	// tests run on.
+	if o.volume == 0 {
+		o.volume = testVolumeBytes
+	}
+	if o.physical == 0 {
+		o.physical = 64 * gib
+	}
+	disk := func(string) (sysinfo.DiskSpace, error) {
+		return sysinfo.DiskSpace{TotalBytes: o.volume, FreeBytes: o.volume}, nil
+	}
+	srv, err := server.New(server.Options{System: system, Disk: disk,
+		Config: cfg, Version: "test-1.2.3", MemoryLimit: o.limit, Host: sysinfo.Host{Chip: "Test Chip", MemoryTotalBytes: o.physical},
 		Launcher: supervisorFor(t, fake, o.mediaMax), Prober: o.prober, Log: logger(o.logOut),
 	})
 	if err != nil {

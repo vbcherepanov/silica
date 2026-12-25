@@ -41,7 +41,7 @@ func (g *Generator) StartChat(parent context.Context, req *openai.ChatRequest, p
 			return wire.Generate{
 				ID: id, Kind: wire.KindChat, Messages: messages, Tools: tools, MaxTokens: p.MaxTokens,
 				Sampling: openai.SamplingFor(p.Sampling, i), Stop: p.Stop, Logprobs: p.Logprobs, TopLogprobs: p.TopLogprobs,
-				ChatTemplateKwargs: req.ChatTemplateKwargs, AddGenerationPrompt: req.AddGenerationPrompt,
+				ChatTemplateKwargs: req.ChatTemplateKwargs, ReasoningEffort: p.ReasoningEffort, ThinkingBudget: p.ThinkingBudget, AddGenerationPrompt: req.AddGenerationPrompt,
 				ContinueFinalMessage: req.ContinueFinalMessage, Priority: req.Priority,
 				ResponseFormat: p.Structured.ResponseFormat, Grammar: p.Structured.Grammar, ToolChoice: p.Structured.ToolChoice,
 			}

@@ -67,18 +67,24 @@ type Sampling struct {
 
 // Generate starts one sequence.
 type Generate struct {
-	Op                   string          `json:"op"`
-	ID                   string          `json:"id"`
-	Kind                 string          `json:"kind"`
-	Messages             json.RawMessage `json:"messages,omitempty"`
-	Tools                json.RawMessage `json:"tools,omitempty"`
-	Prompt               *Prompt         `json:"prompt,omitempty"`
-	MaxTokens            *int            `json:"max_tokens,omitempty"`
-	Sampling             *Sampling       `json:"sampling,omitempty"`
-	Stop                 []string        `json:"stop,omitempty"`
-	Logprobs             bool            `json:"logprobs"`
-	TopLogprobs          int             `json:"top_logprobs"`
-	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	Op                 string          `json:"op"`
+	ID                 string          `json:"id"`
+	Kind               string          `json:"kind"`
+	Messages           json.RawMessage `json:"messages,omitempty"`
+	Tools              json.RawMessage `json:"tools,omitempty"`
+	Prompt             *Prompt         `json:"prompt,omitempty"`
+	MaxTokens          *int            `json:"max_tokens,omitempty"`
+	Sampling           *Sampling       `json:"sampling,omitempty"`
+	Stop               []string        `json:"stop,omitempty"`
+	Logprobs           bool            `json:"logprobs"`
+	TopLogprobs        int             `json:"top_logprobs"`
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	// ReasoningEffort is the normalized reasoning_effort (none, minimal, low, medium, high, xhigh); the engine
+	// translates it per chat template, and explicit chat_template_kwargs win over it.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// ThinkingBudget caps the reasoning tokens; when reached the engine closes the thinking block. nil is
+	// omitted (the engine's own setting applies), 0 is sent, auto and off are sent as words.
+	ThinkingBudget       *ThinkingBudget `json:"thinking_budget,omitempty"`
 	AddGenerationPrompt  *bool           `json:"add_generation_prompt,omitempty"`
 	ContinueFinalMessage bool            `json:"continue_final_message,omitempty"`
 	Echo                 bool            `json:"echo,omitempty"`
@@ -112,6 +118,7 @@ type Tokenize struct {
 	Tools               json.RawMessage `json:"tools,omitempty"`
 	AddGenerationPrompt *bool           `json:"add_generation_prompt,omitempty"`
 	ChatTemplateKwargs  json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
 }
 
 // Detokenize converts token ids to text.

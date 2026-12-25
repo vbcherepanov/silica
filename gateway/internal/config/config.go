@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,11 +42,21 @@ const (
 	// DefaultStandbyTiers is the default cap of standby size classes per interpreter.
 	DefaultStandbyTiers = 3
 	// DefaultStandbyIdle is how long an unused standby size class stays warm.
-	DefaultStandbyIdle      = 10 * time.Minute
-	DefaultMaxNumSeqs       = 32
-	DefaultCacheDisk   Size = 48 * gib
-	DefaultMinResident      = 30 * time.Second
-	DefaultSwapLimit   Size = 1 * gib
+	DefaultStandbyIdle = 10 * time.Minute
+	DefaultMaxNumSeqs  = 32
+	// CacheDiskAuto is engine.cache_disk while it is not set: the gateway sizes the disk tier of every model
+	// from the free space of the cache volume when the engine starts. Any value of 0 or more is the user's own;
+	// the literal `auto` in YAML or on the command line selects it again.
+	CacheDiskAuto      CacheDiskSize = -1
+	DefaultMinResident               = 30 * time.Second
+	// DefaultSwapLimit is memory.swap_limit under `memory.sizing: fixed` while it is not set.
+	DefaultSwapLimit Size = 1 * gib
+	// SwapLimitDivisor derives memory.swap_limit from the machine under `memory.sizing: auto`: physical memory / 64.
+	SwapLimitDivisor = 64
+	// SizingAuto derives every engine memory figure from the machine, the model and what was measured;
+	// SizingFixed keeps the fixed allowances of earlier versions.
+	SizingAuto  = "auto"
+	SizingFixed = "fixed"
 	// DefaultMaxConnections caps simultaneously open client connections.
 	DefaultMaxConnections = 1024
 	// RoutingStateName is the file name of the routing rules created through the admin API.
@@ -152,7 +163,7 @@ type Server struct {
 	TLS           TLS           `yaml:"tls"`
 	// AllowCIDRs limits every route to these clients (loopback always allowed); empty = everybody.
 	AllowCIDRs []string `yaml:"allow_cidrs"`
-	// AllowedHosts are extra Host header names accepted on a network bind.
+	// AllowedHosts are extra Host header names accepted; a request under one of them always needs a token.
 	AllowedHosts []string `yaml:"allowed_hosts"`
 	// BodyLimits are the request body limits per route family.
 	BodyLimits BodyLimits `yaml:"body_limits"`
@@ -161,8 +172,11 @@ type Server struct {
 type Memory struct {
 	Utilization float64 `yaml:"utilization"`
 	Limit       Size    `yaml:"limit"`
-	// SwapLimit caps the growth of system swap usage since the gateway started; 0 disables it.
-	SwapLimit Size `yaml:"swap_limit"`
+	// SwapLimit caps the growth of system swap usage since the gateway started; 0 disables it and SizeAuto
+	// (`auto`, the default) derives it: see SwapLimitBytes.
+	SwapLimit AutoSize `yaml:"swap_limit"`
+	// Sizing is SizingAuto or SizingFixed.
+	Sizing string `yaml:"sizing"`
 	// RequireAvailable makes a model load fail unless the Mac has that much memory available right now.
 	RequireAvailable bool `yaml:"require_available"`
 }
@@ -180,18 +194,32 @@ type EngineDefaults struct {
 	ComputeDtype     string `yaml:"compute_dtype"`
 	MoeActiveExperts int    `yaml:"moe_active_experts"`
 	MoeRescale       string `yaml:"moe_rescale"`
+	// Offload (auto, on or off) keeps the experts of a mixture-of-experts model on disk behind a cache in memory;
+	// empty is auto: only for a model that does not fit the memory limit. OffloadCache is the size of that cache,
+	// 0 for all the room the memory limit leaves next to the KV budget.
+	Offload      string `yaml:"offload"`
+	OffloadCache Size   `yaml:"offload_cache"`
 	// Draft (off or lookup) and DraftSeeded are prompt-lookup drafting; empty and nil are not passed.
 	Draft       string `yaml:"draft"`
 	DraftSeeded *bool  `yaml:"draft_seeded"`
+	// ThinkingBudget is the default reasoning budget: auto, off or a number of tokens (0 is a value). nil is not
+	// passed, and the engine then uses auto.
+	ThinkingBudget *wire.ThinkingBudget `yaml:"thinking_budget"`
+	// FastPath is the default of --fast-path / --no-fast-path; nil is not passed.
+	FastPath *bool `yaml:"fast_path"`
 }
 
 type Engine struct {
 	Python string `yaml:"python"`
+	// PythonSource names where Python came from (PythonFrom*); empty when there is none.
+	PythonSource string `yaml:"-"`
+	// PythonEnv is extra environment for processes that run Python; set only for the bundled runtime.
+	PythonEnv []string `yaml:"-"`
 	// PythonByKind names the interpreter of the models of one kind (for stacks that cannot share an environment,
 	// e.g. image); a model's own `python` wins, engine.python is the default. Used for the probe and the engine.
 	PythonByKind map[string]string `yaml:"python_by_kind"`
 	CacheDir     string            `yaml:"cache_dir"`
-	CacheDisk    Size              `yaml:"cache_disk"`
+	CacheDisk    CacheDiskSize     `yaml:"cache_disk"`
 	LoadTimeout  time.Duration     `yaml:"load_timeout"`
 	// Standby is how many engines per interpreter are kept started with their imports done, waiting for a model;
 	// a load takes one and a replacement starts in the background. 0 starts every engine cold.
@@ -225,9 +253,18 @@ type Model struct {
 	VisionDtype      string `yaml:"vision_dtype"`
 	MoeActiveExperts int    `yaml:"moe_active_experts"`
 	MoeRescale       string `yaml:"moe_rescale"`
+	// Offload and OffloadCache override the engine.defaults of the same names for this model.
+	Offload      string `yaml:"offload"`
+	OffloadCache Size   `yaml:"offload_cache"`
 	// Draft and DraftSeeded override the engine.defaults of the same names for this model.
 	Draft       string `yaml:"draft"`
 	DraftSeeded *bool  `yaml:"draft_seeded"`
+	// ThinkingBudget overrides engine.defaults.thinking_budget for this model.
+	ThinkingBudget *wire.ThinkingBudget `yaml:"thinking_budget"`
+	// FastPath overrides engine.defaults.fast_path for this model.
+	FastPath *bool `yaml:"fast_path"`
+	// VisionTuning overrides modalities.engine for this model, field by field.
+	VisionTuning `yaml:",inline"`
 	// Python overrides the engine interpreter for this model (probe and engine process).
 	Python string `yaml:"python"`
 	Source string `yaml:"-"`
@@ -266,9 +303,9 @@ func Default() Config {
 			Auth: Auth{MaxFailures: security.DefaultMaxFailures, Window: security.DefaultFailureWindow,
 				Lockout: security.DefaultLockout, MaxLockout: security.DefaultMaxLockout},
 		},
-		Memory: Memory{Utilization: DefaultUtilization, SwapLimit: DefaultSwapLimit, RequireAvailable: true},
+		Memory: Memory{Utilization: DefaultUtilization, SwapLimit: SizeAuto, Sizing: SizingAuto, RequireAvailable: true},
 		Engine: Engine{
-			CacheDir: DefaultCacheDir, CacheDisk: DefaultCacheDisk, LoadTimeout: DefaultLoadTimeout, Standby: DefaultStandby, StandbyTiers: DefaultStandbyTiers, StandbyIdle: DefaultStandbyIdle, ProbeTimeout: DefaultProbeTimeout, ProbeConcurrency: DefaultProbeConcurrency,
+			CacheDir: DefaultCacheDir, CacheDisk: CacheDiskAuto, LoadTimeout: DefaultLoadTimeout, Standby: DefaultStandby, StandbyTiers: DefaultStandbyTiers, StandbyIdle: DefaultStandbyIdle, ProbeTimeout: DefaultProbeTimeout, ProbeConcurrency: DefaultProbeConcurrency,
 			Defaults: EngineDefaults{MaxNumSeqs: DefaultMaxNumSeqs},
 		},
 		Swap:       Swap{MinResident: DefaultMinResident},
@@ -312,6 +349,30 @@ func (c *Config) MemoryLimit(physical int64) int64 {
 	return int64(float64(physical) * c.Memory.Utilization)
 }
 
+// AutoSizing reports whether memory figures are derived for a machine with this much physical memory: the
+// setting asks for it and the size of the machine is known.
+func (c *Config) AutoSizing(physical int64) bool {
+	return c.Memory.Sizing == SizingAuto && physical > 0
+}
+
+// SwapLimitBytes is the swap limit in force: the configured one, else physical memory / 64 under automatic
+// sizing and DefaultSwapLimit under fixed sizing.
+func (c *Config) SwapLimitBytes(physical int64) int64 {
+	if c.AutoSizing(physical) {
+		return c.Memory.SwapLimit.Or(physical / SwapLimitDivisor)
+	}
+	return c.Memory.SwapLimit.Or(int64(DefaultSwapLimit))
+}
+
+// HubMinFreeBytes is the free space downloads leave on a volume of volumeTotal bytes (0: unknown): the
+// configured one, else 1% of the volume under automatic sizing and DefaultHubMinFree otherwise.
+func (c *Config) HubMinFreeBytes(volumeTotal int64) int64 {
+	if c.Memory.Sizing == SizingAuto && volumeTotal > 0 {
+		return c.Hub.MinFree.Or(volumeTotal * HubMinFreePercent / 100)
+	}
+	return c.Hub.MinFree.Or(DefaultHubMinFree)
+}
+
 // Normalize expands "~" in paths and fills the engine interpreter from the environment.
 func (c *Config) Normalize() error {
 	var err error
@@ -336,6 +397,9 @@ func (c *Config) Normalize() error {
 			return fieldErr("engine.python_by_kind."+kind, "%v", err)
 		}
 	}
+	if c.Server.AllowedHosts, err = normalizeAllowedHosts(c.Server.AllowedHosts); err != nil {
+		return err
+	}
 	if c.Server.AdminSocket, err = ExpandHome(c.Server.AdminSocket); err != nil {
 		return fieldErr("server.admin_socket", "%v", err)
 	}
@@ -351,8 +415,14 @@ func (c *Config) Normalize() error {
 	if c.Routing.StateFile == "" {
 		c.Routing.StateFile = c.defaultRoutingStateFile()
 	}
-	if c.Engine.Python == "" {
-		c.Engine.Python = os.Getenv(EnginePythonEnv)
+	switch {
+	case c.Engine.Python == "":
+		c.Engine.Python, c.Engine.PythonSource = os.Getenv(EnginePythonEnv), ""
+		if c.Engine.Python != "" {
+			c.Engine.PythonSource = PythonFromEnv
+		}
+	case c.Engine.PythonSource == "":
+		c.Engine.PythonSource = PythonFromConfig
 	}
 	c.resolveHubURL()
 	return nil
@@ -490,7 +560,28 @@ func (c *Config) validateNetwork() error {
 	if _, err := security.ParsePrefixes(s.AllowCIDRs); err != nil {
 		return fieldErr("server.allow_cidrs", "%v", err)
 	}
+	if _, err := normalizeAllowedHosts(s.AllowedHosts); err != nil {
+		return err
+	}
 	return nil
+}
+
+// normalizeAllowedHosts returns the hosts in the form the perimeter matches, without duplicates.
+func normalizeAllowedHosts(hosts []string) ([]string, error) {
+	if len(hosts) == 0 {
+		return hosts, nil
+	}
+	out := make([]string, 0, len(hosts))
+	for i, h := range hosts {
+		name, err := security.ParseAllowedHost(h)
+		if err != nil {
+			return nil, fieldErr(fmt.Sprintf("server.allowed_hosts[%d]", i), "%q: %v", h, err)
+		}
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out, nil
 }
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP address.
@@ -503,8 +594,11 @@ func IsLoopbackHost(host string) bool {
 }
 
 func (c *Config) validateMemory() error {
-	if c.Memory.SwapLimit < 0 {
+	if c.Memory.SwapLimit < 0 && c.Memory.SwapLimit != SizeAuto {
 		return fieldErr("memory.swap_limit", "must not be negative")
+	}
+	if c.Memory.Sizing != SizingAuto && c.Memory.Sizing != SizingFixed {
+		return fieldErr("memory.sizing", "must be %s or %s, got %q", SizingAuto, SizingFixed, c.Memory.Sizing)
 	}
 	if c.Memory.Limit == 0 && (c.Memory.Utilization <= 0 || c.Memory.Utilization > 1) {
 		return fieldErr("memory.utilization", "must be in (0, 1], got %v", c.Memory.Utilization)
@@ -547,7 +641,31 @@ func (c *Config) validateEngine() error {
 	if err := validateTextOptions("engine.defaults", d.ComputeDtype, d.MoeActiveExperts, d.MoeRescale); err != nil {
 		return err
 	}
-	return validateDraft("engine.defaults", d.Draft)
+	if err := validateDraft("engine.defaults", d.Draft); err != nil {
+		return err
+	}
+	if err := validateOffload("engine.defaults", d.Offload); err != nil {
+		return err
+	}
+	return validateThinkingBudget("engine.defaults", d.ThinkingBudget)
+}
+
+// validateVisionTuning checks the vision and MTP engine options at one place of the configuration.
+func validateVisionTuning(p string, t VisionTuning) error {
+	switch {
+	case t.MtpSampling != "" && !wire.ValidMtpSampling(t.MtpSampling):
+		return fieldErr(p+".mtp_sampling", "%q is not a sampling mode; use one of %v", t.MtpSampling, wire.MtpSamplingModes)
+	case t.MtpDraftVocab != "" && !wire.ValidMtpDraftVocab(t.MtpDraftVocab):
+		return fieldErr(p+".mtp_draft_vocab", "%q is not a draft vocabulary mode; use one of %v", t.MtpDraftVocab, wire.MtpDraftVocabModes)
+	case t.VisionPrefillTokens.Explicit() && (t.VisionPrefillTokens < wire.MinVisionPrefillTokens || t.VisionPrefillTokens > wire.MaxVisionPrefillTokens):
+		return fieldErr(p+".vision_prefill_tokens", "must be %s or %d..%d", wire.TokenStepAutoWord, wire.MinVisionPrefillTokens, wire.MaxVisionPrefillTokens)
+	case t.VisionPrefillRows < 0:
+		return fieldErr(p+".vision_prefill_rows", "must not be negative (0 keeps the engine default)")
+	}
+	if c := t.VisionCheckpointTokens; c != nil && c.Explicit() && (*c < wire.MinVisionCheckpointTokens || *c > wire.MaxVisionCheckpointTokens) {
+		return fieldErr(p+".vision_checkpoint_tokens", "must be %s, 0 or %d..%d", wire.TokenStepAutoWord, wire.MinVisionCheckpointTokens, wire.MaxVisionCheckpointTokens)
+	}
+	return nil
 }
 
 // validateTextOptions checks the engine options of text models at one place of the configuration.
@@ -563,10 +681,26 @@ func validateTextOptions(p, dtype string, experts int, rescale string) error {
 	return nil
 }
 
+// validateOffload checks an offload mode.
+func validateOffload(p, mode string) error {
+	if mode != "" && !wire.ValidOffload(mode) {
+		return fieldErr(p+".offload", "%q is not an offload mode; use one of %v", mode, wire.OffloadModes)
+	}
+	return nil
+}
+
 // validateDraft checks a draft mode.
 func validateDraft(p, draft string) error {
 	if draft != "" && !wire.ValidDraft(draft) {
 		return fieldErr(p+".draft", "%q is not a draft mode; use one of %v", draft, wire.DraftModes)
+	}
+	return nil
+}
+
+// validateThinkingBudget checks a thinking budget.
+func validateThinkingBudget(p string, budget *wire.ThinkingBudget) error {
+	if budget != nil && !budget.Valid() {
+		return fieldErr(p+".thinking_budget", "must be %s, %s or a number of tokens that is not negative", wire.ThinkingBudgetAutoWord, wire.ThinkingBudgetOffWord)
 	}
 	return nil
 }
@@ -645,14 +779,32 @@ func validateModelFields(p string, m *Model) error {
 	if err := validateVisionDtype(p+".vision_dtype", m.VisionDtype); err != nil {
 		return err
 	}
+	if err := validateVisionTuning(p, m.VisionTuning); err != nil {
+		return err
+	}
 	if err := validateDraft(p, m.Draft); err != nil {
+		return err
+	}
+	if err := validateOffload(p, m.Offload); err != nil {
+		return err
+	}
+	if err := validateThinkingBudget(p, m.ThinkingBudget); err != nil {
 		return err
 	}
 	if (m.MoeActiveExperts > 0 || m.MoeRescale != "") && !textKind(m.Kind) {
 		return fieldErr(p+".moe_active_experts", "moe options apply to chat models only, not to kind %q", m.Kind)
 	}
-	if (m.Draft != "" || m.DraftSeeded != nil) && !textKind(m.Kind) {
-		return fieldErr(p+".draft", "draft options apply to chat models only, not to kind %q", m.Kind)
+	if (m.Offload == wire.OffloadOn || m.OffloadCache > 0) && !textKind(m.Kind) && m.Kind != wire.KindVisionModel {
+		return fieldErr(p+".offload", "expert offload applies to chat and vision models only, not to kind %q", m.Kind)
+	}
+	if m.Draft != "" && !textKind(m.Kind) && m.Kind != wire.KindVisionModel {
+		return fieldErr(p+".draft", "draft applies to chat and vision models only, not to kind %q", m.Kind)
+	}
+	if m.DraftSeeded != nil && !textKind(m.Kind) {
+		return fieldErr(p+".draft_seeded", "draft_seeded applies to chat models only, not to kind %q", m.Kind)
+	}
+	if m.ThinkingBudget != nil && !textKind(m.Kind) && m.Kind != wire.KindVisionModel {
+		return fieldErr(p+".thinking_budget", "thinking_budget applies to chat and vision models only, not to kind %q", m.Kind)
 	}
 	return nil
 }

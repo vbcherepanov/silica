@@ -40,9 +40,14 @@ func TestEngineOptionsMergeAndKind(t *testing.T) {
 			args: []string{"--compute-dtype", "float16", "--moe-active-experts", "2", "--moe-rescale", "none", "--draft", "off", "--draft-seeded"},
 		},
 		{
-			name: "vision model takes only the vision dtype", defaults: defaults, spec: models.Spec{Kind: "vision", VisionDtype: "native"},
-			want: models.EngineOptions{VisionDtype: "native"}, args: []string{"--vision-dtype", "native"},
-			absent: []string{"--compute-dtype", "--moe-active-experts", "--moe-rescale", "--draft", "--draft-seeded", "--no-draft-seeded"},
+			name: "vision model takes the vision dtype and draft", defaults: defaults, spec: models.Spec{Kind: "vision", VisionDtype: "native"},
+			want: models.EngineOptions{VisionDtype: "native", Draft: "lookup"}, args: []string{"--vision-dtype", "native", "--draft", "lookup"},
+			absent: []string{"--compute-dtype", "--moe-active-experts", "--moe-rescale", "--draft-seeded", "--no-draft-seeded"},
+		},
+		{
+			name: "draft off reaches a vision model, where it switches the MTP head off", defaults: defaults, spec: models.Spec{Kind: "vision", Draft: "off"},
+			want: models.EngineOptions{VisionDtype: "float16", Draft: "off"}, args: []string{"--vision-dtype", "float16", "--draft", "off"},
+			absent: []string{"--draft-seeded", "--no-draft-seeded"},
 		},
 		{
 			name: "embedding model takes none", defaults: defaults, spec: models.Spec{Kind: "embedding"},

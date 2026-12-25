@@ -12,14 +12,15 @@ import (
 
 func (h *Handlers) tokenize(w http.ResponseWriter, r *http.Request) {
 	req, oerr := decodeBody[openai.TokenizeRequest](r)
+	var effort string
 	if oerr == nil {
-		oerr = validateTokenize(&req)
+		effort, oerr = validateTokenize(&req)
 	}
 	if oerr != nil {
 		WriteError(w, oerr)
 		return
 	}
-	resp, err := h.runTokenize(r.Context(), req)
+	resp, err := h.runTokenize(r.Context(), req, effort)
 	respondWith(w, resp, err)
 }
 
@@ -33,12 +34,12 @@ func (h *Handlers) detokenize(w http.ResponseWriter, r *http.Request) {
 	respondWith(w, resp, err)
 }
 
-func (h *Handlers) runTokenize(ctx context.Context, req openai.TokenizeRequest) (openai.TokenizeResponse, error) {
+func (h *Handlers) runTokenize(ctx context.Context, req openai.TokenizeRequest, effort string) (openai.TokenizeResponse, error) {
 	var resp openai.TokenizeResponse
 	err := h.withEngine(ctx, RouteTokenize, req.Model, func(ctx context.Context, l *models.Lease) (Units, error) {
 		res, err := l.Client.Tokenize(ctx, wire.Tokenize{
 			Text: req.Prompt, AddSpecialTokens: req.AddSpecialTokens, Messages: req.Messages, Tools: req.Tools,
-			AddGenerationPrompt: req.AddGenerationPrompt, ChatTemplateKwargs: req.ChatTemplateKwargs,
+			AddGenerationPrompt: req.AddGenerationPrompt, ChatTemplateKwargs: req.ChatTemplateKwargs, ReasoningEffort: effort,
 		})
 		resp = openai.TokenizeResponse{Count: res.Count, MaxModelLen: res.MaxModelLen, Tokens: append([]int{}, res.Tokens...)}
 		return Units{Items: 1, InputTokens: res.Count}, err
@@ -56,15 +57,24 @@ func (h *Handlers) runDetokenize(ctx context.Context, req openai.DetokenizeReque
 	return resp, err
 }
 
-func validateTokenize(req *openai.TokenizeRequest) *openai.Error {
+// validateTokenize checks the request and returns the normalized reasoning effort ("" when unset).
+func validateTokenize(req *openai.TokenizeRequest) (string, *openai.Error) {
 	hasPrompt, hasMessages := req.Prompt != nil, len(req.Messages) > 0
-	switch {
-	case hasPrompt == hasMessages:
-		return openai.BadRequest("", "exactly one of prompt or messages must be provided")
-	case hasMessages:
-		return openai.ValidateMessages(req.Messages)
+	if hasPrompt == hasMessages {
+		return "", openai.BadRequest("", "exactly one of prompt or messages must be provided")
 	}
-	return nil
+	effort, err := openai.NormalizeReasoningEffort(req.ReasoningEffort, req.Reasoning)
+	if err != nil {
+		return "", err
+	}
+	if hasPrompt {
+		// A plain prompt goes through no chat template, so the effort has nothing to act on.
+		return "", nil
+	}
+	if err := openai.ValidateMessages(req.Messages); err != nil {
+		return "", err
+	}
+	return effort, nil
 }
 
 func respondWith[T any](w http.ResponseWriter, v T, err error) {

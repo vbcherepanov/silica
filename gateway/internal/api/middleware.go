@@ -221,11 +221,14 @@ func BearerToken(r *http.Request) string {
 	return strings.TrimSpace(strings.TrimPrefix(h, bearerPrefix))
 }
 
+const hostNeedsTokenMessage = "A token is required for this host name; create one with `silica token create --label NAME`"
+
 // RequireToken lets a request through only with a valid token; the grant's parallel slot is held
 // until the handler returns.
 func RequireToken(auth Authenticator, guard Guard, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth.Open() {
+		open := auth.Open()
+		if open && security.LoopbackHost(r.Host) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -236,7 +239,15 @@ func RequireToken(auth Authenticator, guard Guard, next http.Handler) http.Handl
 				return
 			}
 		}
-		grant, err := auth.Authenticate(BearerToken(r), security.Peer(r))
+		bearer := BearerToken(r)
+		if open && bearer == "" {
+			// Nothing was guessed: a container on the loopback peer must not lock the local user out.
+			auth.Rejected(tokens.ReasonMissing)
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			WriteError(w, openai.NewError(http.StatusUnauthorized, openai.TypeAuth, CodeUnauthorized, hostNeedsTokenMessage))
+			return
+		}
+		grant, err := authenticate(auth, bearer, r)
 		if err != nil {
 			rejectToken(w, r, guard, err)
 			return
@@ -248,6 +259,16 @@ func RequireToken(auth Authenticator, guard Guard, next http.Handler) http.Handl
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authenticate checks bearer; with no token in existence a bearer cannot be right, and the request
+// is not anonymous because its Host name is not loopback.
+func authenticate(auth Authenticator, bearer string, r *http.Request) (*tokens.Grant, error) {
+	if auth.Open() {
+		auth.Rejected(tokens.ReasonUnknown)
+		return nil, &tokens.Rejection{Reason: tokens.ReasonUnknown}
+	}
+	return auth.Authenticate(bearer, security.Peer(r))
 }
 
 func rejectToken(w http.ResponseWriter, r *http.Request, guard Guard, err error) {

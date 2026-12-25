@@ -24,9 +24,12 @@ const (
 	DefaultHubRetryMax       = 30 * time.Second
 	DefaultHubRetryAfterCap  = 5 * time.Minute
 	DefaultHubStallTimeout   = time.Minute
-	DefaultHubMinFree        = 1 * gib
-	DefaultHubEnrich         = 4
-	DefaultHubCacheEntries   = 512
+	// DefaultHubMinFree is hub.min_free under `memory.sizing: fixed` while it is not set.
+	DefaultHubMinFree int64 = 1 * gib
+	// HubMinFreePercent derives hub.min_free from the volume of the models directory under automatic sizing.
+	HubMinFreePercent      = 1
+	DefaultHubEnrich       = 4
+	DefaultHubCacheEntries = 512
 )
 
 // Hub configures the model hub: where the catalog lives and how downloads behave.
@@ -52,7 +55,8 @@ type Hub struct {
 	// StallTimeout is how long a transfer may deliver no bytes before the attempt is abandoned and retried.
 	StallTimeout time.Duration `yaml:"stall_timeout"`
 	// MinFree is the free disk space that must remain after all active downloads finish.
-	MinFree Size `yaml:"min_free"`
+	// SizeAuto (`auto`, the default) derives it: see Config.HubMinFreeBytes.
+	MinFree AutoSize `yaml:"min_free"`
 	// AutoResume restarts downloads that were running when the gateway stopped; otherwise they come back paused.
 	AutoResume bool `yaml:"auto_resume"`
 }
@@ -62,7 +66,7 @@ func defaultHub() Hub {
 		CacheTTL: DefaultHubCacheTTL, CacheEntries: DefaultHubCacheEntries, RequestTimeout: DefaultHubRequestTimeout,
 		EnrichConcurrency: DefaultHubEnrich, MaxDownloads: DefaultHubMaxDownloads, MaxRetries: DefaultHubMaxRetries,
 		RetryBackoff: DefaultHubRetryBackoff, RetryMaxBackoff: DefaultHubRetryMax, RetryAfterCap: DefaultHubRetryAfterCap,
-		StallTimeout: DefaultHubStallTimeout, MinFree: DefaultHubMinFree,
+		StallTimeout: DefaultHubStallTimeout, MinFree: SizeAuto,
 	}
 }
 
@@ -111,7 +115,7 @@ func (c *Config) validateHub() error {
 		return fieldErr("hub.retry_after_cap", "must be positive")
 	case h.StallTimeout <= 0:
 		return fieldErr("hub.stall_timeout", "must be positive")
-	case h.MinFree < 0:
+	case h.MinFree < 0 && h.MinFree != SizeAuto:
 		return fieldErr("hub.min_free", "must not be negative")
 	}
 	return nil

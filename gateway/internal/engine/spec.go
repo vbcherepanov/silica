@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -11,14 +12,26 @@ import (
 // Spec describes one engine process. Zero values mean "do not pass the flag", except SwapLimitBytes:
 // --swap-limit-bytes is always passed because the engine has its own non-zero default and 0 means "not checked".
 type Spec struct {
-	ModelID            string
-	ModelPath          string
-	Socket             string
-	ParentPID          int
-	MemoryLimitBytes   int64
-	HardLimitBytes     int64
-	SwapLimitBytes     int64
-	KVBudgetBytes      int64
+	ModelID          string
+	ModelPath        string
+	Socket           string
+	ParentPID        int
+	MemoryLimitBytes int64
+	HardLimitBytes   int64
+	SwapLimitBytes   int64
+	KVBudgetBytes    int64
+	// Sizing is --sizing (auto or fixed) and WorkingReserveBytes --working-reserve-bytes, the calibrated floor of
+	// the engine's working reserve. Empty and 0 are not passed: an engine without the sizing feature refuses both.
+	Sizing              string
+	WorkingReserveBytes int64
+	// ActivationBytesPerToken is --activation-bytes-per-token, the working memory per prompt token measured on
+	// earlier runs. 0 is not passed: only an engine with the activation feature knows the option.
+	ActivationBytesPerToken int64
+	// Offload is --offload (on or off, as the gateway resolved it; empty is not passed) and OffloadCacheBytes
+	// --offload-cache-bytes, the expert cache of a model that runs with its experts on disk. Only engines that
+	// list the offload feature take them.
+	Offload            string
+	OffloadCacheBytes  int64
 	MaxNumSeqs         int
 	MaxModelLen        int
 	MaxLanes           int
@@ -38,18 +51,57 @@ type Spec struct {
 	// Draft is --draft (off or lookup); DraftSeeded is --draft-seeded. Empty and nil are not passed.
 	Draft       string
 	DraftSeeded *bool
+	// ThinkingBudget is --thinking-budget (auto, off or a number of tokens); nil is not passed, 0 is.
+	ThinkingBudget *wire.ThinkingBudget
+	// FastPath is --fast-path / --no-fast-path; nil is not passed.
+	FastPath *bool
+	// Vision holds the vision-kind and MTP options; unset fields are not passed.
+	Vision VisionTuning
 	// Kind is the explicit model kind passed as --kind; empty lets the engine detect it.
 	Kind string
 	// Python overrides the starter's interpreter for this engine; empty keeps the default. It is not a flag.
 	Python string
 	// Standby starts the process in standby mode (imports done, no model); only Socket, ParentPID, LogLevel,
-	// HardLimitBytes (the ceiling for every model it will load) and Python matter then.
+	// HardLimitBytes (the ceiling for every model it will load), Sizing and Python matter then.
 	Standby bool
 	// Preimport lists the stacks a standby imports while it waits (see PreimportStack); standby only.
 	Preimport []string
 	// MediaDir is the media directory the supervisor created; set by Launch.
 	MediaDir string
 	Modal    ModalLimits
+}
+
+// VisionTuning are the engine options of vision models (prefill, prefix-cache checkpoints, n-gram table, MTP head).
+// Empty strings, nil booleans and 0 are not passed, so the engine default applies; VisionCheckpointTokens is a
+// pointer because 0 is a value (only the checkpoint at the end of a prompt). wire.TokenStepAuto in either token
+// option is not passed either: it only keeps a number of the defaults from applying.
+type VisionTuning struct {
+	MtpSampling            string
+	MtpDraftVocab          string
+	MtpWideVerify          *bool
+	QsaPreallocIndex       *bool
+	MtpHeadPrefill         *bool
+	MtpCostRecovery        *bool
+	MtpSeeded              *bool
+	VisionPrefillPlain     *bool
+	NgramReadahead         *bool
+	NgramResidentScales    *bool
+	VisionPrefillTokens    wire.TokenStep
+	VisionCheckpointTokens *wire.TokenStep
+	VisionPrefillRows      int
+}
+
+// Over returns t with every unset field taken from d.
+func (t VisionTuning) Over(d VisionTuning) VisionTuning {
+	return VisionTuning{
+		MtpSampling: cmp.Or(t.MtpSampling, d.MtpSampling), MtpDraftVocab: cmp.Or(t.MtpDraftVocab, d.MtpDraftVocab),
+		MtpWideVerify: cmp.Or(t.MtpWideVerify, d.MtpWideVerify), QsaPreallocIndex: cmp.Or(t.QsaPreallocIndex, d.QsaPreallocIndex),
+		MtpHeadPrefill: cmp.Or(t.MtpHeadPrefill, d.MtpHeadPrefill), MtpCostRecovery: cmp.Or(t.MtpCostRecovery, d.MtpCostRecovery), MtpSeeded: cmp.Or(t.MtpSeeded, d.MtpSeeded), VisionPrefillPlain: cmp.Or(t.VisionPrefillPlain, d.VisionPrefillPlain),
+		NgramReadahead: cmp.Or(t.NgramReadahead, d.NgramReadahead), NgramResidentScales: cmp.Or(t.NgramResidentScales, d.NgramResidentScales),
+		VisionPrefillTokens:    cmp.Or(t.VisionPrefillTokens, d.VisionPrefillTokens),
+		VisionCheckpointTokens: cmp.Or(t.VisionCheckpointTokens, d.VisionCheckpointTokens),
+		VisionPrefillRows:      cmp.Or(t.VisionPrefillRows, d.VisionPrefillRows),
+	}
 }
 
 // ModalLimits are the per-request limits of the non-chat kinds; 0 keeps the engine default.
@@ -105,6 +157,11 @@ func (s Spec) options() []option {
 	num("hard_limit_bytes", s.HardLimitBytes)
 	out = append(out, option{name: "swap_limit_bytes", num: max(s.SwapLimitBytes, 0)})
 	num("kv_budget_bytes", s.KVBudgetBytes)
+	text("sizing", s.Sizing)
+	text("offload", s.Offload)
+	num("offload_cache_bytes", s.OffloadCacheBytes)
+	num("working_reserve_bytes", s.WorkingReserveBytes)
+	num("activation_bytes_per_token", s.ActivationBytesPerToken)
 	num("max_num_seqs", int64(s.MaxNumSeqs))
 	num("max_model_len", int64(s.MaxModelLen))
 	num("max_lanes", int64(s.MaxLanes))
@@ -126,6 +183,34 @@ func (s Spec) options() []option {
 	text("draft", s.Draft)
 	if s.DraftSeeded != nil {
 		out = append(out, option{name: "draft_seeded", boolean: s.DraftSeeded})
+	}
+	if b := s.ThinkingBudget; b != nil {
+		// A word goes as text (a JSON string in the load frame), a number of tokens as a number.
+		out = append(out, option{name: "thinking_budget", num: max(int64(*b), 0), text: b.Word()})
+	}
+	flag := func(name string, v *bool) {
+		if v != nil {
+			out = append(out, option{name: name, boolean: v})
+		}
+	}
+	flag("fast_path", s.FastPath)
+	v := s.Vision
+	text("mtp_sampling", v.MtpSampling)
+	text("mtp_draft_vocab", v.MtpDraftVocab)
+	flag("mtp_wide_verify", v.MtpWideVerify)
+	flag("qsa_prealloc_index", v.QsaPreallocIndex)
+	flag("mtp_head_prefill", v.MtpHeadPrefill)
+	flag("mtp_cost_recovery", v.MtpCostRecovery)
+	flag("mtp_seeded", v.MtpSeeded)
+	flag("vision_prefill_plain", v.VisionPrefillPlain)
+	flag("ngram_readahead", v.NgramReadahead)
+	flag("ngram_resident_scales", v.NgramResidentScales)
+	if v.VisionPrefillTokens.Explicit() {
+		num("vision_prefill_tokens", int64(v.VisionPrefillTokens))
+	}
+	num("vision_prefill_rows", int64(v.VisionPrefillRows))
+	if c := v.VisionCheckpointTokens; c != nil && *c != wire.TokenStepAuto {
+		out = append(out, option{name: "vision_checkpoint_tokens", num: int64(*c)})
 	}
 	text(optLogLevel, s.LogLevel)
 	text("kind", s.Kind)
@@ -155,6 +240,9 @@ func (s Spec) Args() []string {
 		}
 		if s.HardLimitBytes > 0 {
 			args = append(args, "--hard-limit-bytes", strconv.FormatInt(s.HardLimitBytes, 10))
+		}
+		if s.Sizing != "" {
+			args = append(args, "--sizing", s.Sizing)
 		}
 		if len(s.Preimport) > 0 {
 			args = append(args, "--preimport", strings.Join(s.Preimport, ","))

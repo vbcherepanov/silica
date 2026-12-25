@@ -68,6 +68,53 @@ func TestChatNonStreaming(t *testing.T) {
 	}
 }
 
+func TestChatReasoningEffortIsForwardedNormalized(t *testing.T) {
+	e := newEnv(t, envOptions{})
+	for _, extra := range []string{`"reasoning_effort":"HIGH"`, `"reasoning":{"effort":"high"}`} {
+		if resp, body := e.post("/v1/chat/completions", chatBody(extra+`,"chat_template_kwargs":{"enable_thinking":true}`)); resp.StatusCode != 200 {
+			t.Fatalf("%s: %d %s", extra, resp.StatusCode, body)
+		}
+	}
+	if resp, body := e.post("/v1/chat/completions", chatBody(`"reasoning_effort":"off"`)); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	if resp, body := e.post("/v1/chat/completions", chatBody(``)); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	reqs := e.fake.Last("m").Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("engine requests: %d", len(reqs))
+	}
+	for i, wantEffort := range []string{"high", "high", "none", ""} {
+		if reqs[i].ReasoningEffort != wantEffort {
+			t.Errorf("request %d: reasoning_effort %q, want %q", i, reqs[i].ReasoningEffort, wantEffort)
+		}
+	}
+	if string(reqs[0].ChatTemplateKwargs) != `{"enable_thinking":true}` {
+		t.Fatalf("chat_template_kwargs rewritten: %s", reqs[0].ChatTemplateKwargs)
+	}
+}
+
+func TestReasoningEffortRejected(t *testing.T) {
+	e := newEnv(t, envOptions{})
+	msgs := `"messages":[{"role":"user","content":"hi"}]`
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"m",` + msgs + `,"reasoning_effort":"extreme"}`},
+		{"/v1/chat/completions", `{"model":"m",` + msgs + `,"reasoning_effort":"low","reasoning":{"effort":"high"}}`},
+		{"/tokenize", `{"model":"m",` + msgs + `,"reasoning_effort":"extreme"}`},
+		{"/tokenize", `{"model":"m","prompt":"x","reasoning_effort":"extreme"}`},
+	} {
+		resp, body := e.post(tc.path, tc.body)
+		if resp.StatusCode != 400 {
+			t.Fatalf("%s %s: %d %s", tc.path, tc.body, resp.StatusCode, body)
+		}
+		want(t, body, "error.type", "invalid_request_error")
+	}
+	if resp, body := e.post("/tokenize", `{"model":"m",`+msgs+`,"reasoning_effort":"low"}`); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+}
+
 func TestChatStreamingExactFraming(t *testing.T) {
 	e := newEnv(t, envOptions{})
 	resp, body := e.post("/v1/chat/completions", chatBody(`"stream":true,"stream_options":{"include_usage":true}`))

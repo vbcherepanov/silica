@@ -26,11 +26,13 @@ type ServeFlags struct {
 	ModelsDirs       stringList
 	Utilization      float64
 	MemoryLimit      Size
-	SwapLimit        Size
+	SwapLimit        AutoSize
+	Sizing           string
 	RequireAvailable bool
 	AdminSocket      string
 	TLSCert, TLSKey  string
 	AllowCIDRs       stringList
+	AllowedHosts     stringList
 	MaxModelLen      int
 	MaxNumSeqs       int
 	KVBudget         Size
@@ -39,15 +41,24 @@ type ServeFlags struct {
 	MoeActiveExperts int
 	MoeRescale       string
 	Draft            string
+	Offload          string
+	OffloadCache     Size
 	DraftSeeded      bool
-	MaxQueue         int
-	ReqTimeout       time.Duration
-	IdleTTL          time.Duration
-	CacheDir         string
-	CacheDisk        Size
-	Python           string
-	LogLevel         string
-	HubURL           string
+	ThinkingBudget   wire.ThinkingBudget
+	FastPath         bool
+
+	MtpSampling, MtpDraftVocab                                                                                                           string
+	MtpWideVerify, QsaPreallocIndex, MtpHeadPrefill, MtpCostRecovery, MtpSeeded, VisionPrefillPlain, NgramReadahead, NgramResidentScales bool
+	VisionPrefillTokens, VisionCheckpointTokens                                                                                          wire.TokenStep
+	VisionPrefillRows                                                                                                                    int
+	MaxQueue                                                                                                                             int
+	ReqTimeout                                                                                                                           time.Duration
+	IdleTTL                                                                                                                              time.Duration
+	CacheDir                                                                                                                             string
+	CacheDisk                                                                                                                            CacheDiskSize
+	Python                                                                                                                               string
+	LogLevel                                                                                                                             string
+	HubURL                                                                                                                               string
 
 	// ModelPath is the optional positional argument.
 	ModelPath string
@@ -64,12 +75,14 @@ func RegisterServeFlags(fs *flag.FlagSet) *ServeFlags {
 	fs.Var(&f.ModelsDirs, "models-dir", "directory whose sub-directories are models (repeatable)")
 	fs.Float64Var(&f.Utilization, "gpu-memory-utilization", DefaultUtilization, "fraction of physical RAM all engines may use")
 	fs.Var(&f.MemoryLimit, "memory-limit", "absolute memory limit, e.g. 40GiB")
-	f.SwapLimit = DefaultSwapLimit
-	fs.Var(&f.SwapLimit, "swap-limit", "max growth of system swap usage since start, e.g. 1GiB; 0 disables")
+	f.SwapLimit = SizeAuto
+	fs.Var(&f.SwapLimit, "swap-limit", "max growth of system swap usage since start, e.g. 1GiB; 0 disables (auto, the default: physical memory / 64)")
+	fs.StringVar(&f.Sizing, "sizing", SizingAuto, "engine memory figures: "+SizingAuto+" derives them from the machine, the model and measurements, "+SizingFixed+" keeps the fixed allowances")
 	fs.BoolVar(&f.RequireAvailable, "require-available-memory", true, "refuse to load a model larger than the memory available right now")
 	fs.StringVar(&f.AdminSocket, "admin-socket", DefaultAdminSocket, "Unix socket of the admin API; empty disables it")
 	fs.StringVar(&f.TLSCert, "tls-cert", "", "PEM certificate file for a network bind; reloaded when it changes (use with --tls-key)")
 	fs.StringVar(&f.TLSKey, "tls-key", "", "PEM private key file")
+	fs.Var(&f.AllowedHosts, "allowed-hosts", "extra Host header name to accept, such as host.docker.internal (repeatable; added to server.allowed_hosts)")
 	fs.Var(&f.AllowCIDRs, "allow-cidr", "only accept clients from this CIDR block (repeatable; loopback is always allowed)")
 	fs.IntVar(&f.MaxModelLen, "max-model-len", 0, "context limit (default: model default)")
 	fs.IntVar(&f.MaxNumSeqs, "max-num-seqs", DefaultMaxNumSeqs, "sequences decoded concurrently per engine")
@@ -78,13 +91,30 @@ func RegisterServeFlags(fs *flag.FlagSet) *ServeFlags {
 	fs.StringVar(&f.VisionDtype, "vision-dtype", "", "dtype of vision models: "+strings.Join(wire.Dtypes, ", ")+" (default: engine default, "+wire.DefaultVisionDtype+")")
 	fs.IntVar(&f.MoeActiveExperts, "moe-active-experts", 0, "experimental, mixture-of-experts text models: experts per token (0 = the trained number)")
 	fs.StringVar(&f.MoeRescale, "moe-rescale", "", "experimental, mixture-of-experts text models: "+strings.Join(wire.MoeRescaleModes, " or ")+" (default: engine default, "+wire.DefaultMoeRescale+")")
-	fs.StringVar(&f.Draft, "draft", "", "prompt-lookup drafting of text models: "+strings.Join(wire.DraftModes, " or ")+" (default: engine default, "+wire.DefaultDraft+")")
+	fs.StringVar(&f.Offload, "offload", "", "experts of mixture-of-experts models on disk behind a cache in memory: "+strings.Join(wire.OffloadModes, ", ")+" (default "+wire.DefaultOffload+": only for a model that does not fit the memory limit)")
+	fs.Var(&f.OffloadCache, "offload-cache", "size of that expert cache, e.g. 8GiB (default: all the room the memory limit leaves next to the KV budget)")
+	fs.StringVar(&f.Draft, "draft", "", "draft-and-verify decoding: prompt-lookup drafts of text models, the MTP head of vision models; "+strings.Join(wire.DraftModes, " or ")+" (default: engine default, "+wire.DefaultDraft+")")
 	fs.BoolVar(&f.DraftSeeded, "draft-seeded", false, "also draft requests with a seed and temperature above 0")
+	fs.Var(&f.ThinkingBudget, "thinking-budget", "reasoning budget of chat and vision models, "+wire.ThinkingBudgetAutoWord+", "+wire.ThinkingBudgetOffWord+" or a number of tokens; at the budget the engine closes the thinking block ("+wire.ThinkingBudgetAutoWord+", the default: half of what the request may generate; "+wire.ThinkingBudgetOffWord+": no limit; 0 allows no reasoning)")
+	fs.BoolVar(&f.FastPath, "fast-path", wire.DefaultFastPath, "fused fast path of supported models (--fast-path=false turns it off)")
+	fs.StringVar(&f.MtpSampling, "mtp-sampling", "", "vision, MTP head, temperature above 0: "+strings.Join(wire.MtpSamplingModes, " or ")+" (default: engine default, "+wire.DefaultMtpSampling+")")
+	fs.StringVar(&f.MtpDraftVocab, "mtp-draft-vocab", "", "vision, MTP head, temperature 0: "+strings.Join(wire.MtpDraftVocabModes, " or ")+" (default: engine default, "+wire.DefaultMtpDraftVocab+")")
+	fs.BoolVar(&f.MtpWideVerify, "mtp-wide-verify", wire.DefaultMtpWideVerify, "vision, Qwen4 with an MTP head: check a guessed block at long context in one pass")
+	fs.BoolVar(&f.QsaPreallocIndex, "qsa-prealloc-index", wire.DefaultQsaPreallocIndex, "vision, Qwen4: keep the indexer keys in a buffer written in place")
+	fs.BoolVar(&f.MtpHeadPrefill, "mtp-head-prefill", wire.DefaultMtpHeadPrefill, "vision, MTP head: let the head read the end of the prompt before its first guess")
+	fs.BoolVar(&f.MtpCostRecovery, "mtp-cost-recovery", wire.DefaultMtpCostRecovery, "vision, MTP head: let the draft policy forget a cost estimate for deeper guesses it no longer measures, so one slow pass cannot hold the draft depth at one guess until the engine restarts (--mtp-cost-recovery=false keeps the estimate as measured, as in 0.2.1)")
+	fs.BoolVar(&f.MtpSeeded, "mtp-seeded", wire.DefaultMtpSeeded, "vision, MTP head: keep MTP drafting for requests with a seed (--mtp-seeded=false restores plain decoding for them)")
+	fs.BoolVar(&f.VisionPrefillPlain, "vision-prefill-plain", wire.DefaultVisionPrefillPlain, "vision, Qwen4: multiply the small gate projections of a long prompt chunk as a whole")
+	fs.BoolVar(&f.NgramReadahead, "ngram-readahead", wire.DefaultNgramReadahead, "vision, Qwen4: read the n-gram rows of the next prompt chunk while the GPU runs the current one")
+	fs.BoolVar(&f.NgramResidentScales, "ngram-resident-scales", wire.DefaultNgramResidentScales, "vision, Qwen4: keep the n-gram table's scales and biases in memory")
+	fs.Var(&f.VisionPrefillTokens, "vision-prefill-tokens", fmt.Sprintf("vision: tokens of a prompt read per prefill step, %s or %d-%d (%s, the default: %d, lowered to what the working memory holds; a number is used as given)", wire.TokenStepAutoWord, wire.MinVisionPrefillTokens, wire.MaxVisionPrefillTokens, wire.TokenStepAutoWord, wire.DefaultVisionPrefillTokens))
+	fs.Var(&f.VisionCheckpointTokens, "vision-checkpoint-tokens", fmt.Sprintf("vision: spacing of prefix-cache checkpoints inside a prompt; %s, 0 (only the end) or %d-%d (%s, the default: %d)", wire.TokenStepAutoWord, wire.MinVisionCheckpointTokens, wire.MaxVisionCheckpointTokens, wire.TokenStepAutoWord, wire.DefaultVisionCheckpointTokens))
+	fs.IntVar(&f.VisionPrefillRows, "vision-prefill-rows", 0, fmt.Sprintf("vision: prompts prefilled together, at least %d (default: engine default, %d)", wire.MinVisionPrefillRows, wire.DefaultVisionPrefillRows))
 	fs.IntVar(&f.MaxQueue, "max-queue", DefaultMaxQueue, "requests waiting in the gateway before 503")
 	fs.DurationVar(&f.ReqTimeout, "request-timeout", DefaultRequestTimeout, "whole-request deadline")
 	fs.DurationVar(&f.IdleTTL, "idle-ttl", 0, "unload a model idle this long (0 = never)")
 	fs.StringVar(&f.CacheDir, "cache-dir", DefaultCacheDir, "prefix cache root")
-	fs.Var(&f.CacheDisk, "cache-disk", "per-model disk cache limit; 0 disables the disk tier")
+	fs.Var(&f.CacheDisk, "cache-disk", "per-model disk cache limit; 0 disables the disk tier (auto, the default: sized from the free space of the cache volume)")
 	fs.StringVar(&f.Python, "engine-python", "", "interpreter with silica_engine installed (env "+EnginePythonEnv+")")
 	fs.StringVar(&f.LogLevel, "log-level", DefaultLogLevel, "log level: debug, info, warn, error")
 	fs.StringVar(&f.HubURL, "hub-url", "", "model hub base URL (env "+HubURLEnv+"; default "+DefaultHubURL+")")
@@ -155,6 +185,9 @@ func (f *ServeFlags) apply(cfg *Config, set map[string]bool) {
 	if set["swap-limit"] {
 		cfg.Memory.SwapLimit = f.SwapLimit
 	}
+	if set["sizing"] {
+		cfg.Memory.Sizing = f.Sizing
+	}
 	if set["require-available-memory"] {
 		cfg.Memory.RequireAvailable = f.RequireAvailable
 	}
@@ -166,6 +199,9 @@ func (f *ServeFlags) apply(cfg *Config, set map[string]bool) {
 	}
 	if set["allow-cidr"] {
 		cfg.Server.AllowCIDRs = f.AllowCIDRs
+	}
+	if set["allowed-hosts"] {
+		cfg.Server.AllowedHosts = append(cfg.Server.AllowedHosts, f.AllowedHosts...)
 	}
 	if set["admin-socket"] {
 		cfg.Server.AdminSocket = f.AdminSocket
@@ -194,10 +230,21 @@ func (f *ServeFlags) apply(cfg *Config, set map[string]bool) {
 	if set["draft"] {
 		cfg.Engine.Defaults.Draft = f.Draft
 	}
+	if set["offload"] {
+		cfg.Engine.Defaults.Offload = f.Offload
+	}
+	if set["offload-cache"] {
+		cfg.Engine.Defaults.OffloadCache = f.OffloadCache
+	}
 	if set["draft-seeded"] {
 		seeded := f.DraftSeeded
 		cfg.Engine.Defaults.DraftSeeded = &seeded
 	}
+	if set["thinking-budget"] {
+		budget := f.ThinkingBudget
+		cfg.Engine.Defaults.ThinkingBudget = &budget
+	}
+	f.applyEngineTuning(set, cfg)
 	if set["max-queue"] {
 		cfg.Server.MaxQueue = f.MaxQueue
 	}
@@ -214,7 +261,7 @@ func (f *ServeFlags) apply(cfg *Config, set map[string]bool) {
 		cfg.Engine.CacheDisk = f.CacheDisk
 	}
 	if set["engine-python"] {
-		cfg.Engine.Python = f.Python
+		cfg.Engine.Python, cfg.Engine.PythonSource = f.Python, PythonFromFlag
 	}
 	if set["log-level"] {
 		cfg.LogLevel = f.LogLevel
@@ -246,4 +293,48 @@ func (f *ServeFlags) addPositional(cfg *Config) error {
 		cfg.DefaultModel = m.ID
 	}
 	return nil
+}
+
+// applyEngineTuning copies the fast-path, MTP and vision flags that were given on the command line.
+func (f *ServeFlags) applyEngineTuning(set map[string]bool, cfg *Config) {
+	if set["fast-path"] {
+		on := f.FastPath
+		cfg.Engine.Defaults.FastPath = &on
+	}
+	t := &cfg.Modalities.Engine.VisionTuning
+	if set["mtp-sampling"] {
+		t.MtpSampling = f.MtpSampling
+	}
+	if set["mtp-draft-vocab"] {
+		t.MtpDraftVocab = f.MtpDraftVocab
+	}
+	for _, b := range []struct {
+		name string
+		val  bool
+		dst  **bool
+	}{
+		{"mtp-wide-verify", f.MtpWideVerify, &t.MtpWideVerify},
+		{"qsa-prealloc-index", f.QsaPreallocIndex, &t.QsaPreallocIndex},
+		{"mtp-head-prefill", f.MtpHeadPrefill, &t.MtpHeadPrefill},
+		{"mtp-cost-recovery", f.MtpCostRecovery, &t.MtpCostRecovery},
+		{"mtp-seeded", f.MtpSeeded, &t.MtpSeeded},
+		{"vision-prefill-plain", f.VisionPrefillPlain, &t.VisionPrefillPlain},
+		{"ngram-readahead", f.NgramReadahead, &t.NgramReadahead},
+		{"ngram-resident-scales", f.NgramResidentScales, &t.NgramResidentScales},
+	} {
+		if set[b.name] {
+			on := b.val
+			*b.dst = &on
+		}
+	}
+	if set["vision-prefill-tokens"] {
+		t.VisionPrefillTokens = f.VisionPrefillTokens
+	}
+	if set["vision-checkpoint-tokens"] {
+		n := f.VisionCheckpointTokens
+		t.VisionCheckpointTokens = &n
+	}
+	if set["vision-prefill-rows"] {
+		t.VisionPrefillRows = f.VisionPrefillRows
+	}
 }

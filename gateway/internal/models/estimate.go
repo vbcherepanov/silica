@@ -1,7 +1,5 @@
 package models
 
-import "cmp"
-
 // FitVerdict is how a model's footprint compares with the memory the gateway can give: the three answers it
 // has for a local model (load now, load after other models are unloaded, never load).
 type FitVerdict string
@@ -52,14 +50,20 @@ func (m *Manager) EstimateFit(kind string, weightsBytes int64, cost KVCost, mode
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	kv, seqs := NonChatScratchBytes, 1
+	// A model that is not downloaded has no probe and no measurement: it is sized as its first load would be,
+	// from the weights and the runtime of the default interpreter of its kind.
+	s := m.estimateSizingLocked(kind)
 	if IsChatKind(kind) {
 		d := m.cfg.Defaults
-		kv = cmp.Or(d.KVBudget, KVBudgetFor(cost, d.MaxNumSeqs, firstPositive(d.MaxModelLen, modelLen), m.cfg.MemoryLimit))
+		kv = d.KVBudget
+		if kv == 0 {
+			kv, _ = s.FitKV(s.DerivedKV(cost, d.MaxNumSeqs, firstPositive(d.MaxModelLen, modelLen), m.cfg.MemoryLimit), weightsBytes, m.cfg.MemoryLimit, cost)
+		}
 		seqs = firstPositive(d.MaxNumSeqs, EngineDefaultNumSeqs)
 	}
 	free := max(m.cfg.MemoryLimit-m.reservedLocked(), 0)
 	if avail, checked := m.availableLocked(); checked {
 		free = min(free, max(avail, 0))
 	}
-	return FitEstimate{FootprintBytes: Footprint(weightsBytes, kv), LimitBytes: m.cfg.MemoryLimit, FreeBytes: free, KVBudgetBytes: kv, Sequences: seqs}
+	return FitEstimate{FootprintBytes: s.Hard(weightsBytes, kv), LimitBytes: m.cfg.MemoryLimit, FreeBytes: free, KVBudgetBytes: kv, Sequences: seqs}
 }

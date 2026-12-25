@@ -119,6 +119,73 @@ type Ready struct {
 	Model         ModelInfo `json:"model"`
 	Limits        Limits    `json:"limits"`
 	LoadMS        float64   `json:"load_ms"`
+	// Memory is what the engine measured and planned at load; nil from engines that predate automatic sizing.
+	Memory *MemoryReport `json:"memory,omitempty"`
+}
+
+// MemoryReport is the memory object of ready. RuntimeBytes is the footprint after the imports and before the
+// weights were read, BaselineBytes the footprint of the loaded idle engine. KVRequestedBytes is the budget asked
+// for (0: derived) and KVPlannedBytes what the MLX limit leaves of it; the budget granted under the hard limit is
+// Limits.KVBudgetBytes. ReserveBytes stays free of weights and KV under the hard limit and PassReserveBytes is
+// the part of it one prompt pass may always use. LoadPeakBytes is the highest footprint the process had up to
+// ready, which BaselineBytes (idle, after the load) leaves out; PassBytes is what the largest forward pass of an
+// embedding or rerank model raises memory by, measured on a smaller pass and scaled (0: not measured).
+type MemoryReport struct {
+	Sizing                  string `json:"sizing"`
+	RuntimeBytes            int64  `json:"runtime_bytes"`
+	BaselineBytes           int64  `json:"baseline_bytes"`
+	KVLayers                int    `json:"kv_layers"`
+	ActivationBytesPerToken int64  `json:"activation_bytes_per_token"`
+	KVRequestedBytes        int64  `json:"kv_requested_bytes"`
+	KVPlannedBytes          int64  `json:"kv_planned_bytes"`
+	ReserveBytes            int64  `json:"reserve_bytes"`
+	PassReserveBytes        int64  `json:"pass_reserve_bytes"`
+	LoadPeakBytes           int64  `json:"load_peak_bytes,omitempty"`
+	PassBytes               int64  `json:"pass_bytes,omitempty"`
+	// Offload is how the engine holds the experts of a mixture-of-experts model; nil for any other model and
+	// from engines without FeatureOffload.
+	Offload *OffloadReport `json:"offload,omitempty"`
+}
+
+// OffloadReport is the offload object of ready.memory. Mode is OffloadOn or OffloadOff as the engine resolved
+// it and Auto tells that nobody asked for it. With the mode on: CacheBytes is the expert cache, allocated whole
+// at load and so part of BaselineBytes; SlotsPerLayer the experts a paged layer holds; ResidentBytes the weights
+// in memory besides the cache; ReadBytesPerS the read rate of the weight files measured at load; SelfCheck
+// whether cached experts matched the files. FullLayers hold all their experts and PagedLayers read on a miss;
+// both are nil from an engine that does not tell them apart.
+type OffloadReport struct {
+	Mode          string  `json:"mode"`
+	Auto          bool    `json:"auto"`
+	CacheBytes    int64   `json:"cache_bytes"`
+	SlotsPerLayer int     `json:"slots_per_layer"`
+	ResidentBytes int64   `json:"resident_bytes"`
+	ReadBytesPerS float64 `json:"read_bytes_per_s"`
+	SelfCheck     bool    `json:"self_check"`
+	FullLayers    *int    `json:"full_layers,omitempty"`
+	PagedLayers   *int    `json:"paged_layers,omitempty"`
+}
+
+// On reports whether the engine keeps experts on disk.
+func (r *OffloadReport) On() bool { return r != nil && r.Mode == OffloadOn }
+
+// OffloadStats is the offload object of stats: totals of the expert cache since the engine started. Hits and
+// Misses count expert lookups, Evictions experts dropped for another, BytesRead and ReadS what the misses read
+// and how long that took, SyncS the time spent bringing routing choices to the CPU, Tokens the token rows routed
+// and StepS the wall time of the steps that routed them (reads and syncs included). PrefetchReads are experts
+// read ahead of need and PrefetchUsed those later asked for.
+type OffloadStats struct {
+	Hits          int64   `json:"hits"`
+	Misses        int64   `json:"misses"`
+	Evictions     int64   `json:"evictions"`
+	BytesRead     int64   `json:"bytes_read"`
+	ReadS         float64 `json:"read_s"`
+	SyncS         float64 `json:"sync_s"`
+	Tokens        int64   `json:"tokens"`
+	StepS         float64 `json:"step_s"`
+	PrefetchReads int64   `json:"prefetch_reads"`
+	PrefetchUsed  int64   `json:"prefetch_used"`
+	CacheBytes    int64   `json:"cache_bytes"`
+	SlotsPerLayer int     `json:"slots_per_layer"`
 }
 
 // Standby is the first frame of an engine started with --standby: imports are done and the engine waits for a
@@ -127,6 +194,9 @@ type Standby struct {
 	Protocol      int     `json:"protocol"`
 	EngineVersion string  `json:"engine_version"`
 	ImportsMS     float64 `json:"imports_ms"`
+	// FootprintBytes is the footprint once the imports are done: a lower bound, since stacks imported in the
+	// background add to it. 0 from engines that predate the field.
+	FootprintBytes int64 `json:"footprint_bytes"`
 }
 
 // Refused is the answer of a standby engine that declines a load (its kernel ceiling does not suit the model); it
@@ -166,6 +236,13 @@ type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	CachedTokens     int `json:"cached_tokens"`
+	// ReasoningTokens counts the completion tokens produced inside the reasoning block. ThinkingBudget is the
+	// reasoning budget in force (nil: none), ThinkingBudgetAuto whether the engine derived it from the request's
+	// length, ThinkingCut whether the budget ended the block for the model.
+	ReasoningTokens    int  `json:"reasoning_tokens"`
+	ThinkingBudget     *int `json:"thinking_budget"`
+	ThinkingBudgetAuto bool `json:"thinking_budget_auto"`
+	ThinkingCut        bool `json:"thinking_cut"`
 }
 
 type Timing struct {
@@ -204,36 +281,50 @@ type Step struct {
 
 // Stats is the periodic engine statistics event; *_total fields are monotonic.
 type Stats struct {
-	Running                 int     `json:"running"`
-	Waiting                 int     `json:"waiting"`
-	Lanes                   int     `json:"lanes"`
-	KVUsedBytes             int64   `json:"kv_used_bytes"`
-	KVBudgetBytes           int64   `json:"kv_budget_bytes"`
-	ActiveMemoryBytes       int64   `json:"active_memory_bytes"`
-	PeakMemoryBytes         int64   `json:"peak_memory_bytes"`
-	FootprintBytes          int64   `json:"footprint_bytes"`
-	SwappedBytes            int64   `json:"swapped_bytes"`
-	MLXCacheBytes           int64   `json:"mlx_cache_bytes"`
-	PrefixRAMBytes          int64   `json:"prefix_ram_bytes"`
-	PrefixRAMEntries        int64   `json:"prefix_ram_entries"`
-	PrefixDiskBytes         int64   `json:"prefix_disk_bytes"`
-	PrefixDiskEntries       int64   `json:"prefix_disk_entries"`
-	PrefixQueriesTotal      int64   `json:"prefix_queries_total"`
-	PrefixHitsTotal         int64   `json:"prefix_hits_total"`
-	PrefixCachedTokensTotal int64   `json:"prefix_cached_tokens_total"`
-	SpillsTotal             int64   `json:"spills_total"`
-	DiskLoadsTotal          int64   `json:"disk_loads_total"`
-	PreemptionsTotal        int64   `json:"preemptions_total"`
-	PromptTokensTotal       int64   `json:"prompt_tokens_total"`
-	GenerationTokensTotal   int64   `json:"generation_tokens_total"`
-	StepsTotal              int64   `json:"steps_total"`
-	LastStepMS              float64 `json:"last_step_ms"`
+	Running           int   `json:"running"`
+	Waiting           int   `json:"waiting"`
+	Lanes             int   `json:"lanes"`
+	KVUsedBytes       int64 `json:"kv_used_bytes"`
+	KVBudgetBytes     int64 `json:"kv_budget_bytes"`
+	ActiveMemoryBytes int64 `json:"active_memory_bytes"`
+	PeakMemoryBytes   int64 `json:"peak_memory_bytes"`
+	FootprintBytes    int64 `json:"footprint_bytes"`
+	// FootprintPeakBytes, WorkingPeakBytes and KVPeakBytes are maxima over the life of the engine: of the
+	// footprint, of the memory in use beyond the idle baseline and the KV cache, and of the KV cache. 0 from
+	// engines that predate them.
+	FootprintPeakBytes int64 `json:"footprint_peak_bytes"`
+	WorkingPeakBytes   int64 `json:"working_peak_bytes"`
+	KVPeakBytes        int64 `json:"kv_peak_bytes"`
+	// ActivationBytesPerToken is the working memory per prompt token the engine plans with: what it measured,
+	// or what it was given when that is higher. 0 from engines that do not measure it.
+	ActivationBytesPerToken int64 `json:"activation_bytes_per_token"`
+	SwappedBytes            int64 `json:"swapped_bytes"`
+	MLXCacheBytes           int64 `json:"mlx_cache_bytes"`
+	PrefixRAMBytes          int64 `json:"prefix_ram_bytes"`
+	PrefixRAMEntries        int64 `json:"prefix_ram_entries"`
+	PrefixDiskBytes         int64 `json:"prefix_disk_bytes"`
+	PrefixDiskEntries       int64 `json:"prefix_disk_entries"`
+	PrefixQueriesTotal      int64 `json:"prefix_queries_total"`
+	PrefixHitsTotal         int64 `json:"prefix_hits_total"`
+	PrefixCachedTokensTotal int64 `json:"prefix_cached_tokens_total"`
+	SpillsTotal             int64 `json:"spills_total"`
+	DiskLoadsTotal          int64 `json:"disk_loads_total"`
+	// PrefixDiskFullTotal counts prefix-cache writes the engine skipped because the cache volume was below its
+	// free-space reserve.
+	PrefixDiskFullTotal   int64   `json:"prefix_disk_full_total"`
+	PreemptionsTotal      int64   `json:"preemptions_total"`
+	PromptTokensTotal     int64   `json:"prompt_tokens_total"`
+	GenerationTokensTotal int64   `json:"generation_tokens_total"`
+	StepsTotal            int64   `json:"steps_total"`
+	LastStepMS            float64 `json:"last_step_ms"`
 	// Draft decoding totals: tokens proposed, tokens the model accepted, verify passes; 0 while drafting is off.
 	DraftTokensTotal   int64 `json:"draft_tokens_total"`
 	DraftAcceptedTotal int64 `json:"draft_accepted_total"`
 	DraftPassesTotal   int64 `json:"draft_passes_total"`
 	// Modality is nil for the chat kind.
 	Modality *ModalityStats `json:"modality,omitempty"`
+	// Offload is nil while the experts of the model are all in memory.
+	Offload *OffloadStats `json:"offload,omitempty"`
 }
 
 // ModalityStats are the counters of a non-chat engine; every *_total is monotonic since engine start.

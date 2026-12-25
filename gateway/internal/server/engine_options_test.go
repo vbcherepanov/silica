@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/vbcherepanov/silica/gateway/internal/config"
+	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
 
 func TestEngineOptionsFromConfigReachEngineAndAdmin(t *testing.T) {
@@ -72,13 +73,18 @@ func TestEngineOptionsUnsetShowEngineDefaultsAndPassNothing(t *testing.T) {
 		t.Fatalf("%d %s", resp.StatusCode, body)
 	}
 	args := e.fake.Last("m").Spec.Args()
-	for _, flag := range []string{"--compute-dtype", "--vision-dtype", "--moe-active-experts", "--moe-rescale", "--draft", "--draft-seeded", "--no-draft-seeded"} {
+	for _, flag := range []string{"--compute-dtype", "--vision-dtype", "--moe-active-experts", "--moe-rescale", "--draft", "--draft-seeded", "--no-draft-seeded", "--thinking-budget",
+		"--fast-path", "--no-fast-path", "--mtp-sampling", "--mtp-draft-vocab", "--mtp-wide-verify", "--no-mtp-wide-verify", "--vision-prefill-tokens", "--vision-checkpoint-tokens", "--vision-prefill-rows"} {
 		if slices.Contains(args, flag) {
 			t.Errorf("unset option passed: %s in %v", flag, args)
 		}
 	}
 	_, body := e.get("/admin/api/models")
-	want := map[string]any{"compute_dtype": "auto", "vision_dtype": "auto", "moe_active_experts": nil, "moe_rescale": "none", "draft": "lookup", "draft_seeded": false, "set": []any{}}
+	want := map[string]any{"compute_dtype": "auto", "vision_dtype": "auto", "moe_active_experts": nil, "moe_rescale": "none", "draft": "lookup", "draft_seeded": false, "thinking_budget": nil, "set": []any{},
+		"fast_path": true, "mtp_sampling": "speculative", "mtp_draft_vocab": "full", "mtp_wide_verify": true, "qsa_prealloc_index": true,
+		"mtp_head_prefill": true, "mtp_cost_recovery": true, "mtp_seeded": true, "ngram_scales_bytes": 0, "ngram_resident_scales_auto": false,
+		"offload": "off", "offload_auto": false, "offload_available": false, "offload_cache_bytes": 0, "vision_prefill_plain": true, "ngram_readahead": true, "ngram_resident_scales": true,
+		"vision_prefill_tokens": 2048, "vision_prefill_tokens_auto": true, "vision_checkpoint_tokens": 2048, "vision_checkpoint_tokens_auto": true, "vision_prefill_rows": 2}
 	var list struct {
 		Models []struct {
 			Options map[string]any `json:"engine_options"`
@@ -91,5 +97,71 @@ func TestEngineOptionsUnsetShowEngineDefaultsAndPassNothing(t *testing.T) {
 	exp, _ := json.Marshal(want)
 	if string(got) != string(exp) {
 		t.Fatalf("options %s, want %s", got, exp)
+	}
+}
+
+func TestThinkingBudgetFromConfigReachesEngineAndAdmin(t *testing.T) {
+	e := newEnv(t, envOptions{
+		cfg: func(c *config.Config) {
+			def, own := wire.ThinkingBudget(2048), wire.ThinkingBudget(0)
+			c.Engine.Defaults.ThinkingBudget = &def
+			c.Models[0].ThinkingBudget = &own
+			c.Models[0].Kind = "chat"
+		},
+	})
+	if resp, body := e.post("/v1/chat/completions", chatBody("")); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	spec := e.fake.Last("m").Spec
+	if spec.ThinkingBudget == nil || *spec.ThinkingBudget != 0 {
+		t.Fatalf("engine spec budget: %v", spec.ThinkingBudget)
+	}
+	args := spec.Args()
+	if at := slices.Index(args, "--thinking-budget"); at < 0 || args[at+1] != "0" {
+		t.Errorf("args %v lack --thinking-budget 0", args)
+	}
+	_, body := e.get("/admin/api/models")
+	var list struct {
+		Models []struct {
+			Options struct {
+				ThinkingBudget *int     `json:"thinking_budget"`
+				Set            []string `json:"set"`
+			} `json:"engine_options"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil || len(list.Models) != 1 {
+		t.Fatalf("%v: %s", err, body)
+	}
+	o := list.Models[0].Options
+	if o.ThinkingBudget == nil || *o.ThinkingBudget != 0 || !slices.Contains(o.Set, "thinking-budget") {
+		t.Fatalf("admin options: %+v", o)
+	}
+}
+
+func TestVisionTuningFromConfigReachesEngine(t *testing.T) {
+	off, on, zero := false, true, wire.TokenStep(0)
+	e := newEnv(t, envOptions{
+		cfg: func(c *config.Config) {
+			c.Modalities.Engine.MtpSampling = "match"
+			c.Modalities.Engine.NgramReadahead = &on
+			c.Modalities.Engine.VisionPrefillTokens = 4096
+			c.Models[0].MtpWideVerify = &off
+			c.Models[0].VisionCheckpointTokens = &zero
+			c.Models[0].FastPath = &off
+		},
+	})
+	if resp, body := e.post("/v1/chat/completions", chatBody("")); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	args := e.fake.Last("m").Spec.Args()
+	for _, pair := range [][2]string{{"--mtp-sampling", "match"}, {"--vision-prefill-tokens", "4096"}, {"--vision-checkpoint-tokens", "0"}} {
+		if at := slices.Index(args, pair[0]); at < 0 || args[at+1] != pair[1] {
+			t.Errorf("args %v lack %v", args, pair)
+		}
+	}
+	for _, flag := range []string{"--ngram-readahead", "--no-mtp-wide-verify", "--no-fast-path"} {
+		if !slices.Contains(args, flag) {
+			t.Errorf("args %v lack %s", args, flag)
+		}
 	}
 }

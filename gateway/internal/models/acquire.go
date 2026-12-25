@@ -182,6 +182,10 @@ func (m *Manager) step(e *entry, w *waiter, o acquireOpts) (stepResult, error) {
 			return stepResult{}, fmt.Errorf("%w: load of %s was cancelled", ErrConflict, e.spec.ID)
 		}
 	}
+	if m.runtimePendingLocked(e) {
+		// The plan of the load follows from the runtime of its interpreter, which is being measured.
+		return m.waitLocked(e, w, o, time.Time{}, parkReq{kind: parkEntry})
+	}
 	return m.stepLoadLocked(e, w, o)
 }
 
@@ -226,7 +230,7 @@ func (m *Manager) checkFitsLocked(e *entry, need int64) error {
 		return fmt.Errorf("%w: %s: %s", ErrUnavailable, e.spec.ID, e.unavailable)
 	}
 	if e.footprint > m.cfg.MemoryLimit {
-		return fmt.Errorf("%w: %s needs %d bytes, limit is %d", ErrModelTooLarge, e.spec.ID, e.footprint, m.cfg.MemoryLimit)
+		return m.tooLargeLocked(e)
 	}
 	pinned := m.pinnedLocked(e)
 	if need > m.cfg.MemoryLimit-pinned {

@@ -2,6 +2,9 @@ package config
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -104,5 +107,31 @@ func TestNetworkSettingsValidation(t *testing.T) {
 	}
 	if def := Default(); def.Server.MaxConnections != DefaultMaxConnections || def.Server.Auth.MaxFailures != 10 {
 		t.Fatalf("defaults: %+v", def.Server)
+	}
+}
+
+func TestAllowedHostsFlagMergesWithTheFileAndIsValidated(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "silica.yaml")
+	if err := os.WriteFile(file, []byte("server:\n  allowed_hosts: [Mac.Example., a.example]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := resolve(t, "--config", file, "--allowed-hosts", "host.docker.internal", "--allowed-hosts", "A.example", "--allowed-hosts", "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"mac.example", "a.example", "host.docker.internal", "localhost"}
+	if !slices.Equal(cfg.Server.AllowedHosts, want) {
+		t.Fatalf("allowed hosts %v, want %v", cfg.Server.AllowedHosts, want)
+	}
+	for _, bad := range []string{"http://x.example", "x.example:80", "*.x.example", "", "a b"} {
+		if _, err := resolve(t, "--allowed-hosts", bad); err == nil || !strings.Contains(err.Error(), "server.allowed_hosts") {
+			t.Errorf("flag %q: %v", bad, err)
+		}
+	}
+	bad := Default()
+	bad.Server.AllowedHosts = []string{"x.example/path"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "x.example/path") {
+		t.Fatalf("a bad value from the file must name itself: %v", err)
 	}
 }

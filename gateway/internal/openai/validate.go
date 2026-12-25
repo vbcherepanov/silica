@@ -41,6 +41,10 @@ type Params struct {
 	IncludeUsage bool
 	// Structured is the output constraint of the request; the zero value constrains nothing.
 	Structured Structured
+	// ReasoningEffort is the normalized reasoning_effort, empty when the request did not set one.
+	ReasoningEffort string
+	// ThinkingBudget is the thinking_budget in tokens, nil when the request did not set one (0 is a value).
+	ThinkingBudget *wire.ThinkingBudget
 }
 
 // Normalize validates a chat request.
@@ -65,6 +69,12 @@ func (r *ChatRequest) Normalize() (Params, *Error) {
 		return p, err
 	}
 	p.Structured = st
+	if p.ReasoningEffort, err = NormalizeReasoningEffort(r.ReasoningEffort, r.Reasoning); err != nil {
+		return p, err
+	}
+	if p.ThinkingBudget, err = NormalizeThinkingBudget(r.ThinkingBudget, r.Reasoning); err != nil {
+		return p, err
+	}
 	if r.Logprobs != nil && *r.Logprobs {
 		p.Logprobs = true
 	}

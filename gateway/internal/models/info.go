@@ -91,7 +91,7 @@ func (m *Manager) infoLocked(e *entry) Info {
 		MaxModelLen:   firstPositive(e.maxLen, p.modelLen),
 		MaxNumSeqs:    p.numSeqs,
 		Options:       m.engineOptionsLocked(e),
-		OverheadBytes: e.footprint - e.weights - e.kv, KVSequences: firstPositive(p.numSeqs, EngineDefaultNumSeqs),
+		OverheadBytes: e.footprint - e.footWeights - e.kv, KVSequences: firstPositive(p.numSeqs, EngineDefaultNumSeqs),
 		IdleTTL:  firstDuration(e.spec.IdleTTL, m.cfg.IdleTTL),
 		LoadedAt: e.loadedAt, LastUsedAt: e.lastUsed, LoadMS: e.loadMS, Waiting: e.waiters,
 		TokensPerSecond: e.tps, Capabilities: e.caps, EngineRaw: e.statsRaw, Kind: kindLocked(e), Modal: e.modal,

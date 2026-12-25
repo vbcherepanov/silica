@@ -116,7 +116,14 @@ type EngineDefaults struct {
 	MoeActiveExperts int
 	MoeRescale       string
 	Draft            string
-	DraftSeeded      *bool
+	// Offload and OffloadCache are the default expert offload: empty is auto and 0 derives the cache.
+	Offload        string
+	OffloadCache   int64
+	DraftSeeded    *bool
+	ThinkingBudget *wire.ThinkingBudget
+	// FastPath and Vision are not passed to the engine while nil, empty or 0.
+	FastPath *bool
+	Vision   engine.VisionTuning
 }
 
 // Config configures the Manager.
@@ -156,6 +163,10 @@ type Config struct {
 	CrashExitGrace time.Duration
 	// StandbyTiers caps the standby size classes per interpreter.
 	StandbyTiers int
+	// Sizing is how the memory figures of the engines are derived; empty is SizingFixed. SizingAuto needs
+	// PhysicalMemory, the physical memory of the machine in bytes, and falls back to SizingFixed without it.
+	Sizing         SizingMode
+	PhysicalMemory int64
 }
 
 // Prober describes a model folder without loading it; *engine.Prober implements it.
@@ -174,6 +185,10 @@ type Deps struct {
 	Log      *slog.Logger
 	// System reads swap usage and available memory; nil disables both checks.
 	System sysinfo.System
+	// Disk reads the size and free space of the volume holding a directory; nil reads the real disk.
+	Disk func(dir string) (sysinfo.DiskSpace, error)
+	// Calibration keeps what the engines measured between runs; nil keeps it in memory only.
+	Calibration *Calibration
 }
 
 // Capabilities reported by the engine for a loaded model.
@@ -202,17 +217,54 @@ type run struct {
 	modelLen int
 	// kvLeased is the KV memory the requests running on this engine were admitted with.
 	kvLeased int64
+	// kvPlanned is the KV budget the engine was asked for and kvGranted the one it reported in ready.
+	kvPlanned, kvGranted int64
+	// plan is the plan of the model as it stood when this engine became ready; sizing is what it was loaded
+	// with, variant the calibration key of its measurements and reserve the reserve the engine reported.
+	plan    loadedPlan
+	sizing  Sizing
+	variant VariantKey
+	reserve int64
+	// activationSent is the working memory per prompt token the engine was loaded with (0: none) and
+	// activationReady the value it reported in ready.
+	activationSent, activationReady int64
+	// offload is what the engine reported about its experts in ready; nil when it reported nothing.
+	offload *wire.OffloadReport
 }
 
 type entry struct {
 	spec Spec
 	// ov is the runtime override layer; spec holds the configuration layer.
-	ov        ModelOverride
-	weights   int64
-	kv        int64
-	footprint int64
+	ov      ModelOverride
+	weights int64
+	// ngramScales is the part of weights the n-gram table keeps resident as scales (from the probe; 0 when none).
+	ngramScales int64
+	// footWeights is the weight bytes e.footprint was planned with (weights less non-resident n-gram scales).
+	footWeights int64
+	// offload is the experts of the model as its probe described them (nil when it has none) and offloadFeature
+	// true when the engine can keep them on disk. flags and offloadPlan are those of the plan kv and footprint
+	// were made with.
+	offload        *wire.ExpertLayout
+	offloadFeature bool
+	flags          variantFlags
+	offloadPlan    offloadPlan
+	kv             int64
+	footprint      int64
 	// loadKV is the KV memory the request that triggered the load reserves until the engine is ready.
 	loadKV int64
+	// sizing is what kv and footprint were planned with. idle is what the loaded model takes with no KV in use
+	// and headroom the allowance on top of its need; both follow the plan until ready reports the engine's own.
+	sizing         Sizing
+	idle, headroom int64
+	// sizingFeature is true when the probe says the engine takes the sizing options. modelKey identifies the
+	// files of the folder in the calibration ("" when they could not be read) and kvLayers is the layers of its
+	// config.json that hold KV (the prior until an engine reports its own count). limitKills counts the kernel kills at the limit the plan was widened for.
+	sizingFeature bool
+	// activationFeature is true when the probe says the engine takes activation_bytes_per_token.
+	activationFeature bool
+	modelKey          string
+	kvLayers          int
+	limitKills        int
 
 	state   State
 	err     error
@@ -221,6 +273,9 @@ type entry struct {
 	// (zero: no hold-off). Both are cleared by a successful load, an admin load and a limits change.
 	failStreak int
 	retryAt    time.Time
+	// killStreak counts consecutive kernel kills of the model's engine; it holds loads off like failStreak and is
+	// cleared by a clean unload, an admin load and a limits change.
+	killStreak int
 	run        *run
 	demand     int
 	waiters    int
@@ -264,7 +319,10 @@ type Manager struct {
 
 	rootCtx    context.Context
 	cancelRoot context.CancelFunc
-	wg         sync.WaitGroup
+	// measureCtx bounds the runtime measurements: Shutdown ends them before it waits for the goroutines.
+	measureCtx    context.Context
+	cancelMeasure context.CancelFunc
+	wg            sync.WaitGroup
 
 	mu      sync.Mutex
 	entries []*entry
@@ -290,6 +348,14 @@ type Manager struct {
 	// warmer is the launcher's standby pool, nil when it has none; its processes are held against the limit.
 	warmer Warmer
 	subs   map[chan Info]struct{}
+
+	// auto is true under automatic sizing; cal keeps the measurements, runtimes what is known about each
+	// interpreter (by path) and pendingRuntimes counts the measurements still running.
+	auto            bool
+	cal             *Calibration
+	runtimes        map[string]*runtimeState
+	pendingRuntimes int
+	standbyRule     engine.StandbyRule
 
 	// Swap accounting: growth = max(0, swap used now - swapBaseline).
 	swapBaseline   int64
@@ -337,6 +403,14 @@ func NewManager(cfg Config, specs []Spec, deps Deps) (*Manager, error) {
 	m := &Manager{
 		cfg: cfg, deps: deps, log: deps.Log, rootCtx: root, cancelRoot: cancel,
 		byName: make(map[string]*entry), subs: make(map[chan Info]struct{}),
+		auto: cfg.Sizing == SizingAuto && cfg.PhysicalMemory > 0, cal: deps.Calibration, runtimes: make(map[string]*runtimeState),
+	}
+	m.measureCtx, m.cancelMeasure = context.WithCancel(root)
+	if m.cal == nil {
+		m.cal = OpenCalibration("", cfg.PhysicalMemory, deps.Log)
+	}
+	if m.auto {
+		m.standbyRule = engine.StandbyRule{Physical: cfg.PhysicalMemory}
 	}
 	for i, pr := range m.probeAll(specs) {
 		if _, err := m.add(specs[i], pr); err != nil {
@@ -359,21 +433,30 @@ func NewManager(cfg Config, specs []Spec, deps Deps) (*Manager, error) {
 		}
 		m.kindDefaults[kind] = e.spec.ID
 	}
-	m.warmStandbys()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w, ok := m.deps.Launcher.(Warmer); ok {
+		m.warmer = w
+	}
+	m.measureRuntimesLocked()
+	if m.pendingRuntimes == 0 {
+		m.warmStandbysLocked()
+	}
 	return m, nil
 }
 
-// StandbyOverheadBytes is what one standby engine (an interpreter with its imports, no model) holds.
+// StandbyOverheadBytes is what one standby engine (an interpreter with its imports, no model) holds under fixed
+// sizing, and under automatic sizing while the runtime of its interpreter is not measured.
 const StandbyOverheadBytes int64 = 512 << 20
 
-// warmStandbys asks a launcher with standby engines to have one ready for each default model; every load then
-// keeps the pool of its own size class filled.
-func (m *Manager) warmStandbys() {
-	w, ok := m.deps.Launcher.(Warmer)
-	if !ok {
+// warmStandbysLocked asks a launcher with standby engines to have one ready for each default model; every load
+// then keeps the pool of its own size class filled. It runs once the runtime of every interpreter is known, so
+// that the size classes are not set twice.
+func (m *Manager) warmStandbysLocked() {
+	w := m.warmer
+	if w == nil {
 		return
 	}
-	m.warmer = w
 	m.updateStandbyTiersLocked()
 	ids := []string{m.defaultIDLocked()}
 	for _, kind := range wire.ModelKinds {
@@ -392,14 +475,23 @@ func (m *Manager) updateStandbyTiersLocked() {
 		return
 	}
 	limits := make(map[string][]int64)
+	sizing := make(map[string]string)
 	for _, e := range m.entries {
 		if e.unavailable == "" {
 			py := m.pythonFor(e.spec, kindLocked(e))
 			limits[py] = append(limits[py], e.footprint)
+			if e.sizingFeature && sizing[py] != string(SizingAuto) {
+				sizing[py] = string(e.sizing.Mode())
+			}
 		}
 	}
+	sizer, _ := m.warmer.(StandbySizer)
 	for py, l := range limits {
-		m.warmer.SetStandbyTiers(py, engine.StandbyTiers(l, max(m.cfg.StandbyTiers, 1)))
+		if sizer != nil {
+			// An interpreter whose engine does not list the sizing feature gets no --sizing at all.
+			sizer.SetStandbySizing(py, sizing[py])
+		}
+		m.warmer.SetStandbyTiers(py, m.standbyRule.Tiers(l, max(m.cfg.StandbyTiers, 1)))
 	}
 }
 
@@ -433,7 +525,7 @@ func (m *Manager) StandbyTiers() []StandbyTier {
 			if t.Interpreter == "" {
 				t.Interpreter = m.interpreterSetting(e.spec, kindLocked(e))
 			}
-			if e.footprint <= st.CeilingBytes && st.CeilingBytes <= engine.StandbyBound(e.footprint) {
+			if e.footprint <= st.CeilingBytes && st.CeilingBytes <= m.standbyRule.Bound(e.footprint) {
 				t.Models = append(t.Models, e.spec.ID)
 			}
 		}
@@ -453,7 +545,9 @@ func SpecsFromConfig(c config.Config, probing bool) ([]Spec, error) {
 			MaxNumSeqs: mc.MaxNumSeqs, MaxModelLen: mc.MaxModelLen, KVBudget: int64(mc.KVBudget),
 			ChatTemplateKwargs: mc.ChatTemplateKwargs.Raw(), Kind: mc.Kind, Python: mc.Python,
 			ComputeDtype: mc.ComputeDtype, VisionDtype: mc.VisionDtype, MoeActiveExperts: mc.MoeActiveExperts, MoeRescale: mc.MoeRescale,
-			Draft: mc.Draft, DraftSeeded: mc.DraftSeeded,
+			Offload: mc.Offload, OffloadCache: int64(mc.OffloadCache),
+			Draft: mc.Draft, DraftSeeded: mc.DraftSeeded, ThinkingBudget: mc.ThinkingBudget,
+			FastPath: mc.FastPath, Vision: engine.VisionTuning(mc.VisionTuning),
 		})
 		taken[mc.ID] = true
 		for _, a := range mc.Aliases {
@@ -474,18 +568,26 @@ func SpecsFromConfig(c config.Config, probing bool) ([]Spec, error) {
 }
 
 // ConfigFrom derives the Manager configuration from the gateway configuration.
-func ConfigFrom(c config.Config, memoryLimit int64) Config {
+// physical is the physical memory of the machine in bytes (0: unknown); automatic sizing and the derived swap
+// limit need it.
+func ConfigFrom(c config.Config, memoryLimit, physical int64) Config {
 	d := c.Engine.Defaults
+	sizing := SizingFixed
+	if c.AutoSizing(physical) {
+		sizing = SizingAuto
+	}
 	return Config{
-		Modal:       modalLimits(c.Modalities.Engine),
-		MemoryLimit: memoryLimit, SwapLimit: int64(c.Memory.SwapLimit), RequireAvailable: c.Memory.RequireAvailable, MinResident: c.Swap.MinResident, IdleTTL: c.Swap.IdleTTL,
+		Modal:  modalLimits(c.Modalities.Engine),
+		Sizing: sizing, PhysicalMemory: physical,
+		MemoryLimit: memoryLimit, SwapLimit: c.SwapLimitBytes(physical), RequireAvailable: c.Memory.RequireAvailable, MinResident: c.Swap.MinResident, IdleTTL: c.Swap.IdleTTL,
 		MaxQueue: c.Server.MaxQueue, FallbackToDefault: c.Swap.FallbackToDefault, DefaultModel: c.DefaultModel, KindDefaults: c.DefaultModels, PythonByKind: c.Engine.PythonByKind, StandbyTiers: c.Engine.StandbyTiers,
 		ModelsDirs: c.ModelsDir, CacheDir: c.Engine.CacheDir, CacheDisk: int64(c.Engine.CacheDisk), LogLevel: c.LogLevel,
 		Defaults: EngineDefaults{
 			MaxNumSeqs: d.MaxNumSeqs, KVBudget: int64(d.KVBudget), MaxLanes: d.MaxLanes, MaxModelLen: d.MaxModelLen,
 			PrefillBatchSize: d.PrefillBatchSize, MaxDecodeStallMS: d.MaxDecodeStallMS, CacheRAM: int64(d.CacheRAM),
 			ComputeDtype: d.ComputeDtype, VisionDtype: c.Modalities.Engine.VisionDtype,
-			MoeActiveExperts: d.MoeActiveExperts, MoeRescale: d.MoeRescale, Draft: d.Draft, DraftSeeded: d.DraftSeeded,
+			MoeActiveExperts: d.MoeActiveExperts, MoeRescale: d.MoeRescale, Offload: d.Offload, OffloadCache: int64(d.OffloadCache), Draft: d.Draft, DraftSeeded: d.DraftSeeded, ThinkingBudget: d.ThinkingBudget,
+			FastPath: d.FastPath, Vision: engine.VisionTuning(c.Modalities.Engine.VisionTuning),
 		},
 	}
 }
@@ -541,7 +643,8 @@ func (m *Manager) probeAll(specs []Spec) []probeResult {
 
 // apply records what the probe learned about a folder; an unusable folder becomes unavailable, never fatal.
 func (e *entry) apply(pr probeResult) {
-	e.unavailable = ""
+	e.unavailable, e.ngramScales, e.sizingFeature, e.activationFeature = "", 0, false, false
+	e.offload, e.offloadFeature = nil, false
 	switch {
 	case pr.err != nil:
 		e.unavailable = redact(fmt.Sprintf("probe failed: %v", pr.err), e.spec.Path)
@@ -554,6 +657,10 @@ func (e *entry) apply(pr probeResult) {
 		}
 	default:
 		e.kind, e.modal, e.probed, e.scratch = pr.res.Kind, pr.res.Capabilities, true, pr.res.ScratchBytes
+		e.ngramScales = min(pr.res.NgramScalesBytes, pr.res.WeightsBytes)
+		e.sizingFeature = pr.res.HasFeature(wire.FeatureSizing)
+		e.activationFeature = pr.res.HasFeature(wire.FeatureActivation)
+		e.offload, e.offloadFeature = pr.res.Offload, pr.res.HasFeature(wire.FeatureOffload)
 	}
 }
 
@@ -572,9 +679,11 @@ func (m *Manager) add(s Spec, pr probeResult) (*entry, error) {
 	}
 	e := &entry{spec: s, state: StateUnloaded}
 	e.kvCost, e.estLen = EstimateKV(s.Path)
+	e.kvLayers = kvLayersOf(s.Path)
 	e.apply(pr)
 	m.checkInterpreter(e)
 	e.weights = m.weightsOf(e, pr)
+	m.identifyLocked(e)
 	m.replanLocked(e)
 	m.entries = append(m.entries, e)
 	m.byName[s.ID] = e
@@ -582,6 +691,21 @@ func (m *Manager) add(s Spec, pr probeResult) (*entry, error) {
 		m.byName[a] = e
 	}
 	return e, nil
+}
+
+// identifyLocked computes the calibration key of the model's files; a folder that cannot be read keeps none and
+// its measurements are not recorded.
+func (m *Manager) identifyLocked(e *entry) {
+	e.modelKey = ""
+	if !m.auto || !e.sizingFeature {
+		return
+	}
+	key, err := ModelKey(e.spec.Path)
+	if err != nil {
+		m.log.Warn("model files could not be identified, its measurements are not kept", slog.String("model", e.spec.ID), slog.String("error", redact(err.Error(), e.spec.Path)))
+		return
+	}
+	e.modelKey = key
 }
 
 // weightsOf is the size of the weights: what the probe measured, else the *.safetensors files. A folder
@@ -627,6 +751,7 @@ func (m *Manager) Rescan() (added, removed []string, err error) {
 			if e.unavailable != "" && e.state == StateUnloaded {
 				e.apply(probes[i])
 				e.weights = m.weightsOf(e, probes[i])
+				m.identifyLocked(e)
 				m.replanLocked(e)
 				m.wakeAllLocked()
 			}
@@ -650,6 +775,7 @@ func (m *Manager) Rescan() (added, removed []string, err error) {
 		removed = append(removed, e.spec.ID)
 	}
 	m.entries = kept
+	m.measureRuntimesLocked()
 	return added, removed, nil
 }
 
@@ -691,10 +817,7 @@ func (m *Manager) lookupLocked(id string) (*entry, error) {
 
 // reservedLocked is the sum of what every model holding memory reserves: its measured need, not its hard limit.
 func (m *Manager) reservedLocked() int64 {
-	var sum int64
-	if m.warmer != nil {
-		sum = int64(m.warmer.StandbyHeld()) * StandbyOverheadBytes
-	}
+	sum := m.standbyReservedLocked()
 	for _, e := range m.entries {
 		sum += reserveOf(e)
 	}
@@ -773,8 +896,23 @@ func (m *Manager) engineSpec(e *entry) engine.Spec {
 	s := engine.Spec{
 		Python:  m.pythonFor(e.spec, kindLocked(e)),
 		ModelID: e.spec.ID, ModelPath: e.spec.Path, KVBudgetBytes: e.kv,
-		HardLimitBytes: e.footprint, MemoryLimitBytes: MLXLimit(e.footprint), SwapLimitBytes: m.cfg.SwapLimit,
+		HardLimitBytes: e.footprint, MemoryLimitBytes: e.sizing.MLXLimit(e.footprint), SwapLimitBytes: m.cfg.SwapLimit,
 		LogLevel: m.cfg.LogLevel, Modal: m.cfg.Modal,
+	}
+	if e.sizingFeature {
+		// Only an engine that lists the feature knows these options; any other refuses them.
+		s.Sizing = string(e.sizing.Mode())
+		s.WorkingReserveBytes = e.sizing.WorkingFloor
+	}
+	if e.activationFeature && e.sizing.Auto {
+		s.ActivationBytesPerToken = m.activationForLoadLocked(e)
+	}
+	if e.offloadFeature && e.offloadPlan.known {
+		// Always the resolved mode: an engine left on auto would decide by its own figures, not by this plan.
+		s.Offload = wire.OffloadOff
+		if e.offloadPlan.on {
+			s.Offload, s.OffloadCacheBytes = wire.OffloadOn, e.offloadPlan.cache
+		}
 	}
 	if e.spec.Kind != "" && e.spec.Kind != KindAuto {
 		s.Kind = e.spec.Kind
@@ -787,12 +925,14 @@ func (m *Manager) engineSpec(e *entry) engine.Spec {
 	s.CacheRAMBytes, s.ChatTemplateKwargs = d.CacheRAM, e.spec.ChatTemplateKwargs
 	o := m.engineOptionsLocked(e)
 	s.ComputeDtype, s.VisionDtype, s.MoeActiveExperts, s.MoeRescale = o.ComputeDtype, o.VisionDtype, o.MoeActiveExperts, o.MoeRescale
-	s.Draft, s.DraftSeeded = o.Draft, o.DraftSeeded
+	s.Draft, s.DraftSeeded, s.ThinkingBudget = o.Draft, o.DraftSeeded, o.ThinkingBudget
+	s.FastPath, s.Vision = o.FastPath, o.Vision
 	if m.cfg.CacheDir != "" {
 		// Always passed: besides the prefix cache's disk tier (on only with a size above 0) the engine keeps
 		// tokenizers and its startup probe there, which makes a repeat load much faster.
 		s.CacheDir = filepath.Join(m.cfg.CacheDir, strings.ReplaceAll(e.spec.ID, "/", "_"))
-		s.CacheDiskBytes = m.cfg.CacheDisk
+		// A negative setting is "auto": startLoadLocked sizes it from the disk outside the mutex.
+		s.CacheDiskBytes = max(m.cfg.CacheDisk, 0)
 	}
 	return s
 }
@@ -806,24 +946,65 @@ type EngineOptions struct {
 	MoeRescale       string
 	Draft            string
 	DraftSeeded      *bool
+	ThinkingBudget   *wire.ThinkingBudget
+	FastPath         *bool
+	// Vision is only set for vision models and models of unknown kind.
+	Vision engine.VisionTuning
+	// NgramScales describes the n-gram scales of the model when its probe reported any; Vision then always
+	// carries the resolved ngram_resident_scales value.
+	NgramScales NgramScales
+	// Offload is how the experts of a mixture-of-experts model are held on its next load; the zero value for a
+	// model without experts that can stay on disk.
+	Offload OffloadOption
+}
+
+// OffloadOption is the resolved offload of a model: Mode is on or off (empty: the option does not apply), Auto
+// true when the gateway chose it and CacheBytes the expert cache when the mode is on.
+type OffloadOption struct {
+	Mode       string
+	Auto       bool
+	CacheBytes int64
+}
+
+// NgramScales is the n-gram scales of a model and how the gateway handles them.
+type NgramScales struct {
+	// Bytes is the size of the scales (0: the model has none and the option does not apply).
+	Bytes int64
+	// Auto is true when the gateway decided whether they stay resident.
+	Auto bool
 }
 
 // engineOptionsLocked merges the model's own options over the defaults and drops what the model's kind cannot
-// take: text models get the compute dtype and the moe options, vision models the vision dtype, and a model
-// whose kind is not known yet gets what is set (the engine rejects what does not fit the kind it finds).
+// take: text models get the compute dtype, the moe options and the fast path; vision models the vision dtype, the
+// vision and MTP options, draft (off switches the MTP head off) and the fast path; and a model whose kind is not known yet gets what is set (the engine rejects what does not fit the kind it finds).
 func (m *Manager) engineOptionsLocked(e *entry) EngineOptions {
 	d, s := m.cfg.Defaults, e.spec
 	o := EngineOptions{
 		ComputeDtype: cmp.Or(s.ComputeDtype, d.ComputeDtype), VisionDtype: cmp.Or(s.VisionDtype, d.VisionDtype),
 		MoeActiveExperts: firstPositive(s.MoeActiveExperts, d.MoeActiveExperts), MoeRescale: cmp.Or(s.MoeRescale, d.MoeRescale),
 		Draft: cmp.Or(s.Draft, d.Draft), DraftSeeded: cmp.Or(s.DraftSeeded, d.DraftSeeded),
+		ThinkingBudget: cmp.Or(s.ThinkingBudget, d.ThinkingBudget), FastPath: cmp.Or(s.FastPath, d.FastPath),
+		Vision: s.Vision.Over(d.Vision),
+	}
+	p := m.planLocked(e)
+	if ng := p.ngram; ng.bytes > 0 {
+		resident := ng.resident
+		o.Vision.NgramResidentScales = &resident
+		o.NgramScales = NgramScales{Bytes: ng.bytes, Auto: ng.auto}
+	}
+	if p.offload.known {
+		o.Offload = OffloadOption{Mode: wire.OffloadOff, Auto: p.offload.auto}
+		if p.offload.on {
+			o.Offload.Mode, o.Offload.CacheBytes = wire.OffloadOn, p.offload.cache
+		}
 	}
 	switch kindLocked(e) {
 	case "":
 	case wire.KindChatModel:
-		o.VisionDtype = ""
+		o.VisionDtype, o.Vision, o.NgramScales = "", engine.VisionTuning{}, NgramScales{}
 	case wire.KindVisionModel:
-		return EngineOptions{VisionDtype: o.VisionDtype}
+		// Draft reaches a vision model too: off keeps the engine from loading the model's MTP head.
+		return EngineOptions{Offload: o.Offload, VisionDtype: o.VisionDtype, Draft: o.Draft, ThinkingBudget: o.ThinkingBudget, FastPath: o.FastPath, Vision: o.Vision, NgramScales: o.NgramScales}
 	default:
 		return EngineOptions{}
 	}

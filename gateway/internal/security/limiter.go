@@ -45,7 +45,14 @@ type record struct {
 	last        time.Time
 }
 
-// Limiter locks out client addresses that present wrong keys too often. Memory is bounded by
+// clientKey identifies a client: its address (IPv6 by /64) and the Host name it used, so a misconfigured
+// client under one name cannot lock out clients that arrive from the same address under another.
+type clientKey struct {
+	addr netip.Addr
+	host string
+}
+
+// Limiter locks out clients that present wrong keys too often. Memory is bounded by
 // maxTrackedClients; there is no background goroutine, expired records are swept on insertion.
 type Limiter struct {
 	cfg LimiterConfig
@@ -54,7 +61,7 @@ type Limiter struct {
 	now func() time.Time
 
 	mu      sync.Mutex
-	clients map[netip.Addr]*record
+	clients map[clientKey]*record
 }
 
 // NewLimiter builds a Limiter; zero config fields take the defaults.
@@ -74,20 +81,22 @@ func NewLimiter(cfg LimiterConfig, log *slog.Logger, obs AuthObserver) *Limiter 
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Limiter{cfg: cfg, log: log, obs: obs, now: time.Now, clients: make(map[netip.Addr]*record)}
+	return &Limiter{cfg: cfg, log: log, obs: obs, now: time.Now, clients: make(map[clientKey]*record)}
 }
 
-// key groups IPv6 clients by /64 so one host cannot dodge the limit by rotating addresses.
-func key(a netip.Addr) netip.Addr {
+// keyOf groups IPv6 clients by /64 so one host cannot dodge the limit by rotating addresses. The perimeter
+// refuses every Host name that is not loopback or allowed before a request gets here, so the names are few.
+func keyOf(r *http.Request) clientKey {
+	a := Peer(r)
 	if a.Is6() {
-		return netip.PrefixFrom(a, ipv6TrackedBits).Masked().Addr()
+		a = netip.PrefixFrom(a, ipv6TrackedBits).Masked().Addr()
 	}
-	return a
+	return clientKey{addr: a, host: HostName(r.Host)}
 }
 
-// Locked reports whether the client of r is locked out and for how long.
+// Locked reports whether the client of r (address and Host name) is locked out and for how long.
 func (l *Limiter) Locked(r *http.Request) (time.Duration, bool) {
-	k := key(Peer(r))
+	k := keyOf(r)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	rec := l.clients[k]
@@ -106,7 +115,7 @@ func (l *Limiter) Failed(r *http.Request, route string) {
 	if l.obs != nil {
 		l.obs.AuthFailure(route)
 	}
-	locked, retry := l.record(key(ip))
+	locked, retry := l.record(keyOf(r))
 	l.log.LogAttrs(r.Context(), slog.LevelWarn, "authentication failed",
 		slog.String("remote", ip.String()), slog.String("route", route), slog.Bool("locked_out", locked))
 	if locked {
@@ -118,7 +127,7 @@ func (l *Limiter) Failed(r *http.Request, route string) {
 	}
 }
 
-func (l *Limiter) record(k netip.Addr) (locked bool, lockout time.Duration) {
+func (l *Limiter) record(k clientKey) (locked bool, lockout time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -158,7 +167,7 @@ func (l *Limiter) makeRoomLocked(now time.Time) {
 	if len(l.clients) < maxTrackedClients {
 		return
 	}
-	var oldest, soonest netip.Addr
+	var oldest, soonest clientKey
 	var oldestAt, soonestAt time.Time
 	for k, rec := range l.clients {
 		if now.Before(rec.lockedUntil) {

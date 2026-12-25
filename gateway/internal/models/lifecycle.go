@@ -26,7 +26,46 @@ func (m *Manager) startLoadLocked(e *entry) {
 	m.setStateLocked(e, StateLoading)
 	m.updateStandbyTiersLocked()
 	spec := m.engineSpec(e)
-	m.wg.Go(func() { m.runLoad(ctx, e, spec) })
+	autoDisk := spec.CacheDir != "" && m.cfg.CacheDisk < 0
+	m.logPlanLocked(e)
+	m.wg.Go(func() {
+		if autoDisk {
+			spec.CacheDiskBytes = m.resolveCacheDisk(ctx, e.spec.ID, spec.CacheDir)
+		}
+		m.runLoad(ctx, e, spec)
+	})
+}
+
+// logPlanLocked records how a load's memory plan departs from the plain defaults.
+func (m *Manager) logPlanLocked(e *entry) {
+	p := m.planLocked(e)
+	if p.shrunk {
+		m.log.Info("kv budget shrunk to fit the memory limit", slog.String("model", e.spec.ID),
+			slog.Int64("kv_budget_bytes", p.kv), slog.Int64("memory_limit_bytes", m.cfg.MemoryLimit), slog.Int64("footprint_bytes", p.footprint))
+	}
+	m.log.Info("sizing plan", slog.String("model", e.spec.ID), slog.String("sizing", string(p.sizing.Mode())), slog.String("basis", sizingBasis(p.sizing)),
+		slog.Int64("hard_limit_bytes", p.footprint), slog.Int64("kv_budget_bytes", p.kv), slog.String("kv_source", p.kvSource),
+		slog.Int64("weights_bytes", p.weights), slog.Int64("idle_bytes", p.sizing.Idle(p.weights)), slog.Int64("runtime_bytes", p.sizing.Runtime),
+		slog.Int64("working_floor_bytes", p.sizing.WorkingFloor), slog.Int("kv_layers", p.sizing.KVLayers),
+		slog.Int("limit_kills", p.measured.LimitKills), slog.Int("pressure_kills", p.measured.PressureKills))
+	if reason := m.fallbackLocked(e); reason != "" {
+		m.log.Warn("sizing_fallback", slog.String("model", e.spec.ID), slog.String("sizing", string(SizingFixed)), slog.String("reason", reason))
+	}
+	if p.scratchUnknown {
+		m.log.Warn("working memory of the model is neither probed nor measured, using the fixed allowance",
+			slog.String("model", e.spec.ID), slog.Int64("scratch_bytes", p.kv))
+	}
+	if o := p.offload; o.on {
+		m.log.Info("expert offload resolved", slog.String("model", e.spec.ID), slog.Bool("auto", o.auto), slog.Int64("cache_bytes", o.cache),
+			slog.Int64("minimum_cache_bytes", o.floor), slog.Int64("resident_bytes", o.resident), slog.Int64("experts_bytes", o.shape.ExpertsBytes),
+			slog.Int("slots_per_layer", ExpertSlots(o.cache, o.shape)), slog.Int("experts_per_layer", o.shape.Experts), slog.Bool("below_minimum", o.short))
+	} else if o.reason != "" {
+		m.log.Warn("expert offload is on but not possible", slog.String("model", e.spec.ID), slog.String("reason", o.reason))
+	}
+	if p.ngram.bytes > 0 {
+		m.log.Info("n-gram scales resolved", slog.String("model", e.spec.ID), slog.Int64("scales_bytes", p.ngram.bytes),
+			slog.Bool("resident", p.ngram.resident), slog.Bool("auto", p.ngram.auto))
+	}
 }
 
 func (m *Manager) runLoad(ctx context.Context, e *entry, spec engine.Spec) {
@@ -60,8 +99,12 @@ func (m *Manager) runLoad(ctx context.Context, e *entry, spec engine.Spec) {
 		return
 	}
 	r := &run{inst: inst, since: time.Now(), hardLimit: cmp.Or(ready.Limits.KernelCeilingBytes, ready.Limits.HardLimitBytes), softLimit: ready.Limits.MemoryLimitBytes, numSeqs: spec.MaxNumSeqs, modelLen: spec.MaxModelLen}
+	r.kvPlanned, r.kvGranted = e.kv, ready.Limits.KVBudgetBytes
+	r.activationSent = spec.ActivationBytesPerToken
 	e.run, e.err = r, nil
-	m.clearLoadBackoffLocked(e)
+	// The load worked: its failures are forgotten. A streak of kernel kills is not, since an engine that is
+	// killed while serving loads fine every time.
+	e.failStreak, e.retryAt = 0, time.Time{}
 	e.loadedAt, e.lastUsed = r.since, r.since
 	e.loadMS = float64(elapsed.Milliseconds())
 	e.maxLen = ready.Model.MaxModelLen
@@ -72,6 +115,12 @@ func (m *Manager) runLoad(ctx context.Context, e *entry, spec engine.Spec) {
 	e.kind, e.modal = ready.Model.EffectiveKind(), ready.Model.Capabilities
 	if !IsChatKind(e.kind) {
 		r.numSeqs = 1
+	}
+	m.observeReadyLocked(e, r, ready)
+	if IsChatKind(e.kind) && r.kvGranted > 0 && (e.kv == 0 || r.kvGranted < e.kv) {
+		// The engine fits the budget against what it measured; what it granted is what requests can lease.
+		m.log.Info("kv budget granted by the engine", slog.String("model", e.spec.ID), slog.Int64("kv_planned_bytes", e.kv), slog.Int64("kv_granted_bytes", r.kvGranted))
+		e.kv = r.kvGranted
 	}
 	m.deps.Observer.LoadFinished(e.spec.ID, elapsed, nil)
 	m.log.Info("model ready", slog.String("model", e.spec.ID), slog.Duration("took", elapsed))
@@ -87,6 +136,14 @@ func (m *Manager) finishFailedLoadLocked(e *entry, err error, elapsed time.Durat
 	}
 	e.err = redactErr(err, e.spec.Path)
 	m.noteLoadFailureLocked(e)
+	if errors.Is(err, engine.ErrKernelKilled) {
+		var kill *engine.KernelKillError
+		var limit int64
+		if errors.As(err, &kill) {
+			limit = kill.HardLimitBytes
+		}
+		m.noteLoadKillLocked(e, limit)
+	}
 	m.deps.Observer.LoadFinished(e.spec.ID, elapsed, err)
 	m.log.Error("model load failed", slog.String("model", e.spec.ID), slog.String("error", err.Error()))
 	m.setStateLocked(e, StateFailed)
@@ -96,20 +153,31 @@ func (m *Manager) finishFailedLoadLocked(e *entry, err error, elapsed time.Durat
 // base * 2^(failures - threshold), capped.
 func (m *Manager) noteLoadFailureLocked(e *entry) {
 	e.failStreak++
-	if e.failStreak < m.cfg.LoadFailThreshold {
+	m.holdOffLocked(e, e.failStreak, "model load held off")
+}
+
+// noteKernelKillLocked counts a kernel kill of a serving engine and holds the model's loads off by the same rule
+// as failed loads, so that a model the kernel keeps killing is not reloaded in a loop.
+func (m *Manager) noteKernelKillLocked(e *entry) {
+	e.killStreak++
+	m.holdOffLocked(e, e.killStreak, "model held off after kernel kills")
+}
+
+func (m *Manager) holdOffLocked(e *entry, streak int, msg string) {
+	if streak < m.cfg.LoadFailThreshold {
 		return
 	}
 	hold := m.cfg.LoadBackoffMax
-	if shift := e.failStreak - m.cfg.LoadFailThreshold; shift < maxBackoffShift {
+	if shift := streak - m.cfg.LoadFailThreshold; shift < maxBackoffShift {
 		hold = min(m.cfg.LoadBackoffBase<<shift, hold)
 	}
 	e.retryAt = time.Now().Add(hold)
-	m.log.Warn("model load held off", slog.String("model", e.spec.ID), slog.Int("failures", e.failStreak), slog.Duration("hold", hold))
+	m.log.Warn(msg, slog.String("model", e.spec.ID), slog.Int("failures", streak), slog.Duration("hold", hold))
 }
 
-// clearLoadBackoffLocked forgets the failures of a model: it loaded, or an operator asked for a fresh try.
+// clearLoadBackoffLocked forgets the failures and kernel kills of a model: an operator asked for a fresh try.
 func (m *Manager) clearLoadBackoffLocked(e *entry) {
-	e.failStreak, e.retryAt = 0, time.Time{}
+	e.failStreak, e.killStreak, e.retryAt = 0, 0, time.Time{}
 }
 
 // backoffErrLocked is the refusal for a request that would reload a model whose circuit is open; nil when it may load.
@@ -118,7 +186,7 @@ func (m *Manager) backoffErrLocked(e *entry) error {
 	if e.retryAt.IsZero() || left <= 0 {
 		return nil
 	}
-	return &LoadBackoffError{Model: e.spec.ID, RetryAfter: left, Failures: e.failStreak, Cause: e.err}
+	return &LoadBackoffError{Model: e.spec.ID, RetryAfter: left, Failures: max(e.failStreak, e.killStreak), Cause: e.err}
 }
 
 // stopOrphan stops an instance whose load finished after the model was cancelled; memory stays
@@ -175,10 +243,16 @@ func (m *Manager) watch(e *entry, r *run) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastExit = time.Now()
+	var kill *engine.KernelKillError
+	if errors.As(reason, &kill) {
+		m.observeEndLocked(e, r, kill)
+		m.noteKernelKillLocked(e)
+	}
 	e.run = nil
 	e.err = redactErr(fmt.Errorf("engine exited: %w", reason), e.spec.Path)
 	e.statsRaw, e.stats, e.tps = nil, nil, 0
 	m.setStateLocked(e, StateFailed)
+	m.updateStandbyTiersLocked()
 }
 
 // beginStopLocked moves a ready/draining model to Stopping and stops its engine asynchronously.
@@ -196,10 +270,16 @@ func (m *Manager) beginStopLocked(e *entry) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.lastExit = time.Now()
-		e.run = nil
+		m.observeEndLocked(e, r, nil)
+		var diskFull int64
+		if e.stats != nil {
+			diskFull = e.stats.PrefixDiskFullTotal
+		}
+		e.run, e.killStreak = nil, 0
 		e.statsRaw, e.stats, e.tps = nil, nil, 0
-		m.log.Info("model unloaded", slog.String("model", e.spec.ID))
+		m.log.Info("model unloaded", slog.String("model", e.spec.ID), slog.Int64("prefix_disk_full_total", diskFull))
 		m.setStateLocked(e, StateUnloaded)
+		m.updateStandbyTiersLocked()
 	})
 }
 
@@ -264,6 +344,7 @@ func (m *Manager) Run(ctx context.Context) {
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	m.closing = true
+	m.cancelMeasure()
 	for _, e := range m.entries {
 		switch e.state {
 		case StateReady, StateDraining:

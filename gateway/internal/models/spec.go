@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/vbcherepanov/silica/gateway/internal/config"
+	"github.com/vbcherepanov/silica/gateway/internal/engine"
+	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
 
 const (
@@ -18,9 +20,7 @@ const (
 	FootprintScratchBytes int64 = 512 << 20
 	// FootprintProcessOverheadBytes covers the engine process outside MLX memory (interpreter, libraries, buffers).
 	FootprintProcessOverheadBytes int64 = 1 << 30
-	// DefaultKVBudgetCap is the upper bound of the derived per-engine KV budget.
-	DefaultKVBudgetCap int64 = 8 << 30
-	// DefaultKVBudgetPercent is the share of the memory limit used when the cap is not reached.
+	// DefaultKVBudgetPercent is the share of the memory limit that bounds the derived per-engine KV budget.
 	DefaultKVBudgetPercent = 25
 
 	weightsSuffix = ".safetensors"
@@ -47,7 +47,15 @@ type Spec struct {
 	MoeActiveExperts int
 	MoeRescale       string
 	Draft            string
-	DraftSeeded      *bool
+	// Offload (auto, on or off; empty takes the default) and OffloadCache (bytes, 0 derives it) are the expert
+	// offload of a mixture-of-experts model.
+	Offload        string
+	OffloadCache   int64
+	DraftSeeded    *bool
+	ThinkingBudget *wire.ThinkingBudget
+	// FastPath and Vision override the defaults of the same names; nil, empty and 0 take them.
+	FastPath *bool
+	Vision   engine.VisionTuning
 	// Python is the interpreter for this model (probe and engine); empty falls back to the kind's interpreter,
 	// then to the default one.
 	Python string
@@ -64,10 +72,10 @@ func MLXLimit(footprint int64) int64 {
 	return footprint - FootprintProcessOverheadBytes
 }
 
-// DefaultKVBudget is min(8GiB, 25% of the memory limit); it is the budget when nothing is known about the
-// model's per-token cost.
+// DefaultKVBudget is 25% of the memory limit; it is the budget when nothing is known about the
+// model's per-token cost, and the upper bound of a derived one.
 func DefaultKVBudget(limit int64) int64 {
-	return min(DefaultKVBudgetCap, limit*DefaultKVBudgetPercent/100)
+	return limit * DefaultKVBudgetPercent / 100
 }
 
 // Budget bases: where the per-token and per-sequence figures of a derived KV budget come from.
@@ -85,7 +93,7 @@ type KVCost struct {
 }
 
 // KVBudgetFor is the engine's own default budget formula, so both sides agree:
-// clamp(seqs x (min(modelLen, 8192) x PerToken + PerSeq), 256 MiB, min(8 GiB, 25% of limit)).
+// clamp(seqs x (min(modelLen, 8192) x PerToken + PerSeq), 256 MiB, 25% of limit).
 // seqs is max_num_seqs, the engine's default (EngineDefaultNumSeqs) when it is 0. Without a known cost it is
 // DefaultKVBudget.
 func KVBudgetFor(c KVCost, seqs, modelLen int, limit int64) int64 {
@@ -116,21 +124,26 @@ const (
 
 // configKV is the part of a model's config.json that sizes the KV cache of a dense transformer.
 type configKV struct {
-	Layers     int `json:"num_hidden_layers"`
-	Heads      int `json:"num_attention_heads"`
-	KVHeads    int `json:"num_key_value_heads"`
-	HeadDim    int `json:"head_dim"`
-	Hidden     int `json:"hidden_size"`
-	MaxLen     int `json:"max_position_embeddings"`
+	Layers     int      `json:"num_hidden_layers"`
+	LayerTypes []string `json:"layer_types"`
+	Heads      int      `json:"num_attention_heads"`
+	KVHeads    int      `json:"num_key_value_heads"`
+	HeadDim    int      `json:"head_dim"`
+	Hidden     int      `json:"hidden_size"`
+	MaxLen     int      `json:"max_position_embeddings"`
 	TextConfig *struct {
-		Layers  int `json:"num_hidden_layers"`
-		Heads   int `json:"num_attention_heads"`
-		KVHeads int `json:"num_key_value_heads"`
-		HeadDim int `json:"head_dim"`
-		Hidden  int `json:"hidden_size"`
-		MaxLen  int `json:"max_position_embeddings"`
+		Layers     int      `json:"num_hidden_layers"`
+		LayerTypes []string `json:"layer_types"`
+		Heads      int      `json:"num_attention_heads"`
+		KVHeads    int      `json:"num_key_value_heads"`
+		HeadDim    int      `json:"head_dim"`
+		Hidden     int      `json:"hidden_size"`
+		MaxLen     int      `json:"max_position_embeddings"`
 	} `json:"text_config"`
 }
+
+// linearAttentionLayer is the layer_types entry of a recurrent layer: its state has a fixed size, so it holds no KV.
+const linearAttentionLayer = "linear_attention"
 
 // EstimateKV reads dir/config.json and estimates a dense model's KV cost: 2 x layers x kv_heads x head_dim x 2
 // bytes per token. It returns the zero KVCost and 0 when the config gives nothing usable (a hybrid model's
@@ -141,6 +154,44 @@ func EstimateKV(dir string) (cost KVCost, maxLen int) {
 		return KVCost{}, 0
 	}
 	return ParseKV(raw)
+}
+
+// kvLayersOf reads the number of layers that hold KV from dir/config.json; 0 when the file gives none.
+func kvLayersOf(dir string) int {
+	raw, err := os.ReadFile(filepath.Join(dir, configFile))
+	if err != nil {
+		return 0
+	}
+	return ParseKVLayers(raw)
+}
+
+// ParseKVLayers is the number of layers whose cache grows with the prompt, from the content of a config.json: all
+// of num_hidden_layers, less the recurrent ones when layer_types lists every layer (a hybrid model). It is the
+// engine's own rule for its probe, and only the prior: the count an engine reports at ready replaces it.
+func ParseKVLayers(raw []byte) int {
+	var c configKV
+	if json.Unmarshal(raw, &c) != nil {
+		return 0
+	}
+	layers, types := c.Layers, c.LayerTypes
+	if t := c.TextConfig; t != nil {
+		layers = firstPositive(c.Layers, t.Layers)
+		if len(types) == 0 {
+			types = t.LayerTypes
+		}
+	}
+	if layers <= 0 {
+		return 0
+	}
+	if len(types) != layers {
+		return layers
+	}
+	for _, kind := range types {
+		if kind == linearAttentionLayer {
+			layers--
+		}
+	}
+	return layers
 }
 
 // ParseKV is EstimateKV for the content of a config.json (the hub estimate reads it without a folder).

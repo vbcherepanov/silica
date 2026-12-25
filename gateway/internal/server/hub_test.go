@@ -475,3 +475,20 @@ func TestHubDownloadProgressIsStreamedOnTheEventsRoute(t *testing.T) {
 	}
 	waitDownload(t, e, id, "completed")
 }
+
+func TestHubMinFreeIsAHundredthOfTheModelsVolume(t *testing.T) {
+	h := newMiniHub(t)
+	models := t.TempDir()
+	volume := int64(40) * gib
+	e := adminEnv(t, envOptions{volume: volume, cfg: func(c *config.Config) {
+		c.Hub.URL, c.ModelsDir = h.srv.URL, []string{models}
+	}})
+	_, body := e.get("/admin/api/hub")
+	want(t, body, "min_free_bytes", volume*config.HubMinFreePercent/100)
+
+	fixed := adminEnv(t, envOptions{volume: volume, cfg: func(c *config.Config) {
+		c.Hub.URL, c.ModelsDir, c.Hub.MinFree = h.srv.URL, []string{models}, config.AutoSize(3*gib)
+	}})
+	_, body = fixed.get("/admin/api/hub")
+	want(t, body, "min_free_bytes", 3*gib)
+}

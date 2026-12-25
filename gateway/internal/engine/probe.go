@@ -37,6 +37,8 @@ type Prober struct {
 	Python  string
 	Timeout time.Duration
 	Log     *slog.Logger
+	// Env is added to the environment of a probe that runs Python itself, not one run by another interpreter.
+	Env []string
 
 	slots chan struct{}
 	mu    sync.Mutex
@@ -126,7 +128,7 @@ func (p *Prober) pythonFor(ctx context.Context) string {
 func (p *Prober) run(ctx context.Context, path, kind string) (wire.ProbeResult, error) {
 	python := p.pythonFor(ctx)
 	if python == "" {
-		return wire.ProbeResult{}, fmt.Errorf("%w: engine python interpreter is not configured", ErrProbeFailed)
+		return wire.ProbeResult{}, fmt.Errorf("%w: %s", ErrProbeFailed, errNoPython)
 	}
 	args := []string{"-m", engineModule, "--probe", path}
 	if kind != "" {
@@ -135,6 +137,7 @@ func (p *Prober) run(ctx context.Context, path, kind string) (wire.ProbeResult, 
 	ctx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, python, args...)
+	cmd.Env = interpreterEnv(python, p.Python, p.Env)
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &out, left: maxProbeOutput}
 	cmd.Stderr = &limitedWriter{w: &errOut, left: maxProbeStderr}

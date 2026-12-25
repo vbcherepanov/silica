@@ -133,22 +133,26 @@ type samplingFields struct {
 // ChatRequest is POST /v1/chat/completions.
 type ChatRequest struct {
 	samplingFields
-	Model                string          `json:"model"`
-	Messages             json.RawMessage `json:"messages"`
-	Stream               bool            `json:"stream"`
-	StreamOptions        *StreamOptions  `json:"stream_options"`
-	MaxTokens            *int            `json:"max_tokens"`
-	MaxCompletionTokens  *int            `json:"max_completion_tokens"`
-	N                    *int            `json:"n"`
-	Stop                 StopList        `json:"stop"`
-	Logprobs             *bool           `json:"logprobs"`
-	TopLogprobs          *int            `json:"top_logprobs"`
-	Tools                json.RawMessage `json:"tools"`
-	ToolChoice           *ToolChoice     `json:"tool_choice"`
-	User                 string          `json:"user"`
-	ResponseFormat       *ResponseFormat `json:"response_format"`
-	Grammar              *Grammar        `json:"grammar"`
-	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs"`
+	Model               string          `json:"model"`
+	Messages            json.RawMessage `json:"messages"`
+	Stream              bool            `json:"stream"`
+	StreamOptions       *StreamOptions  `json:"stream_options"`
+	MaxTokens           *int            `json:"max_tokens"`
+	MaxCompletionTokens *int            `json:"max_completion_tokens"`
+	N                   *int            `json:"n"`
+	Stop                StopList        `json:"stop"`
+	Logprobs            *bool           `json:"logprobs"`
+	TopLogprobs         *int            `json:"top_logprobs"`
+	Tools               json.RawMessage `json:"tools"`
+	ToolChoice          *ToolChoice     `json:"tool_choice"`
+	User                string          `json:"user"`
+	ResponseFormat      *ResponseFormat `json:"response_format"`
+	Grammar             *Grammar        `json:"grammar"`
+	ChatTemplateKwargs  json.RawMessage `json:"chat_template_kwargs"`
+	ReasoningEffort     *string         `json:"reasoning_effort"`
+	Reasoning           *Reasoning      `json:"reasoning"`
+	// ThinkingBudget is the raw top-level thinking_budget; NormalizeThinkingBudget validates it.
+	ThinkingBudget       json.RawMessage `json:"thinking_budget"`
 	AddGenerationPrompt  *bool           `json:"add_generation_prompt"`
 	ContinueFinalMessage bool            `json:"continue_final_message"`
 	Priority             int             `json:"priority"`
@@ -184,6 +188,8 @@ type TokenizeRequest struct {
 	AddSpecialTokens    *bool           `json:"add_special_tokens"`
 	AddGenerationPrompt *bool           `json:"add_generation_prompt"`
 	ChatTemplateKwargs  json.RawMessage `json:"chat_template_kwargs"`
+	ReasoningEffort     *string         `json:"reasoning_effort"`
+	Reasoning           *Reasoning      `json:"reasoning"`
 }
 
 // TokenizeResponse is the /tokenize reply.
@@ -210,6 +216,19 @@ type Usage struct {
 	CompletionTokens    int                  `json:"completion_tokens"`
 	TotalTokens         int                  `json:"total_tokens"`
 	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	// CompletionTokensDetails is set for generation requests.
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+}
+
+// CompletionTokensDetails splits the completion tokens. ReasoningTokens is the OpenAI field: the tokens produced
+// inside the reasoning block. The other fields are silica's and say what bounded the reasoning: ThinkingBudget is
+// the budget in force (absent: none), ThinkingBudgetAuto is true when the engine derived it from the request's
+// length, and ThinkingTruncated is true when the budget ended the reasoning for the model.
+type CompletionTokensDetails struct {
+	ReasoningTokens    int  `json:"reasoning_tokens"`
+	ThinkingBudget     *int `json:"thinking_budget,omitempty"`
+	ThinkingBudgetAuto bool `json:"thinking_budget_auto,omitempty"`
+	ThinkingTruncated  bool `json:"thinking_truncated,omitempty"`
 }
 
 type PromptTokensDetails struct {

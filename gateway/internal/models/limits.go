@@ -63,6 +63,8 @@ type ModelLimits struct {
 	Scratch bool
 	// KVLimitedByCap is true when the memory cap forced the KV budget below its configured value.
 	KVLimitedByCap bool
+	// KVShrunkToFit is true when a derived KV budget was lowered so the model fits the global memory limit.
+	KVShrunkToFit bool
 	// KVBasis is where a default KV budget comes from: ready, config_estimate or constant; empty otherwise.
 	KVBasis           string
 	MaxNumSeqs        int
@@ -77,9 +79,21 @@ type ModelLimits struct {
 	ReloadRequired    bool
 	ActiveKVBudget    int64
 	ActiveHardLimit   int64
+	// MinimumKV is the smallest KV budget the model can run with (0: no floor is known).
+	MinimumKV int64
+	// Sizing is how the figures of the next load are derived (auto or fixed) and SizingBasis from what: fixed
+	// allowances, a prior from the weights, or the calibration of an earlier load. LimitKills counts the kernel
+	// kills at the limit that widened the plan and PressureKills those put down to memory pressure on the Mac.
+	Sizing        SizingMode
+	SizingBasis   string
+	LimitKills    int
+	PressureKills int
 	// KernelLimit is the kernel limit in force on the running process (a standby tier's ceiling, else the hard limit).
 	KernelLimit int64
 	Override    ModelOverride
+	// Offload is how the experts of a mixture-of-experts model are held; nil for a model without experts that
+	// can stay on disk.
+	Offload *OffloadLimits
 }
 
 // MinimumBytes is the smallest memory cap a model can run with: weights x1.05, scratch, process
@@ -90,51 +104,114 @@ type plan struct {
 	kv       int64
 	kvSource string
 	// basis is where a derived (default) KV budget got its per-token figure from; empty for other sources.
-	basis     string
-	limited   bool
-	footprint int64
-	numSeqs   int
-	modelLen  int
+	basis string
+	// limited: the memory cap lowered the KV budget. shrunk: a derived KV budget was lowered to fit the memory limit.
+	limited, shrunk bool
+	footprint       int64
+	// weights are the weight bytes the footprint counts: the model's weights without the n-gram scales when
+	// those are not resident.
+	// With the experts on disk they are the resident weights plus the expert cache.
+	weights int64
+	ngram   ngramPlan
+	offload offloadPlan
+	// flags are the resolved options the calibration variant of the plan is keyed by.
+	flags    variantFlags
+	numSeqs  int
+	modelLen int
+	// sizing is what the figures were derived with and measured what the calibration holds for the model.
+	sizing   Sizing
+	measured Variant
+	// scratchUnknown is true for a model without a KV cache whose working memory is neither probed nor measured.
+	scratchUnknown bool
+}
+
+// ngramPlan is how the n-gram scales of a model are handled; bytes is 0 when the model has none.
+type ngramPlan struct {
+	bytes    int64
+	resident bool
+	// auto is true when the gateway chose resident, not the user.
+	auto bool
+}
+
+// resolveNgramLocked decides whether the n-gram scales stay in memory. An explicit value (model, then defaults)
+// wins; otherwise they stay resident when the model fits with them at its full KV budget under the memory limit
+// and, when set, the model's memory cap.
+func (m *Manager) resolveNgramLocked(e *entry, fullKV int64, withScales Sizing) ngramPlan {
+	ceiling := m.ceilingLocked(e)
+	if e.ngramScales <= 0 || !IsChatKind(kindLocked(e)) {
+		return ngramPlan{}
+	}
+	if explicit := cmp.Or(e.spec.Vision.NgramResidentScales, m.cfg.Defaults.Vision.NgramResidentScales); explicit != nil {
+		return ngramPlan{bytes: e.ngramScales, resident: *explicit}
+	}
+	return ngramPlan{bytes: e.ngramScales, resident: withScales.Hard(e.weights, fullKV) <= ceiling, auto: true}
 }
 
 func (m *Manager) planLocked(e *entry) plan {
 	p := plan{}
+	// The plan starts from the model with everything resident; the n-gram scales are decided from that.
+	p.flags = variantFlags{ngram: m.ngramFlagLocked(e, true)}
+	p.sizing, p.measured = m.sizingLocked(e, p.flags)
 	switch {
 	case e.ov.KVBudget != nil:
 		p.kv, p.kvSource = *e.ov.KVBudget, SourceOverride
 	case !IsChatKind(kindLocked(e)):
 		p.kv, p.kvSource = cmp.Or(e.scratch, NonChatScratchBytes), SourceDefault
+		if p.sizing.Auto {
+			scratch, known := AutoScratch(e.scratch, p.measured)
+			p.kv, p.scratchUnknown = cmp.Or(scratch, p.kv), !known
+		}
 	case e.spec.KVBudget > 0:
 		p.kv, p.kvSource = e.spec.KVBudget, SourceConfig
 	case m.cfg.Defaults.KVBudget > 0:
 		p.kv, p.kvSource = m.cfg.Defaults.KVBudget, SourceConfig
 	default:
-		p.kv, p.kvSource, p.basis = m.derivedKVLocked(e)
+		p.kv, p.kvSource, p.basis = m.derivedKVLocked(e, p.sizing)
 	}
-	if e.ov.MemoryCap != nil {
-		if room := *e.ov.MemoryCap - Footprint(e.weights, 0); room < p.kv {
-			p.kv, p.limited = max(room, MinKVBudget), true
-		}
+	p.weights = e.weights
+	p.ngram = m.resolveNgramLocked(e, p.kv, p.sizing)
+	if p.ngram.bytes > 0 && !p.ngram.resident {
+		p.weights -= p.ngram.bytes
+		p.flags.ngram = m.ngramFlagLocked(e, false)
+		p.sizing, p.measured = m.sizingLocked(e, p.flags)
 	}
-	p.footprint = Footprint(e.weights, p.kv)
+	// With the experts on disk the KV budget is fitted next to their cache, under the same ceilings.
+	if p.offload = m.resolveOffloadLocked(e, &p); !p.offload.on {
+		m.fitKVLocked(e, &p)
+	}
+	p.footprint = p.sizing.Hard(p.weights, p.kv)
 	if !IsChatKind(kindLocked(e)) {
 		p.numSeqs = 1
 		return p
 	}
-	p.numSeqs = firstPositive(ptrInt(e.ov.MaxNumSeqs), e.spec.MaxNumSeqs, m.cfg.Defaults.MaxNumSeqs)
+	p.numSeqs = p.offload.seqs(firstPositive(ptrInt(e.ov.MaxNumSeqs), e.spec.MaxNumSeqs, m.cfg.Defaults.MaxNumSeqs))
 	p.modelLen = firstPositive(ptrInt(e.ov.MaxModelLen), e.spec.MaxModelLen, m.cfg.Defaults.MaxModelLen)
 	return p
 }
 
+// fitKVLocked lowers the KV budget of a plan with all its weights in memory to the model's memory cap, and a
+// derived budget to the memory limit.
+func (m *Manager) fitKVLocked(e *entry, p *plan) {
+	if e.ov.MemoryCap != nil {
+		p.kv, p.limited = p.sizing.FitKV(p.kv, p.weights, *e.ov.MemoryCap, e.kvCost)
+	}
+	if p.kvSource == SourceDefault && IsChatKind(kindLocked(e)) {
+		var shrunk bool
+		if p.kv, shrunk = p.sizing.FitKV(p.kv, p.weights, m.cfg.MemoryLimit, e.kvCost); shrunk {
+			p.shrunk = true
+		}
+	}
+}
+
 // derivedKVLocked is the default KV budget of a chat model by the engine's formula, with the basis of the
 // per-token figure: the last ready, a config.json estimate, or the old constant when nothing is known.
-func (m *Manager) derivedKVLocked(e *entry) (kv int64, source, basis string) {
+func (m *Manager) derivedKVLocked(e *entry, s Sizing) (kv int64, source, basis string) {
 	seqs := firstPositive(ptrInt(e.ov.MaxNumSeqs), e.spec.MaxNumSeqs, m.cfg.Defaults.MaxNumSeqs)
 	length := firstPositive(ptrInt(e.ov.MaxModelLen), e.spec.MaxModelLen, m.cfg.Defaults.MaxModelLen, e.maxLen, e.estLen)
 	if e.kvCost.PerToken <= 0 {
 		return DefaultKVBudget(m.cfg.MemoryLimit), SourceDefault, BasisConstant
 	}
-	return KVBudgetFor(e.kvCost, seqs, length, m.cfg.MemoryLimit), SourceDefault, e.kvCost.Basis
+	return s.DerivedKV(e.kvCost, seqs, length, m.cfg.MemoryLimit), SourceDefault, e.kvCost.Basis
 }
 
 func ptrInt(p *int) int {
@@ -147,7 +224,10 @@ func ptrInt(p *int) int {
 // replanLocked recomputes the footprint of a model that holds no memory.
 func (m *Manager) replanLocked(e *entry) {
 	p := m.planLocked(e)
-	e.kv, e.footprint = p.kv, p.footprint
+	e.kv, e.footprint, e.footWeights = p.kv, p.footprint, p.weights
+	e.flags, e.offloadPlan = p.flags, p.offload
+	e.sizing, e.limitKills = p.sizing, p.measured.LimitKills
+	e.idle, e.headroom = p.sizing.Idle(p.weights), p.sizing.Headroom(p.footprint)
 }
 
 // OriginOf names where a value comes from: override, config or default.
@@ -166,10 +246,13 @@ func (m *Manager) modelLimitsLocked(e *entry) ModelLimits {
 	d := m.cfg.Defaults
 	l := ModelLimits{
 		ID: e.spec.ID, State: e.state, WeightsBytes: e.weights, Kind: kindLocked(e), Scratch: !IsChatKind(kindLocked(e)),
-		KVBudget: p.kv, KVSource: p.kvSource, KVBasis: p.basis, KVLimitedByCap: p.limited,
+		KVBudget: p.kv, KVSource: p.kvSource, KVBasis: p.basis, KVLimitedByCap: p.limited, KVShrunkToFit: p.shrunk,
 		MaxNumSeqs: p.numSeqs, MaxNumSeqsSource: OriginOf(e.ov.MaxNumSeqs != nil, e.spec.MaxNumSeqs > 0 || d.MaxNumSeqs > 0),
 		MaxModelLen: p.modelLen, MaxModelLenSource: OriginOf(e.ov.MaxModelLen != nil, e.spec.MaxModelLen > 0 || d.MaxModelLen > 0),
-		HardLimit: p.footprint, MinimumBytes: MinimumBytes(e.weights), Override: e.ov, Loaded: holdsMemory(e.state),
+		HardLimit: p.footprint, MinimumBytes: p.minimumHard(e.kvCost), MinimumKV: p.sizing.MinKV(e.kvCost),
+		Override: e.ov, Loaded: holdsMemory(e.state),
+		Sizing: p.sizing.Mode(), SizingBasis: sizingBasis(p.sizing), LimitKills: p.measured.LimitKills, PressureKills: p.measured.PressureKills,
+		Offload: m.offloadLimitsLocked(e, p),
 	}
 	if e.ov.MemoryCap != nil {
 		c := *e.ov.MemoryCap
@@ -183,9 +266,16 @@ func (m *Manager) modelLimitsLocked(e *entry) ModelLimits {
 		if e.run != nil {
 			l.KernelLimit = e.run.hardLimit
 		}
-		l.ReloadRequired = e.kv != p.kv || e.footprint != p.footprint
+		// A running engine is compared with the plan as it stood when it became ready: what the engine granted
+		// and what was measured since do not by themselves ask for a reload.
+		asLoaded := loadedPlan{kv: e.kv, footprint: e.footprint}
 		if e.run != nil {
-			l.ReloadRequired = l.ReloadRequired || e.run.numSeqs != p.numSeqs || e.run.modelLen != p.modelLen
+			asLoaded = e.run.plan
+		}
+		l.ReloadRequired = asLoaded.kv != p.kv || asLoaded.footprint != p.footprint
+		if e.run != nil {
+			// The sequences of a model with its experts on disk follow its cache, and so the measurements.
+			l.ReloadRequired = l.ReloadRequired || firstPositive(asLoaded.numSeqs, e.run.numSeqs) != p.numSeqs || e.run.modelLen != p.modelLen
 		}
 	}
 	return l
@@ -211,6 +301,34 @@ func (m *Manager) ModelLimit(id string) (ModelLimits, error) {
 		return ModelLimits{}, err
 	}
 	return m.modelLimitsLocked(e), nil
+}
+
+// CapBounds is what a memory cap means for a model by the sizing of its next load: with all its weights resident,
+// or with its experts on disk when that is allowed and needs less.
+type CapBounds struct {
+	// MinKV is the smallest KV budget the model can run with and MinimumBytes the smallest cap.
+	MinKV, MinimumBytes int64
+	// KVRoom is the KV budget that fits under the cap asked about.
+	KVRoom int64
+}
+
+// CapBounds returns the bounds an override of the model is validated against; capBytes is the memory cap the
+// override asks for, 0 when it sets none.
+func (m *Manager) CapBounds(id string, capBytes int64) (CapBounds, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, err := m.lookupLocked(id)
+	if err != nil {
+		return CapBounds{}, err
+	}
+	s, _ := m.sizingLocked(e, variantFlags{ngram: m.ngramFlagLocked(e, true)})
+	minKV := s.MinKV(e.kvCost)
+	b := CapBounds{MinKV: minKV, MinimumBytes: s.Hard(e.weights, minKV), KVRoom: s.Room(e.weights, capBytes)}
+	if o, ok := m.offloadBoundsLocked(e, capBytes); ok && o.MinimumBytes < b.MinimumBytes {
+		// A model that may keep its experts on disk runs under a cap its whole weights do not fit.
+		b.MinimumBytes, b.KVRoom = o.MinimumBytes, max(b.KVRoom, o.KVRoom)
+	}
+	return b, nil
 }
 
 // SetModelOverride replaces the override layer of a model. A model that holds no memory takes the new

@@ -102,6 +102,7 @@ type Metrics struct {
 	promptTokens, genTokens, prefixQueries, prefixHits, preemptions    *prometheus.CounterVec
 	spills, loads, swaps                                               *prometheus.CounterVec
 	draftTokens, draftAccepted, draftPasses                            *prometheus.CounterVec
+	offloadHits, offloadMisses, offloadBytesRead                       *prometheus.CounterVec
 	success                                                            *prometheus.CounterVec
 	ttft, itl, e2e, queueTime, prefillTime, decodeTime                 *prometheus.HistogramVec
 	reqPrompt, reqGen, loadSeconds                                     *prometheus.HistogramVec
@@ -153,6 +154,9 @@ func New() *Metrics {
 	m.draftTokens = counter("silica:draft_tokens_total", "Tokens proposed by draft decoding.", modelLabel)
 	m.draftAccepted = counter("silica:draft_accepted_tokens_total", "Drafted tokens the model accepted.", modelLabel)
 	m.draftPasses = counter("silica:draft_passes_total", "Draft verify passes.", modelLabel)
+	m.offloadHits = counter("silica:offload_expert_hits_total", "Expert lookups the expert cache answered.", modelLabel)
+	m.offloadMisses = counter("silica:offload_expert_misses_total", "Expert lookups read from the weight files.", modelLabel)
+	m.offloadBytesRead = counter("silica:offload_read_bytes_total", "Bytes of experts read from the weight files.", modelLabel)
 	m.httpRequests = counter("silica:http_requests_total", "HTTP requests.", httpLabels)
 	m.httpDuration = hist("silica:http_request_duration_seconds", "HTTP request duration.", prometheus.DefBuckets, routeLabel)
 	m.queueRejected = prometheus.NewCounter(prometheus.CounterOpts{Name: "silica:queue_rejected_total", Help: "Requests rejected because the queue was full."})
@@ -183,7 +187,7 @@ func New() *Metrics {
 		m.modalRequests, m.modalDuration, m.modalFirstOutput, m.modalItems, m.modalTokens, m.modalAudio, m.modalChars, m.engineModal,
 		m.tokenRequests, m.tokenRejections, m.routingMatches, m.routingFallthrough, m.authFailures, m.authLockouts, m.memoryEvictions, m.promptTokens, m.genTokens, m.success, m.prefixQueries, m.prefixHits, m.preemptions,
 		m.ttft, m.itl, m.e2e, m.queueTime, m.prefillTime, m.decodeTime, m.reqPrompt, m.reqGen,
-		m.loads, m.swaps, m.loadSeconds, m.spills, m.draftTokens, m.draftAccepted, m.draftPasses, m.httpRequests, m.httpDuration, m.queueRejected, m.queueWakeups,
+		m.loads, m.swaps, m.loadSeconds, m.spills, m.draftTokens, m.draftAccepted, m.draftPasses, m.offloadHits, m.offloadMisses, m.offloadBytesRead, m.httpRequests, m.httpDuration, m.queueRejected, m.queueWakeups,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 	return m
@@ -319,6 +323,15 @@ func (m *Metrics) Stats(model string, s wire.Stats) {
 	add(m.draftTokens, s.DraftTokensTotal, p.DraftTokensTotal)
 	add(m.draftAccepted, s.DraftAcceptedTotal, p.DraftAcceptedTotal)
 	add(m.draftPasses, s.DraftPassesTotal, p.DraftPassesTotal)
+	if cur := s.Offload; cur != nil {
+		var was wire.OffloadStats
+		if p.Offload != nil {
+			was = *p.Offload
+		}
+		add(m.offloadHits, cur.Hits, was.Hits)
+		add(m.offloadMisses, cur.Misses, was.Misses)
+		add(m.offloadBytesRead, cur.BytesRead, was.BytesRead)
+	}
 	m.engineModalStats(model, s.Modality, p.Modality)
 }
 

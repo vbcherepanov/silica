@@ -9,6 +9,7 @@ import (
 	"github.com/vbcherepanov/silica/gateway/internal/config"
 	"github.com/vbcherepanov/silica/gateway/internal/models"
 	"github.com/vbcherepanov/silica/gateway/internal/sysinfo"
+	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
 
 // Manager is the part of models.Manager the service drives.
@@ -20,6 +21,8 @@ type Manager interface {
 	SetModelOverride(id string, ov models.ModelOverride) (models.ModelLimits, error)
 	RequiredLimit() (bytes int64, model string)
 	StandbyTiers() []models.StandbyTier
+	CapBounds(id string, capBytes int64) (models.CapBounds, error)
+	ResetCalibration()
 }
 
 // Base is the configuration layer the overrides sit on.
@@ -29,7 +32,8 @@ type Base struct {
 	RequireAvailable bool
 	// AbsoluteLimit is true when the base memory limit is absolute (memory.limit / --memory-limit) rather than a utilization.
 	AbsoluteLimit bool
-	// SwapFromConfig and RequireFromConfig are true when the base value differs from the built-in default.
+	// SwapFromConfig is true when the swap limit is set in the configuration instead of derived; RequireFromConfig
+	// when the base value differs from the built-in default.
 	SwapFromConfig    bool
 	RequireFromConfig bool
 }
@@ -39,7 +43,7 @@ func BaseOf(cfg config.Config, mcfg models.Config) Base {
 	return Base{
 		MemoryLimit: mcfg.MemoryLimit, SwapLimit: mcfg.SwapLimit, RequireAvailable: mcfg.RequireAvailable,
 		AbsoluteLimit:  cfg.Memory.Limit > 0,
-		SwapFromConfig: cfg.Memory.SwapLimit != config.DefaultSwapLimit, RequireFromConfig: !cfg.Memory.RequireAvailable,
+		SwapFromConfig: cfg.Memory.SwapLimit != config.SizeAuto, RequireFromConfig: !cfg.Memory.RequireAvailable,
 	}
 }
 
@@ -103,12 +107,12 @@ func (s *Service) restore(only []string) {
 		if only != nil && !slices.Contains(only, id) {
 			continue
 		}
-		ml, err := s.d.Models.ModelLimit(id)
+		bounds, err := s.d.Models.CapBounds(id, capOf(ov))
 		if err != nil {
 			s.d.Log.Warn("limits file: override of an unknown model skipped", slog.String("model", id))
 			continue
 		}
-		if errs := validateModel(ov, modelCheck{weights: ml.WeightsBytes, memoryLimit: s.d.Models.GlobalLimits().MemoryLimit}); len(errs) > 0 {
+		if errs := validateModel(ov, modelCheck{bounds: bounds, memoryLimit: s.d.Models.GlobalLimits().MemoryLimit}); len(errs) > 0 {
 			s.d.Log.Warn("limits file: override skipped", slog.String("model", id), slog.String("error", (&ValidationError{Fields: errs}).Error()))
 			continue
 		}
@@ -122,6 +126,10 @@ func (s *Service) restore(only []string) {
 func (s *Service) View() View {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.viewLocked()
+}
+
+func (s *Service) viewLocked() View {
 	mls := s.d.Models.ModelLimits()
 	v := View{Global: s.globalView(), Models: make([]ModelView, 0, len(mls))}
 	for _, ml := range mls {
@@ -159,19 +167,47 @@ func (s *Service) globalView() GlobalView {
 	return v
 }
 
+// positive is v, or nil for a figure that is not measured.
+func positive(v float64) *float64 {
+	if v <= 0 {
+		return nil
+	}
+	return &v
+}
+
+func offloadView(o *models.OffloadLimits) *OffloadView {
+	if o == nil {
+		return nil
+	}
+	mode := wire.OffloadOff
+	if o.On {
+		mode = wire.OffloadOn
+	}
+	return &OffloadView{
+		Setting: o.Setting, Mode: mode, Auto: o.Auto, Reason: o.Reason,
+		CacheBytes: o.CacheBytes, MinimumCacheBytes: o.MinimumCacheBytes, ResidentBytes: o.ResidentBytes, ExpertsBytes: o.ExpertsBytes, MinimumBytes: o.MinimumBytes,
+		MaxNumSeqs: o.MaxNumSeqs, SlotsPerLayer: o.SlotsPerLayer, ExpertsPerLayer: o.ExpertsPerLayer, FullLayers: o.FullLayers, PagedLayers: o.PagedLayers,
+		Active: o.Active, ActiveCacheBytes: o.ActiveCacheBytes, HitRate: o.HitRate, BytesReadPerToken: o.BytesReadPerToken,
+		ReadBytesPerS: positive(o.ReadBytesPerS), TokensPerSecondCold: positive(o.Speed.ColdTokensPerS), TokensPerSecond: positive(o.Speed.TokensPerS),
+		SpeedBasis: o.Speed.Basis,
+	}
+}
+
 func modelView(l models.ModelLimits) ModelView {
 	v := ModelView{
 		ID: l.ID, State: string(l.State), Loaded: l.Loaded, WeightsBytes: l.WeightsBytes,
 		Kind: cmp.Or(l.Kind, models.KindUnknown), KVBudgetIsScratch: l.Scratch,
-		KVBudgetBytes: l.KVBudget, KVBudgetSource: l.KVSource, KVBudgetBasis: l.KVBasis, KVLimitedByCap: l.KVLimitedByCap,
+		KVBudgetBytes: l.KVBudget, KVBudgetSource: l.KVSource, KVBudgetBasis: l.KVBasis, KVLimitedByCap: l.KVLimitedByCap, KVShrunkToFit: l.KVShrunkToFit,
 		MaxNumSeqs: l.MaxNumSeqs, MaxNumSeqsSource: l.MaxNumSeqsSource, MaxModelLen: l.MaxModelLen, MaxModelLenSource: l.MaxModelLenSource,
 		MemoryCapBytes: l.MemoryCap, MemoryCapSource: models.SourceDefault, HardLimitBytes: l.HardLimit, MinimumBytes: l.MinimumBytes,
 		FootprintActualBytes: l.FootprintActual, ReloadRequired: l.ReloadRequired,
 		ActiveKVBudgetBytes: l.ActiveKVBudget, ActiveHardLimitBytes: l.ActiveHardLimit, KernelLimitBytes: l.KernelLimit,
+		MinimumKVBudgetBytes: l.MinimumKV, Sizing: string(l.Sizing), SizingBasis: l.SizingBasis, LimitKills: l.LimitKills, PressureKills: l.PressureKills,
 	}
 	if l.MemoryCap != nil {
 		v.MemoryCapSource = models.SourceOverride
 	}
+	v.Offload = offloadView(l.Offload)
 	return v
 }
 
@@ -249,7 +285,11 @@ func (s *Service) SetModel(id string, p ModelPatch) (ModelResult, error) {
 	next := cloneModel(cur.Override)
 	next.KVBudget, next.MaxNumSeqs = apply(next.KVBudget, p.KVBudgetBytes), apply(next.MaxNumSeqs, p.MaxNumSeqs)
 	next.MaxModelLen, next.MemoryCap = apply(next.MaxModelLen, p.MaxModelLen), apply(next.MemoryCap, p.MemoryCapBytes)
-	c := modelCheck{weights: cur.WeightsBytes, kvInPatch: p.KVBudgetBytes.Val != nil}
+	bounds, err := s.d.Models.CapBounds(id, capOf(next))
+	if err != nil {
+		return ModelResult{}, err
+	}
+	c := modelCheck{bounds: bounds, kvInPatch: p.KVBudgetBytes.Val != nil}
 	if p.MemoryCapBytes.Val != nil {
 		c.memoryLimit = s.d.Models.GlobalLimits().MemoryLimit
 	}
@@ -257,6 +297,23 @@ func (s *Service) SetModel(id string, p ModelPatch) (ModelResult, error) {
 		return ModelResult{}, &ValidationError{Fields: errs}
 	}
 	return s.commitModel(id, cur, next)
+}
+
+func capOf(o models.ModelOverride) int64 {
+	if o.MemoryCap == nil {
+		return 0
+	}
+	return *o.MemoryCap
+}
+
+// ResetCalibration forgets what the engines measured: every model is planned from its weights again until it
+// is loaded. Models that are loaded keep running as they are.
+func (s *Service) ResetCalibration() View {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.d.Models.ResetCalibration()
+	s.d.Log.Info("calibration reset")
+	return s.viewLocked()
 }
 
 // ResetModel removes every override of one model.

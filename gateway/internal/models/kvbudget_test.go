@@ -29,15 +29,15 @@ func TestKVBudgetFormulaReferenceValues(t *testing.T) {
 		if got < c.want-0.01 || got > c.want+0.01 {
 			t.Errorf("%s at %d seqs: %.3f GiB, want %.2f", c.name, c.seqs, got, c.want)
 		}
-		if got := models.KVBudgetFor(c.cost, 32, 32768, kvLimit); got != 8*gib && c.name != "35B" {
-			t.Errorf("%s at 32 seqs: %d, want the 8 GiB cap", c.name, got)
+		if got := models.KVBudgetFor(c.cost, 32, 32768, kvLimit); got != models.DefaultKVBudget(kvLimit) && c.name != "35B" {
+			t.Errorf("%s at 32 seqs: %d, want 25%% of the limit", c.name, got)
 		}
 	}
 	c35 := models.KVCost{PerToken: 20 << 10, PerSeq: 64389324}
 	if got := float64(models.KVBudgetFor(c35, 32, 32768, kvLimit)) / float64(gib); got < 6.9 || got > 6.95 {
 		t.Errorf("35B at 32 seqs: %.3f", got)
 	}
-	if got := models.KVBudgetFor(c35, 64, 32768, kvLimit); got != 8*gib {
+	if got := models.KVBudgetFor(c35, 64, 32768, kvLimit); got != models.DefaultKVBudget(kvLimit) {
 		t.Errorf("35B at 64 seqs: %d", got)
 	}
 	if got := models.KVBudgetFor(models.KVCost{PerToken: 1}, 1, 10, kvLimit); got != 256<<20 {
@@ -137,7 +137,7 @@ func TestEstimateFitMatchesTheLocalModelOnTheDefaultPath(t *testing.T) {
 			est.FootprintBytes != models.Footprint(335<<20, local.KVBudget) {
 			t.Fatalf("max_position_embeddings %d: estimate %+v, local KV budget %d", maxLen, est, local.KVBudget)
 		}
-		if maxLen == 40960 && local.KVBudget != models.DefaultKVBudgetCap {
+		if maxLen == 40960 && local.KVBudget != models.DefaultKVBudget(kvLimit) {
 			t.Fatalf("serving capacity changed: %d", local.KVBudget)
 		}
 		if maxLen == 1024 && local.KVBudget != 32*1024*114688 {
@@ -169,7 +169,7 @@ func TestLaunchArgumentCarriesTheDefaultPathBudget(t *testing.T) {
 	}
 	h := newHarness(t, o)
 	h.loadIdle("a")
-	if want := limitsOf(h, "a").KVBudget; got.KVBudgetBytes != want || want != models.DefaultKVBudgetCap || got.MaxNumSeqs != config.DefaultMaxNumSeqs {
+	if want := limitsOf(h, "a").KVBudget; got.KVBudgetBytes != want || want != models.DefaultKVBudget(kvLimit) || got.MaxNumSeqs != config.DefaultMaxNumSeqs {
 		t.Fatalf("engine launched with %d bytes and %d sequences, limits say %d", got.KVBudgetBytes, got.MaxNumSeqs, want)
 	}
 }

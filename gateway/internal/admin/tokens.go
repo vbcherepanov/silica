@@ -118,6 +118,8 @@ type ListenView struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Loopback bool   `json:"loopback"`
+	// AllowedHosts are the extra Host names in force (server.allowed_hosts and --allowed-hosts).
+	AllowedHosts []string `json:"allowed_hosts"`
 }
 
 // TLSView describes the transport security.
@@ -132,7 +134,10 @@ type TLSView struct {
 // TokensView counts the tokens.
 type TokensView struct {
 	Required bool `json:"required"`
-	Usable   int  `json:"usable"`
+	// HostsRequired is true when a request under a name other than the loopback ones needs a token: the
+	// names of server.allowed_hosts and of the certificate always do, whether or not a token exists.
+	HostsRequired bool `json:"hosts_required"`
+	Usable        int  `json:"usable"`
 }
 
 func (h *Handlers) network(w http.ResponseWriter, _ *http.Request) {

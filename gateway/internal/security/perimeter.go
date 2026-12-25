@@ -24,6 +24,9 @@ const (
 	// UploadThreshold is the declared Content-Length above which a body counts as an upload; a body of
 	// unknown length (chunked) never does, so a slow client cannot pick the longer deadline by omission.
 	UploadThreshold int64 = 1 << 20
+
+	maxDNSNameLen  = 253
+	maxDNSLabelLen = 63
 )
 
 var loopbackNames = []string{"127.0.0.1", "localhost", "::1"}
@@ -66,16 +69,70 @@ func NewPerimeter(cfg Config) *Perimeter {
 func normalizeHost(h string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
 	h = strings.TrimSuffix(h, ".")
-	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if a, err := netip.ParseAddr(h); err == nil && a.Zone() == "" {
+		return a.String()
+	}
+	return h
+}
+
+// HostName is the normalised name of a Host header: no port, lower case, no trailing dot, IP literals in
+// canonical form and without brackets. It is "" for an empty header. Brackets are valid only around an IP
+// address; anything else in brackets keeps them, so it matches no host name.
+func HostName(hostHeader string) string {
+	h := strings.ToLower(strings.TrimSpace(hostHeader))
+	if rest, ok := strings.CutPrefix(h, "["); ok {
+		inner, tail, closed := strings.Cut(rest, "]")
+		a, err := netip.ParseAddr(inner)
+		if !closed || err != nil || a.Zone() != "" || (tail != "" && !strings.HasPrefix(tail, ":")) {
+			return h
+		}
+		return a.String()
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return normalizeHost(h)
+}
+
+// LoopbackHost reports whether the Host header names this machine itself (localhost, 127.0.0.1, ::1).
+func LoopbackHost(hostHeader string) bool {
+	return slices.Contains(loopbackNames, HostName(hostHeader))
+}
+
+// ParseAllowedHost normalises a configured extra Host name: a plain DNS name or an IP literal, with no
+// scheme, port, path, wildcard or whitespace.
+func ParseAllowedHost(v string) (string, error) {
+	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v)), ".")
+	if a, err := netip.ParseAddr(name); err == nil && a.Zone() == "" {
+		return a.String(), nil
+	}
+	if !validDNSName(name) {
+		return "", errors.New("must be a plain host name or an IP address (no scheme, port, path, wildcard or spaces)")
+	}
+	return name, nil
+}
+
+func validDNSName(name string) bool {
+	if name == "" || len(name) > maxDNSNameLen {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if label == "" || len(label) > maxDNSLabelLen || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range []byte(label) {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // hostAllowed accepts the loopback names and the names HostOK vouches for; it stops a browser
 // from reaching the gateway through DNS rebinding.
 func (p *Perimeter) hostAllowed(hostHeader string) bool {
-	name := normalizeHost(hostHeader)
-	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
-		name = normalizeHost(h)
-	}
+	name := HostName(hostHeader)
 	if name == "" {
 		return false
 	}

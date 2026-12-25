@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/vbcherepanov/silica/gateway/internal/engine"
 	"github.com/vbcherepanov/silica/gateway/internal/enginetest"
 	"github.com/vbcherepanov/silica/gateway/internal/models"
+	"github.com/vbcherepanov/silica/gateway/internal/sysinfo"
 	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
 
@@ -88,8 +90,16 @@ type options struct {
 	supervise func(*engine.Options)
 	sys       *enginetest.System
 	prober    models.Prober
+	// disk replaces the disk reader of the manager.
+	disk func(string) (sysinfo.DiskSpace, error)
 	// config replaces the config.json of every model folder.
 	config string
+	// standbyFootprint is the footprint standby engines report in their standby frame; 0 reports none.
+	standbyFootprint int64
+	// calibration is the measurement store of the manager; nil keeps one in memory.
+	calibration *models.Calibration
+	// logs receives the manager's log as JSON lines.
+	logs io.Writer
 }
 
 func mkModel(t *testing.T, root, name string) string {
@@ -131,6 +141,7 @@ func newHarness(t *testing.T, o options) *harness {
 		specs = append(specs, s)
 	}
 	fake := enginetest.New(o.behavior)
+	fake.SetStandbyFootprint(o.standbyFootprint)
 	var mods []func(*engine.Options)
 	if o.supervise != nil {
 		mods = append(mods, o.supervise)
@@ -141,7 +152,10 @@ func newHarness(t *testing.T, o options) *harness {
 		o.cfg(&cfg)
 	}
 	obs := &recObserver{}
-	deps := models.Deps{Launcher: sup, Observer: obs, Prober: o.prober}
+	deps := models.Deps{Launcher: sup, Observer: obs, Prober: o.prober, Disk: o.disk, Calibration: o.calibration}
+	if o.logs != nil {
+		deps.Log = slog.New(slog.NewJSONHandler(o.logs, nil))
+	}
 	if o.sys != nil {
 		deps.System = o.sys
 	}
@@ -733,8 +747,8 @@ func TestDiscoverAndSpecFootprint(t *testing.T) {
 	if got := models.Footprint(100, 10); got != 105+10+512<<20+1<<30 {
 		t.Fatalf("footprint = %d", got)
 	}
-	if got := models.DefaultKVBudget(100 * gib); got != 8*gib {
-		t.Fatalf("kv cap = %d", got)
+	if got := models.DefaultKVBudget(100 * gib); got != 25*gib {
+		t.Fatalf("kv 25%% of a big limit = %d", got)
 	}
 	if got := models.DefaultKVBudget(16 * gib); got != 4*gib {
 		t.Fatalf("kv 25%% = %d", got)

@@ -7,9 +7,11 @@ import (
 )
 
 const (
-	// ElasticHeadroomBytes is the fixed allowance added to the measured need of a chat model.
+	// ElasticHeadroomBytes is the allowance added to the measured need of a chat model under fixed sizing; under
+	// automatic sizing it is the pass reserve the engine reports.
 	ElasticHeadroomBytes int64 = 256 << 20
-	// UnknownKVReserveBytes is what a request reserves in a chat model whose per-token KV cost is unknown.
+	// UnknownKVReserveBytes is what a request reserves in a chat model whose per-token KV cost is unknown under
+	// fixed sizing; under automatic sizing it is a share of the model's KV budget.
 	UnknownKVReserveBytes int64 = 1 << 30
 
 	// reloadFloor keeps the idle/reload ratio finite for a model that reloads instantly.
@@ -44,7 +46,7 @@ func kvBytesFor(e *entry, n KVNeed) int64 {
 		return 0
 	}
 	if e.kvCost.PerToken <= 0 {
-		return min(e.kv, UnknownKVReserveBytes)
+		return e.sizing.UnknownKVReserve(e.kv)
 	}
 	tokens := int64(n.Tokens)
 	if e.maxLen > 0 {
@@ -59,7 +61,7 @@ func needOf(e *entry, kv int64) int64 {
 	if !IsChatKind(kindLocked(e)) {
 		return e.footprint
 	}
-	return min(Footprint(e.weights, 0)+kv+ElasticHeadroomBytes, e.footprint)
+	return min(e.idle+kv+e.headroom, e.footprint)
 }
 
 // reserveOf is what e holds against the memory limit: the measured process footprint once the engine
@@ -74,7 +76,7 @@ func reserveOf(e *entry) int64 {
 	}
 	want := needOf(e, kv)
 	if e.stats != nil && IsChatKind(kindLocked(e)) {
-		want = max(want, min(e.stats.FootprintBytes+ElasticHeadroomBytes, e.footprint))
+		want = max(want, min(e.stats.FootprintBytes+e.headroom, e.footprint))
 	}
 	return want
 }

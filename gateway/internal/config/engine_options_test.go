@@ -28,7 +28,8 @@ func TestEngineOptionsValidationNamesField(t *testing.T) {
 		{"default draft", "engine: {defaults: {draft: fast}}", "engine.defaults.draft"},
 		{"model draft", "models: [{id: x, path: " + dir + ", draft: fast}]", "models[0].draft"},
 		{"draft on rerank", "models: [{id: x, path: " + dir + ", kind: rerank, draft: lookup}]", "models[0].draft"},
-		{"draft seeded on tts", "models: [{id: x, path: " + dir + ", kind: tts, draft_seeded: true}]", "models[0].draft"},
+		{"draft seeded on tts", "models: [{id: x, path: " + dir + ", kind: tts, draft_seeded: true}]", "models[0].draft_seeded"},
+		{"draft seeded on vision", "models: [{id: x, path: " + dir + ", kind: vision, draft_seeded: true}]", "models[0].draft_seeded"},
 		{"moe on vision", "models: [{id: x, path: " + dir + ", kind: vision, moe_rescale: token-alpha}]", "models[0].moe_active_experts"},
 	}
 	for _, tc := range tests {

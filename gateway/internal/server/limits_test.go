@@ -254,7 +254,7 @@ func TestLoweringTheLimitNeverKillsABusyModelAndRetriesWhenItIsIdle(t *testing.T
 
 func TestLoweringTheSwapLimitEvictsAtOnce(t *testing.T) {
 	sys := enginetest.NewSystem(0)
-	e := newEnv(t, envOptions{sys: sys, cfg: func(c *config.Config) { c.Memory.SwapLimit = 8 * config.Size(gib) }})
+	e := newEnv(t, envOptions{sys: sys, cfg: func(c *config.Config) { c.Memory.SwapLimit = 8 * config.AutoSize(gib) }})
 	chatOn(e, "m")
 	hold, err := e.srv.Manager.Acquire(context.Background(), "m")
 	if err != nil {
@@ -500,4 +500,34 @@ func TestOverridesOfAModelFoundByARescanAreApplied(t *testing.T) {
 	late := e.limitsModel("late")
 	want(t, late, "max_num_seqs", 5)
 	want(t, late, "max_num_seqs_source", "override")
+}
+
+func TestSwapLimitFollowsTheMachineUnlessConfigured(t *testing.T) {
+	for _, physical := range []int64{8 * gib, 64 * gib} {
+		e := newEnv(t, envOptions{ids: []string{"a"}, physical: physical, cfg: func(c *config.Config) { c.Memory.SwapLimit = config.SizeAuto }})
+		_, body := e.get(limitsPath)
+		want(t, body, "global.swap_limit_bytes", physical/config.SwapLimitDivisor)
+		want(t, body, "global.swap_limit_source", "default")
+	}
+	e := newEnv(t, envOptions{ids: []string{"a"}, physical: 8 * gib, cfg: func(c *config.Config) { c.Memory.Sizing = config.SizingFixed }})
+	_, body := e.get(limitsPath)
+	want(t, body, "global.swap_limit_bytes", config.DefaultSwapLimit)
+}
+
+func TestLimitsViewNamesTheSizingAndCalibrationCanBeReset(t *testing.T) {
+	e := newEnv(t, envOptions{ids: []string{"a"}})
+	a := e.limitsModel("a")
+	want(t, a, "sizing", "fixed")
+	want(t, a, "sizing_basis", "fixed")
+	want(t, a, "limit_kills", 0)
+	want(t, a, "pressure_kills", 0)
+	want(t, a, "minimum_kv_budget_bytes", models.MinKVBudget)
+	resp, body := e.do("DELETE", limitsPath+"/calibration", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	want(t, body, "global.memory_limit_bytes", 2*testFootprint+1)
+	if resp, body := e.do("DELETE", limitsPath+"/calibration", "", onTCP(), bearer("sk-api")); resp.StatusCode != 404 {
+		t.Fatalf("on TCP: %d %s", resp.StatusCode, body)
+	}
 }

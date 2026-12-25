@@ -116,3 +116,71 @@ func TestStopAndKillDoNotHangOnAProcessThatCannotBeKilled(t *testing.T) {
 		t.Fatal("Stop hangs on a process that survives SIGKILL, the model would stay stopping forever")
 	}
 }
+
+func envProbeScript(t *testing.T) (script, out string) {
+	t.Helper()
+	dir := t.TempDir()
+	out = filepath.Join(dir, "env.out")
+	script = filepath.Join(dir, "python")
+	body := "#!/bin/sh\necho \"bytecode=$PYTHONDONTWRITEBYTECODE nousersite=$PYTHONNOUSERSITE\" > '" + out + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // a test script must be executable
+		t.Fatal(err)
+	}
+	return script, out
+}
+
+func waitFile(t *testing.T, path string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(path); err == nil && strings.HasSuffix(string(raw), "\n") {
+			return strings.TrimSpace(string(raw))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s was not written", path)
+	return ""
+}
+
+func TestExecStarterEnvAppliesToTheDefaultInterpreterOnly(t *testing.T) {
+	t.Setenv("PYTHONDONTWRITEBYTECODE", "")
+	t.Setenv("PYTHONNOUSERSITE", "")
+	env := []string{"PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1"}
+
+	python, out := envProbeScript(t)
+	proc, err := engine.ExecStarter{Python: python, Env: env}.Start(context.Background(), engine.Spec{ModelID: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-proc.Done()
+	if got := waitFile(t, out); got != "bytecode=1 nousersite=1" {
+		t.Fatalf("default interpreter env: %q", got)
+	}
+
+	own, ownOut := envProbeScript(t)
+	proc, err = engine.ExecStarter{Python: python, Env: env}.Start(context.Background(), engine.Spec{ModelID: "m", Python: own})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-proc.Done()
+	if got := waitFile(t, ownOut); got != "bytecode= nousersite=" {
+		t.Fatalf("a model's own interpreter must not get the bundled env: %q", got)
+	}
+
+	plain, plainOut := envProbeScript(t)
+	proc, err = engine.ExecStarter{Python: plain}.Start(context.Background(), engine.Spec{ModelID: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-proc.Done()
+	if got := waitFile(t, plainOut); got != "bytecode= nousersite=" {
+		t.Fatalf("a user interpreter must not get the bundled env: %q", got)
+	}
+}
+
+func TestExecStarterWithoutInterpreterSaysSo(t *testing.T) {
+	_, err := engine.ExecStarter{}.Start(context.Background(), engine.Spec{ModelID: "m"})
+	if err == nil || !strings.Contains(err.Error(), "no bundled runtime was found next to the binary") {
+		t.Fatalf("got %v", err)
+	}
+}

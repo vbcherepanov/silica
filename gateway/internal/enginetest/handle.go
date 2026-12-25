@@ -245,7 +245,10 @@ func (e *Engine) play(id string, sc Script, cancel <-chan struct{}) {
 func (e *Engine) finish(id string, sc Script, generated int, fin string) {
 	d := wire.Delta{
 		ID: id, Channel: wire.ChannelContent, Fin: fin,
-		Usage:  &wire.Usage{PromptTokens: sc.PromptTokens, CompletionTokens: generated, CachedTokens: sc.CachedTokens},
+		Usage: &wire.Usage{
+			PromptTokens: sc.PromptTokens, CompletionTokens: generated, CachedTokens: sc.CachedTokens,
+			ReasoningTokens: sc.Reasoning.Tokens, ThinkingBudget: sc.Reasoning.Budget, ThinkingBudgetAuto: sc.Reasoning.Auto, ThinkingCut: sc.Reasoning.Cut,
+		},
 		Timing: &wire.Timing{QueueMS: 3, PrefillMS: 40, DecodeMS: 1000},
 	}
 	if fin != wire.FinCancelled {

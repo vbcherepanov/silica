@@ -29,7 +29,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "0.2.1-dev"
+var version = "0.2.2-dev"
 
 const (
 	exitOK       = 0
@@ -118,6 +118,7 @@ func serve(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return exitUsage
 	}
+	selectEnginePython(&cfg, log)
 	if err := runServer(cfg, log); err != nil {
 		var cfgErr *config.FieldError
 		if errors.As(err, &cfgErr) || errors.Is(err, errConfig) {
@@ -131,6 +132,22 @@ func serve(args []string, stderr io.Writer) int {
 }
 
 var errConfig = errors.New("invalid configuration")
+
+// selectEnginePython settles the engine interpreter: the flag, the YAML file and the environment were applied
+// already; the runtime next to the binary is the last resort. It logs the outcome once.
+func selectEnginePython(cfg *config.Config, log *slog.Logger) {
+	exe, err := os.Executable()
+	if err != nil {
+		log.Warn("cannot locate the silica binary, skipping the bundled engine runtime", slog.String("error", err.Error()))
+	} else if _, err := cfg.UseBundledRuntime(exe); err != nil {
+		log.Warn("bundled engine runtime is unusable", slog.String("error", err.Error()))
+	}
+	if cfg.Engine.Python == "" {
+		log.Warn("no engine interpreter: set --engine-python, engine.python or " + config.EnginePythonEnv + "; no bundled runtime was found next to the binary")
+		return
+	}
+	log.Info("engine interpreter", slog.String("python", cfg.Engine.Python), slog.String("source", cfg.Engine.PythonSource))
+}
 
 func detectMemory(cfg config.Config, log *slog.Logger) (sysinfo.Host, int64, error) {
 	host, err := sysinfo.Detect()
@@ -159,9 +176,14 @@ func runServer(cfg config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	var standbyRule engine.StandbyRule
+	if cfg.AutoSizing(host.MemoryTotalBytes) {
+		standbyRule.Physical = host.MemoryTotalBytes
+	}
 	sup := engine.NewSupervisor(engine.Options{
-		Standby: cfg.Engine.Standby, StandbyIdle: cfg.Engine.StandbyIdle, StandbyLogLevel: cfg.LogLevel,
-		Starter: engine.ExecStarter{Python: cfg.Engine.Python, Log: log}, Log: log, LoadTimeout: cfg.Engine.LoadTimeout, Media: store,
+		StandbyRule: standbyRule,
+		Standby:     cfg.Engine.Standby, StandbyIdle: cfg.Engine.StandbyIdle, StandbyLogLevel: cfg.LogLevel,
+		Starter: engine.ExecStarter{Python: cfg.Engine.Python, Env: cfg.Engine.PythonEnv, Log: log}, Log: log, LoadTimeout: cfg.Engine.LoadTimeout, Media: store,
 	})
 	defer sup.Close()
 	transport, err := buildTransport(cfg, log)
@@ -349,6 +371,7 @@ func listModels(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return exitUsage
 	}
+	selectEnginePython(&cfg, slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	if err := printModels(cfg, stdout); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitFailure
@@ -361,7 +384,9 @@ func newProber(cfg config.Config, log *slog.Logger) models.Prober {
 	if cfg.Engine.Python == "" {
 		return nil
 	}
-	return engine.NewProber(cfg.Engine.Python, cfg.Engine.ProbeTimeout, cfg.Engine.ProbeConcurrency, log)
+	p := engine.NewProber(cfg.Engine.Python, cfg.Engine.ProbeTimeout, cfg.Engine.ProbeConcurrency, log)
+	p.Env = cfg.Engine.PythonEnv
+	return p
 }
 
 func printModels(cfg config.Config, w io.Writer) error {
@@ -373,7 +398,7 @@ func printModels(cfg config.Config, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	mgr, err := models.NewManager(models.ConfigFrom(cfg, cfg.MemoryLimit(host.MemoryTotalBytes)), specs, models.Deps{Prober: newProber(cfg, nil)})
+	mgr, err := models.NewManager(models.ConfigFrom(cfg, cfg.MemoryLimit(host.MemoryTotalBytes), host.MemoryTotalBytes), specs, models.Deps{Prober: newProber(cfg, nil)})
 	if err != nil {
 		return err
 	}

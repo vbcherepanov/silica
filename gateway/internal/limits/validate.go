@@ -96,7 +96,9 @@ func validateGlobal(g GlobalOverride, c globalCheck) []FieldError {
 
 // modelCheck is the context a model override is validated in.
 type modelCheck struct {
-	weights     int64
+	// bounds are the smallest KV budget and memory cap of the model and the KV budget that fits under the cap
+	// being validated.
+	bounds      models.CapBounds
 	memoryLimit int64
 	// kvInPatch and capInPatch tell which field a cross-field error belongs to.
 	kvInPatch bool
@@ -104,8 +106,10 @@ type modelCheck struct {
 
 func validateModel(o models.ModelOverride, c modelCheck) []FieldError {
 	var errs []FieldError
-	if o.KVBudget != nil && *o.KVBudget < models.MinKVBudget {
-		errs = append(errs, fieldErr("kv_budget_bytes", "must be at least %d bytes", models.MinKVBudget))
+	// A model whose smallest budget is not known yet (no per-token cost) still needs a budget above 0.
+	minKV := max(c.bounds.MinKV, 1)
+	if o.KVBudget != nil && *o.KVBudget < minKV {
+		errs = append(errs, fieldErr("kv_budget_bytes", "must be at least %d bytes", minKV))
 	}
 	if o.MaxNumSeqs != nil && (*o.MaxNumSeqs < 1 || *o.MaxNumSeqs > MaxNumSeqsCeiling) {
 		errs = append(errs, fieldErr("max_num_seqs", "must be between 1 and %d", MaxNumSeqsCeiling))
@@ -116,14 +120,14 @@ func validateModel(o models.ModelOverride, c modelCheck) []FieldError {
 	if o.MemoryCap == nil {
 		return errs
 	}
-	minimum := models.MinimumBytes(c.weights)
+	minimum := c.bounds.MinimumBytes
 	switch {
 	case *o.MemoryCap < minimum:
 		errs = append(errs, fieldErr("memory_cap_bytes", "%d is below the smallest cap this model can run with (%d bytes)", *o.MemoryCap, minimum))
 	case c.memoryLimit > 0 && *o.MemoryCap > c.memoryLimit:
 		errs = append(errs, fieldErr("memory_cap_bytes", "%d is above the global memory limit of %d bytes", *o.MemoryCap, c.memoryLimit))
-	case o.KVBudget != nil && *o.KVBudget >= models.MinKVBudget:
-		if room := *o.MemoryCap - models.Footprint(c.weights, 0); *o.KVBudget > room {
+	case o.KVBudget != nil && *o.KVBudget >= minKV:
+		if room := c.bounds.KVRoom; *o.KVBudget > room {
 			path := "memory_cap_bytes"
 			if c.kvInPatch {
 				path = "kv_budget_bytes"

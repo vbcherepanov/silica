@@ -222,16 +222,30 @@ func TestExpandHome(t *testing.T) {
 
 func TestSwapLimitDefaultFileAndFlag(t *testing.T) {
 	dir := t.TempDir()
-	if got := Default().Memory.SwapLimit; got != Size(gib) {
+	if got := Default().Memory.SwapLimit; got != SizeAuto {
 		t.Fatalf("default swap limit = %d", got)
 	}
 	cfg, err := resolve(t)
-	if err != nil || cfg.Memory.SwapLimit != Size(gib) {
-		t.Fatalf("default via flags: %d %v", cfg.Memory.SwapLimit, err)
+	if err != nil || cfg.Memory.SwapLimit != SizeAuto || cfg.Memory.Sizing != SizingAuto {
+		t.Fatalf("default via flags: %d %q %v", cfg.Memory.SwapLimit, cfg.Memory.Sizing, err)
+	}
+	// Not set, the limit follows the machine: physical memory / 64. Fixed sizing, or a machine of unknown
+	// size, keeps the fixed default.
+	for physical, want := range map[int64]int64{64 * gib: gib, 8 * gib: 128 * mib, 0: int64(DefaultSwapLimit)} {
+		if got := cfg.SwapLimitBytes(physical); got != want {
+			t.Errorf("derived swap limit for %d bytes = %d, want %d", physical, got, want)
+		}
+	}
+	fixed, err := resolve(t, "--sizing", "fixed")
+	if err != nil || fixed.Memory.Sizing != SizingFixed || fixed.SwapLimitBytes(8*gib) != int64(DefaultSwapLimit) || fixed.AutoSizing(8*gib) {
+		t.Fatalf("fixed sizing: %+v %v", fixed.Memory, err)
+	}
+	if again, err := resolve(t, "--swap-limit", "auto"); err != nil || again.Memory.SwapLimit != SizeAuto {
+		t.Fatalf("auto on the command line: %d %v", again.Memory.SwapLimit, err)
 	}
 	p := writeFile(t, dir, "c.yaml", "memory: {swap_limit: 2GiB}\nswap: {min_resident: 5s}\n")
 	cfg, err = resolve(t, "--config", p)
-	if err != nil || cfg.Memory.SwapLimit != 2*gib || cfg.Swap.MinResident != 5*time.Second {
+	if err != nil || cfg.Memory.SwapLimit != 2*gib || cfg.SwapLimitBytes(8*gib) != 2*gib || cfg.Swap.MinResident != 5*time.Second {
 		t.Fatalf("file value: %+v %v", cfg, err)
 	}
 	cfg, err = resolve(t, "--config", p, "--swap-limit", "512MiB")
@@ -239,14 +253,54 @@ func TestSwapLimitDefaultFileAndFlag(t *testing.T) {
 		t.Fatalf("flag must override file: %d %v", cfg.Memory.SwapLimit, err)
 	}
 	cfg, err = resolve(t, "--config", p, "--swap-limit", "0")
-	if err != nil || cfg.Memory.SwapLimit != 0 {
+	if err != nil || cfg.Memory.SwapLimit != 0 || cfg.SwapLimitBytes(64*gib) != 0 {
 		t.Fatalf("0 must disable: %d %v", cfg.Memory.SwapLimit, err)
+	}
+}
+
+func TestSizingSettingFileFlagAndValidation(t *testing.T) {
+	p := writeFile(t, t.TempDir(), "c.yaml", "memory: {sizing: fixed, swap_limit: auto}\nhub: {min_free: auto}\n")
+	cfg, err := resolve(t, "--config", p)
+	if err != nil || cfg.Memory.Sizing != SizingFixed || cfg.Memory.SwapLimit != SizeAuto || cfg.Hub.MinFree != SizeAuto {
+		t.Fatalf("file value: %+v %v", cfg.Memory, err)
+	}
+	if cfg, err = resolve(t, "--config", p, "--sizing", "auto"); err != nil || !cfg.AutoSizing(8*gib) || cfg.AutoSizing(0) {
+		t.Fatalf("flag must override the file: %+v %v", cfg.Memory, err)
+	}
+	bad := Default()
+	bad.Memory.Sizing = "elastic"
+	var fe *FieldError
+	if err := bad.Validate(); !errors.As(err, &fe) || fe.Field != "memory.sizing" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestHubMinFreeFollowsTheVolume(t *testing.T) {
+	cfg := Default()
+	// 1% of the volume under automatic sizing; the fixed default when the volume is unknown or sizing is fixed.
+	for total, want := range map[int64]int64{500 * gib: 5 * gib, 64 * gib: 64 * gib / 100, 0: DefaultHubMinFree} {
+		if got := cfg.HubMinFreeBytes(total); got != want {
+			t.Errorf("min free of a %d byte volume = %d, want %d", total, got, want)
+		}
+	}
+	cfg.Memory.Sizing = SizingFixed
+	if got := cfg.HubMinFreeBytes(500 * gib); got != DefaultHubMinFree {
+		t.Fatalf("fixed sizing = %d", got)
+	}
+	cfg.Memory.Sizing, cfg.Hub.MinFree = SizingAuto, 3*gib
+	if got := cfg.HubMinFreeBytes(500 * gib); got != 3*gib {
+		t.Fatalf("an explicit size must win, got %d", got)
+	}
+	cfg.Hub.MinFree = -2
+	var fe *FieldError
+	if err := cfg.Validate(); !errors.As(err, &fe) || fe.Field != "hub.min_free" {
+		t.Fatalf("got %v", err)
 	}
 }
 
 func TestSwapLimitRejectsNegative(t *testing.T) {
 	cfg := Default()
-	cfg.Memory.SwapLimit = -1
+	cfg.Memory.SwapLimit = -2
 	var fe *FieldError
 	if err := cfg.Validate(); !errors.As(err, &fe) || fe.Field != "memory.swap_limit" {
 		t.Fatalf("got %v", err)
@@ -454,7 +508,7 @@ func TestStateDirFollowsTheAdminSocket(t *testing.T) {
 func TestHubURLFlagEnvAndValidation(t *testing.T) {
 	t.Setenv(HubURLEnv, "")
 	cfg, err := resolve(t, t.TempDir())
-	if err != nil || cfg.Hub.URL != DefaultHubURL || cfg.Hub.MaxDownloads != DefaultHubMaxDownloads || cfg.Hub.MinFree != DefaultHubMinFree {
+	if err != nil || cfg.Hub.URL != DefaultHubURL || cfg.Hub.MaxDownloads != DefaultHubMaxDownloads || cfg.Hub.MinFree != SizeAuto {
 		t.Fatalf("defaults: %+v %v", cfg.Hub, err)
 	}
 	t.Setenv(HubURLEnv, "http://127.0.0.1:9999/")

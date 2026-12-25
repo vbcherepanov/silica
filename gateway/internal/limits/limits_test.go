@@ -69,7 +69,7 @@ func TestValidateGlobal(t *testing.T) {
 func TestValidateModel(t *testing.T) {
 	w := int64(1 << 30)
 	minimum := models.MinimumBytes(w)
-	c := modelCheck{weights: w, memoryLimit: 10 << 30}
+	c := modelCheck{bounds: models.CapBounds{MinKV: models.MinKVBudget, MinimumBytes: minimum, KVRoom: minimum - models.Footprint(w, 0)}, memoryLimit: 10 << 30}
 	if errs := validateModel(models.ModelOverride{MemoryCap: ptr(minimum), MaxNumSeqs: ptr(1), MaxModelLen: ptr(MaxModelLenCeiling)}, c); len(errs) != 0 {
 		t.Fatalf("%v", errs)
 	}

@@ -129,3 +129,40 @@ func TestProberUsesTheInterpreterOfTheContext(t *testing.T) {
 		t.Fatalf("a context interpreter works without a default one: %v", err)
 	}
 }
+
+func TestProberEnvAppliesToItsOwnInterpreterOnly(t *testing.T) {
+	t.Setenv("PYTHONDONTWRITEBYTECODE", "")
+	t.Setenv("PYTHONNOUSERSITE", "")
+	envProbe := `echo "$PYTHONDONTWRITEBYTECODE$PYTHONNOUSERSITE" >> ` + "%s" + "\n" + goodProbe
+	run := func(withEnv bool, ctxPython string) string {
+		dir := t.TempDir()
+		seen := filepath.Join(dir, "seen")
+		python, _ := probeScript(t, strings.Replace(envProbe, "%s", seen, 1))
+		p := engine.NewProber(python, 5*time.Second, 1, nil)
+		if withEnv {
+			p.Env = []string{"PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1"}
+		}
+		ctx := context.Background()
+		if ctxPython == "own" {
+			own, _ := probeScript(t, strings.Replace(envProbe, "%s", seen, 1))
+			ctx = engine.WithPython(ctx, own)
+		}
+		if _, err := p.Probe(ctx, probeModelDir(t), ""); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(seen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	if got := run(true, ""); got != "11" {
+		t.Fatalf("bundled prober: %q", got)
+	}
+	if got := run(false, ""); got != "" {
+		t.Fatalf("user interpreter: %q", got)
+	}
+	if got := run(true, "own"); got != "" {
+		t.Fatalf("per-model interpreter: %q", got)
+	}
+}

@@ -26,6 +26,8 @@ const (
 	defaultCachedTokens  = 3
 	defaultStatsInterval = time.Hour
 	acceptTimeout        = 30 * time.Second
+	// fakeEngineVersion is the engine_version of the standby and ready frames.
+	fakeEngineVersion = "fake"
 )
 
 // Step is one scripted engine iteration for a sequence.
@@ -37,6 +39,14 @@ type Step struct {
 	Logprobs []wire.TokenLogprob
 }
 
+// Reasoning scripts the reasoning part of a sequence's final usage.
+type Reasoning struct {
+	Tokens int
+	Budget *int
+	Auto   bool
+	Cut    bool
+}
+
 // Script scripts one sequence.
 type Script struct {
 	Reject *wire.ErrorEvent
@@ -45,10 +55,13 @@ type Script struct {
 	AcceptDelay  time.Duration
 	PromptTokens int
 	CachedTokens int
-	Steps        []Step
-	Fin          string
-	ToolCalls    []wire.ToolCall
-	Err          *wire.DeltaError
+	// Reasoning is what the final usage says about the reasoning: its tokens, the budget in force (nil: none),
+	// whether the engine derived that budget and whether the budget ended the reasoning.
+	Reasoning Reasoning
+	Steps     []Step
+	Fin       string
+	ToolCalls []wire.ToolCall
+	Err       *wire.DeltaError
 	// Hang keeps the sequence running after its steps until cancelled or shut down.
 	Hang bool
 	// CrashAfter kills the engine before step index CrashAfter is sent (requires Crash).
@@ -74,7 +87,14 @@ type Behavior struct {
 	// IgnoreShutdown makes the engine ignore shutdown and SIGTERM (only SIGKILL works).
 	IgnoreShutdown bool
 	// IgnoreKill makes SIGKILL have no effect: the process stays "running" until Crash is called.
-	IgnoreKill    bool
+	IgnoreKill bool
+	// GrantKV, when above 0, is the KV budget ready reports instead of the one the engine was asked for.
+	GrantKV int64
+	// Memory, when set, is the memory object of ready.
+	Memory *wire.MemoryReport
+	// EngineVersion and MLXVersion are the versions ready reports; empty reports "fake" and none.
+	EngineVersion string
+	MLXVersion    string
 	ModelInfo     wire.ModelInfo
 	StatsInterval time.Duration
 	Stats         func() wire.Stats
@@ -97,7 +117,16 @@ type Fake struct {
 	behaviors func(engine.Spec) Behavior
 	engines   []*Engine
 	starts    map[string]int
+	// standbyFootprint is the footprint_bytes of the standby frame; 0 leaves the field out, like an older engine.
+	standbyFootprint atomic.Int64
+	standbys         atomic.Int64
 }
+
+// SetStandbyFootprint makes standby engines report this footprint in their standby frame.
+func (f *Fake) SetStandbyFootprint(bytes int64) { f.standbyFootprint.Store(bytes) }
+
+// StandbyStarts is the number of standby processes started so far.
+func (f *Fake) StandbyStarts() int { return int(f.standbys.Load()) }
 
 // New builds a Fake; behaviors chooses the behaviour per launched spec (nil = defaults).
 func New(behaviors func(engine.Spec) Behavior) *Fake {
@@ -120,7 +149,9 @@ func (f *Fake) Start(_ context.Context, spec engine.Spec) (engine.Process, error
 	}
 	f.mu.Lock()
 	f.engines = append(f.engines, e)
-	if !spec.Standby {
+	if spec.Standby {
+		f.standbys.Add(1)
+	} else {
 		f.starts[spec.ModelID]++
 	}
 	f.mu.Unlock()
@@ -376,10 +407,11 @@ func (e *Engine) awaitLoad(ln net.Listener) net.Conn {
 	e.conn = conn
 	e.mu.Unlock()
 	e.send(struct {
-		Ev            string `json:"ev"`
-		Protocol      int    `json:"protocol"`
-		EngineVersion string `json:"engine_version"`
-	}{wire.EvStandby, wire.ProtocolVersion, "fake"})
+		Ev             string `json:"ev"`
+		Protocol       int    `json:"protocol"`
+		EngineVersion  string `json:"engine_version"`
+		FootprintBytes int64  `json:"footprint_bytes,omitempty"`
+	}{wire.EvStandby, wire.ProtocolVersion, fakeEngineVersion, e.fake.standbyFootprint.Load()})
 	for {
 		switch e.loadFrom(conn) {
 		case loadTaken:
@@ -436,10 +468,53 @@ func (e *Engine) loadFrom(conn net.Conn) loadOutcome {
 	text("vision_dtype", &spec.VisionDtype)
 	text("moe_rescale", &spec.MoeRescale)
 	text("draft", &spec.Draft)
+	text("sizing", &spec.Sizing)
+	text("offload", &spec.Offload)
 	if raw, ok := load["draft_seeded"]; ok {
 		var seeded bool
 		if json.Unmarshal(raw, &seeded) == nil {
 			spec.DraftSeeded = &seeded
+		}
+	}
+	flag := func(key string, dst **bool) {
+		if raw, ok := load[key]; ok {
+			var on bool
+			if json.Unmarshal(raw, &on) == nil {
+				*dst = &on
+			}
+		}
+	}
+	flag("fast_path", &spec.FastPath)
+	text("mtp_sampling", &spec.Vision.MtpSampling)
+	text("mtp_draft_vocab", &spec.Vision.MtpDraftVocab)
+	flag("mtp_wide_verify", &spec.Vision.MtpWideVerify)
+	flag("qsa_prealloc_index", &spec.Vision.QsaPreallocIndex)
+	flag("mtp_head_prefill", &spec.Vision.MtpHeadPrefill)
+	flag("mtp_cost_recovery", &spec.Vision.MtpCostRecovery)
+	flag("mtp_seeded", &spec.Vision.MtpSeeded)
+	flag("vision_prefill_plain", &spec.Vision.VisionPrefillPlain)
+	flag("ngram_readahead", &spec.Vision.NgramReadahead)
+	flag("ngram_resident_scales", &spec.Vision.NgramResidentScales)
+	if raw, ok := load["vision_prefill_rows"]; ok && json.Unmarshal(raw, &spec.Vision.VisionPrefillRows) != nil {
+		spec.Vision.VisionPrefillRows = 0
+	}
+	if raw, ok := load["vision_prefill_tokens"]; ok {
+		var n int
+		if json.Unmarshal(raw, &n) == nil {
+			spec.Vision.VisionPrefillTokens = wire.TokenStep(n)
+		}
+	}
+	if raw, ok := load["vision_checkpoint_tokens"]; ok {
+		var n int
+		if json.Unmarshal(raw, &n) == nil {
+			step := wire.TokenStep(n)
+			spec.Vision.VisionCheckpointTokens = &step
+		}
+	}
+	if raw, ok := load["thinking_budget"]; ok {
+		var budget wire.ThinkingBudget
+		if json.Unmarshal(raw, &budget) == nil {
+			spec.ThinkingBudget = &budget
 		}
 	}
 	if raw, ok := load["moe_active_experts"]; ok && json.Unmarshal(raw, &spec.MoeActiveExperts) != nil {
@@ -453,6 +528,9 @@ func (e *Engine) loadFrom(conn net.Conn) loadOutcome {
 	num("memory_limit_bytes", &spec.MemoryLimitBytes)
 	num("swap_limit_bytes", &spec.SwapLimitBytes)
 	num("kv_budget_bytes", &spec.KVBudgetBytes)
+	num("working_reserve_bytes", &spec.WorkingReserveBytes)
+	num("activation_bytes_per_token", &spec.ActivationBytesPerToken)
+	num("offload_cache_bytes", &spec.OffloadCacheBytes)
 	ceiling := spec.HardLimitBytes
 	num("hard_limit_bytes", &spec.HardLimitBytes)
 	if spec.HardLimitBytes > ceiling {
@@ -498,10 +576,11 @@ func (e *Engine) readyEvent() wire.Ready {
 	}
 	info.HasChatTemplate, info.HasThinking, info.HasToolCalling = true, true, true
 	return wire.Ready{
-		Protocol: wire.ProtocolVersion, EngineVersion: "fake", Model: info,
+		Protocol: wire.ProtocolVersion, EngineVersion: cmp.Or(e.b.EngineVersion, fakeEngineVersion), MLXVersion: e.b.MLXVersion, Model: info,
 		Limits: wire.Limits{
-			MemoryLimitBytes: e.Spec.MemoryLimitBytes, HardLimitBytes: e.Spec.HardLimitBytes, KernelCeilingBytes: cmp.Or(e.ceiling, e.Spec.HardLimitBytes), SwapLimitBytes: e.Spec.SwapLimitBytes, KVBudgetBytes: e.Spec.KVBudgetBytes, MaxNumSeqs: 32, MaxLanes: 2},
+			MemoryLimitBytes: e.Spec.MemoryLimitBytes, HardLimitBytes: e.Spec.HardLimitBytes, KernelCeilingBytes: cmp.Or(e.ceiling, e.Spec.HardLimitBytes), SwapLimitBytes: e.Spec.SwapLimitBytes, KVBudgetBytes: cmp.Or(e.b.GrantKV, e.Spec.KVBudgetBytes), MaxNumSeqs: 32, MaxLanes: 2},
 		LoadMS: float64(e.b.LoadDelay.Milliseconds()),
+		Memory: e.b.Memory,
 	}
 }
 
