@@ -26,7 +26,7 @@ from silica_engine.config import DEFAULT_PRIORITY_AGING_S
 from silica_engine.early_cancel import EarlyCancels
 from silica_engine.errors import InvalidRequest, Overloaded, RequestRejected
 from silica_engine.keepwarm import KeepWarm
-from silica_engine.memory import MemoryGovernor, Peaks, Pressure, Reading, SwapPolicy, SwapWatch
+from silica_engine.memory import MemoryGovernor, Peaks, Pressure, Reading, SwapWatch
 from silica_engine.modalities.base import (
     ContinuousHandler,
     Counters,
@@ -213,7 +213,6 @@ class ModalityRuntime:
         self._governor = governor
         self._parent_pid = parent_pid
         self._swap_watch = swap_watch or SwapWatch()
-        self._swap_policy = SwapPolicy()
         self._queue = JobQueue(aging_s=priority_aging_s)
         self._counters = Counters()
         self._stopped = threading.Event()
@@ -300,14 +299,16 @@ class ModalityRuntime:
         if self.busy or self.queued > 0:
             return False
         mx.clear_cache()
-        if governor.must_shed(governor.read(lanes_bytes=0, prefix_ram_bytes=0)) and (
-            self._offload is None
-            or self._offload.shed() <= 0
-            or governor.must_shed(governor.read(lanes_bytes=0, prefix_ram_bytes=0))
+        if self._must_shed(governor) and (
+            self._offload is None or self._offload.shed() <= 0 or self._must_shed(governor)
         ):
             return False
         self._admitting.set()
         return True
+
+    def _must_shed(self, governor: MemoryGovernor) -> bool:
+        reading = self._read_memory()
+        return reading is not None and governor.must_shed(reading)
 
     def cancel(self, job_id: str) -> None:
         waiting = self._queue.remove(job_id)
@@ -610,8 +611,9 @@ class ModalityRuntime:
     def _read_memory(self) -> Reading | None:
         if self._governor is None:
             return None
+        has_work = self.busy or self.queued > 0
         with self._read_lock:
-            return self._governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+            return self._governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=has_work)
 
     @property
     def peaks(self) -> Peaks:
@@ -648,12 +650,18 @@ class ModalityRuntime:
             self._regrow_offload(reading)
         else:
             self._admitting.clear()
-        if self._swap_watch.expired(self._swap_over(governor, reading), now):
+        if self._swap_watch.expired(governor.over_swap(reading), now):
             limit = governor.ceilings.swap_limit_bytes
-            self._log.error("swap_limit_exceeded", swapped=reading.swapped_bytes, limit=limit)
+            self._log.error(
+                "swap_limit_exceeded",
+                swapped=reading.swapped_bytes,
+                system_swapped=reading.system_swapped_bytes,
+                limit=limit,
+            )
             self._fail(
-                f"swap limit exceeded: system swap grew by {reading.swapped_bytes} bytes since "
-                f"the engine started (limit {limit})"
+                f"swap limit exceeded: {reading.swapped_bytes} bytes of swap growth count "
+                f"against this engine (system swap grew by {reading.system_swapped_bytes}) "
+                f"while it had work (limit {limit})"
             )
 
     def _regrow_offload(self, reading: Reading) -> None:
@@ -664,13 +672,6 @@ class ModalityRuntime:
             return
         if reading.pressure < Pressure.WARNING:
             store.regrow()
-
-    def _swap_over(self, governor: MemoryGovernor, reading: Reading) -> bool:
-        return self._swap_policy.over(
-            reading,
-            limit_bytes=governor.ceilings.swap_limit_bytes,
-            has_work=self.busy or self.queued > 0,
-        )
 
     def _stats(self, reading: Reading | None) -> Stats:
         c = self._counters

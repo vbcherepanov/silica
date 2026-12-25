@@ -306,16 +306,16 @@ def test_peaks_follow_a_scripted_footprint() -> None:
     hard = 19 * GIB
     footprints = [BASELINE + 100 * MIB, BASELINE + 900 * MIB, BASELINE + 300 * MIB]
     governor = _governor(_wide_plan(hard), hard=hard, process=ScriptedProcess(footprints))
-    governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+    governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
     window = governor.open_window()
-    governor.read(lanes_bytes=400 * MIB, prefix_ram_bytes=100 * MIB)
-    governor.read(lanes_bytes=200 * MIB, prefix_ram_bytes=0)
+    governor.read(lanes_bytes=400 * MIB, prefix_ram_bytes=100 * MIB, has_work=True)
+    governor.read(lanes_bytes=200 * MIB, prefix_ram_bytes=0, has_work=True)
     peaks = governor.close_window(window)
     assert peaks.footprint_bytes == BASELINE + 900 * MIB
     assert peaks.working_bytes == 400 * MIB
     assert peaks.kv_bytes == 500 * MIB
     assert governor.peaks.working_bytes == 400 * MIB
-    governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+    governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
     assert peaks.footprint_bytes == BASELINE + 900 * MIB
 
 
@@ -323,9 +323,9 @@ def test_a_window_only_sees_what_happened_while_it_was_open() -> None:
     hard = 19 * GIB
     footprints = [BASELINE + 2 * GIB, BASELINE + 50 * MIB]
     governor = _governor(_wide_plan(hard), hard=hard, process=ScriptedProcess(footprints))
-    governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+    governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
     window = governor.open_window()
-    governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+    governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
     assert governor.close_window(window).working_bytes == 50 * MIB
     assert governor.peaks.working_bytes == 2 * GIB
 

@@ -11,9 +11,10 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import enum
+import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 import mlx.core as mx
@@ -268,7 +269,10 @@ class Reading:
     active_bytes: int
     pressure: Pressure
     footprint_bytes: int = 0
+    # Swap growth that counts against this engine (`SwapPolicy.net`); every limit judges this.
     swapped_bytes: int = 0
+    # Growth of the whole machine's swap since the engine started, for stats and logs only.
+    system_swapped_bytes: int = 0
 
     @property
     def kv_used_bytes(self) -> int:
@@ -382,6 +386,9 @@ class MemoryGovernor:
         self._ceilings = ceilings if ceilings is not None else Ceilings()
         self._process = process
         self._swap = Sampled(swap.read, swap_sample_interval_s, clock) if swap is not None else None
+        # Readings come from the monitor and the worker threads; the baseline moves with each.
+        self._swap_lock = threading.Lock()
+        self._swap_policy = SwapPolicy(self.idle_slack_bytes)
         self.kv_bytes_per_token = max(kv_bytes_per_token, 1)
         self.state_bytes_per_seq = max(state_bytes_per_seq, 0)
         self._costs = costs if costs is not None else ProcessCosts()
@@ -590,8 +597,13 @@ class MemoryGovernor:
             )
         return fitted
 
-    def read(self, *, lanes_bytes: int, prefix_ram_bytes: int) -> Reading:
+    def read(self, *, lanes_bytes: int, prefix_ram_bytes: int, has_work: bool) -> Reading:
+        """One reading of the process. `has_work`: the engine runs or holds requests, so swap
+        growth may be its own; without it, swap of other programs is not counted."""
         reading = self._read(lanes_bytes=lanes_bytes, prefix_ram_bytes=prefix_ram_bytes)
+        with self._swap_lock:
+            net = self._swap_policy.net(reading, has_work=has_work)
+        reading = replace(reading, swapped_bytes=net, system_swapped_bytes=reading.swapped_bytes)
         baseline = self._costs.baseline_bytes
         self._peaks.note(reading, baseline)
         for window in self._windows:
@@ -678,27 +690,36 @@ class SwapPolicy:
     Swap is measured for the whole machine, so it moves with every other program. An engine
     with nothing to do and an unchanged footprint cannot be the cause: its baseline follows
     the reading and nothing is enforced. Once it has work, or its footprint grew, swap above
-    that baseline counts.
+    that baseline counts, but never more than the footprint grew since the same baseline: an
+    engine cannot push out more memory than it took.
     """
 
     def __init__(self, slack_bytes: int = IDLE_FOOTPRINT_SLACK_BYTES) -> None:
         self._slack_bytes = slack_bytes
         self._floor = 0
-        self._idle_footprint: int | None = None
+        # Footprint recorded with the baseline: the last idle reading, or the very first one
+        # when the engine starts under work, so that everything it allocates afterwards counts.
+        self._base_footprint: int | None = None
 
     def net(self, reading: Reading, *, has_work: bool) -> int:
         """The swap growth that counts against this engine: zero while it is idle and its
-        footprint is unchanged (the baseline then follows the reading), else the growth above
-        that baseline. Call once per reading, since an idle call moves the baseline."""
-        grown = (
-            self._idle_footprint is not None
-            and reading.footprint_bytes > self._idle_footprint + self._slack_bytes
-        )
+        footprint is unchanged or smaller (the baseline then follows the reading), else the
+        growth above that baseline, capped by the footprint growth above its baseline. A
+        footprint that falls under work lowers its baseline, so memory the engine regrows
+        afterwards counts. Call once per reading, since an idle call moves the baseline."""
+        footprint = reading.footprint_bytes
+        if self._base_footprint is None:
+            self._base_footprint = footprint
+        grown = footprint > self._base_footprint + self._slack_bytes
         if not (has_work or grown):
             self._floor = reading.swapped_bytes
-            self._idle_footprint = reading.footprint_bytes
+            self._base_footprint = footprint
             return 0
-        return max(reading.swapped_bytes - self._floor, 0)
+        self._base_footprint = min(self._base_footprint, footprint)
+        swapped = max(reading.swapped_bytes - self._floor, 0)
+        if footprint <= 0:
+            return swapped
+        return min(swapped, footprint - self._base_footprint)
 
     def over(self, reading: Reading, *, limit_bytes: int, has_work: bool) -> bool:
         if limit_bytes <= 0:

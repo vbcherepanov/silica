@@ -21,6 +21,8 @@ from silica_engine.memory import (
     Ceilings,
     MemoryGovernor,
     MemoryPlan,
+    Peaks,
+    PeakWindow,
     Pressure,
     Reading,
     Verdict,
@@ -56,6 +58,12 @@ class RoomGovernor:
 
     def read(self, **_: Any) -> Any:
         return None
+
+    def open_window(self) -> PeakWindow:
+        return PeakWindow()
+
+    def close_window(self, window: PeakWindow) -> Peaks:
+        return window.peaks
 
     def extract_room_bytes(self, _reading: Any, _projected: Any, pass_bytes: int = 0) -> int:
         self.passes.append(pass_bytes)
@@ -226,7 +234,17 @@ class _Pressure:
         return Pressure.NORMAL
 
 
-def _swap_governor(swap: _Swap) -> MemoryGovernor:
+class _Process:
+    """The engine's own footprint, as the governor reads it."""
+
+    def __init__(self, footprint: int) -> None:
+        self.footprint = footprint
+
+    def footprint_bytes(self) -> int:
+        return self.footprint
+
+
+def _swap_governor(swap: _Swap, process: _Process | None = None) -> MemoryGovernor:
     plan = MemoryPlan(
         memory_limit_bytes=100_000_000,
         model_bytes=1,
@@ -240,6 +258,7 @@ def _swap_governor(swap: _Swap) -> MemoryGovernor:
         _Pressure(),  # type: ignore[arg-type]
         1000,
         ceilings=Ceilings(swap_limit_bytes=SWAP_LIMIT),
+        process=process,  # type: ignore[arg-type]
         swap=swap,  # type: ignore[arg-type]
         swap_sample_interval_s=0.0,
     )
@@ -297,6 +316,23 @@ def test_swap_growth_while_busy_blocks_admission_and_the_cache_as_before(
     assert reading.swapped_bytes == SWAP_LIMIT + 1
     assert not scheduler._governor.admission_allowed(reading)
     assert scheduler._governor.cache_target_bytes(reading) == 0
+
+
+def test_a_busy_engine_is_charged_only_for_the_swap_its_own_growth_could_cause(
+    build: Callable[..., tuple[Scheduler, Recorder]], swap: _Swap
+) -> None:
+    process = _Process(10_000)
+    scheduler, _ = build(_swap_governor(swap, process))
+    scheduler._swap_watch._grace_s = 0.0
+    _balance(scheduler)
+    scheduler._running["x"] = object()  # type: ignore[assignment]
+    swap.growth = 50 * SWAP_LIMIT
+    reading = _balance(scheduler)
+    assert (reading.swapped_bytes, reading.system_swapped_bytes) == (0, 50 * SWAP_LIMIT)
+    assert scheduler._governor.admission_allowed(reading)
+    process.footprint += SWAP_LIMIT + 1
+    with pytest.raises(FatalEngineError, match=f"{SWAP_LIMIT + 1} bytes of swap growth count"):
+        _balance(scheduler)
 
 
 def test_shedding_for_swap_is_logged_when_it_starts_and_stops_only(
@@ -443,7 +479,7 @@ class FailingGenerator(FakeGenerator):
 def test_a_failure_while_starting_a_request_fails_only_that_request(
     build: Callable[..., tuple[Scheduler, Recorder]],
 ) -> None:
-    scheduler, emitted = build()
+    scheduler, emitted = build(_swap_governor(_Swap()))
     cache: Any = type("C", (), {"lookup": staticmethod(lambda tokens: None)})()
     scheduler._cache = cache
     scheduler.submit(submission("bad"))

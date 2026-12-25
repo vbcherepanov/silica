@@ -19,7 +19,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import mlx.core as mx
@@ -49,7 +49,6 @@ from silica_engine.memory import (
     PeakWindow,
     Pressure,
     Reading,
-    SwapPolicy,
     SwapWatch,
     Verdict,
 )
@@ -284,7 +283,7 @@ class Scheduler:
         self._governor = governor
         self._cache = cache
         self._checkpoints = _needs_checkpoints(model)
-        self._offload = offload_blocks.store_of(model)
+        self._offload = offload_blocks.store_of(model) if model is not None else None
         self._samplers = samplers
         self._guides = guides
         self._emit = emit
@@ -313,7 +312,6 @@ class Scheduler:
         self._extract_room = 0
         self._last_stats = 0.0
         self._swap_watch = SwapWatch()
-        self._swap_policy = SwapPolicy(governor.idle_slack_bytes)
         self._swap_shedding = False
         self._counters = _Counters()
         self._draft_stats = DraftStats()
@@ -507,10 +505,8 @@ class Scheduler:
         )
 
     def _balance_memory(self) -> Reading:
-        reading = self._governor.read(
-            lanes_bytes=self._lanes_bytes(), prefix_ram_bytes=self._cache.ram_bytes
-        )
-        reading = self._net_of_foreign_swap(reading)
+        reading = self._read_memory()
+        self._note_swap_shedding(reading)
         self._cache.set_ram_cap(self._governor.cache_target_bytes(reading))
         if reading.pressure >= Pressure.CRITICAL or self._governor.must_shed(reading):
             if self._offload is not None:
@@ -532,20 +528,22 @@ class Scheduler:
             self._preempt_one()
         return reading
 
-    def _net_of_foreign_swap(self, reading: Reading) -> Reading:
-        """The reading with swap counted as the policy counts it, so that shedding and the fatal
-        limit agree: another program's swap growth does not hold an idle engine back."""
-        net = self._swap_policy.net(reading, has_work=bool(self._running or self._waiting))
-        reading = replace(reading, swapped_bytes=net)
+    def _read_memory(self) -> Reading:
+        return self._governor.read(
+            lanes_bytes=self._lanes_bytes(),
+            prefix_ram_bytes=self._cache.ram_bytes,
+            has_work=bool(self._running or self._waiting),
+        )
+
+    def _note_swap_shedding(self, reading: Reading) -> None:
         shedding = self._governor.over_swap(reading)
         if shedding != self._swap_shedding:
             self._swap_shedding = shedding
             self._log.warning(
                 "swap_shedding_started" if shedding else "swap_shedding_stopped",
-                swapped=net,
+                swapped=reading.swapped_bytes,
                 limit=self._governor.ceilings.swap_limit_bytes,
             )
-        return reading
 
     def _enforce_swap_limit(self, reading: Reading) -> None:
         """Caches are dropped as soon as the limit is crossed; if that does not bring the
@@ -554,10 +552,16 @@ class Scheduler:
         if not self._swap_watch.expired(over, time.monotonic()):
             return
         limit = self._governor.ceilings.swap_limit_bytes
-        self._log.error("swap_limit_exceeded", swapped=reading.swapped_bytes, limit=limit)
+        self._log.error(
+            "swap_limit_exceeded",
+            swapped=reading.swapped_bytes,
+            system_swapped=reading.system_swapped_bytes,
+            limit=limit,
+        )
         raise FatalEngineError(
-            f"swap limit exceeded: system swap grew by {reading.swapped_bytes} bytes since "
-            f"this engine started, the limit is {limit}"
+            f"swap limit exceeded: {reading.swapped_bytes} bytes of swap growth count against "
+            f"this engine (system swap grew by {reading.system_swapped_bytes}) while it had "
+            f"work, the limit is {limit}"
         )
 
     def _preempt_one(self) -> None:
@@ -584,9 +588,7 @@ class Scheduler:
         # The copy of the state is made next to the row it came from, when memory is short: only
         # as much of it as the room allows.
         room = self._governor.extract_room_bytes(
-            self._governor.read(
-                lanes_bytes=self._lanes_bytes(), prefix_ram_bytes=self._cache.ram_bytes
-            ),
+            self._read_memory(),
             self._projected_lanes_bytes(),
         )
         keep = self._governor.entry_bytes(seq.length) <= room
@@ -769,9 +771,7 @@ class Scheduler:
     def _load_room(self) -> int:
         """What the memory leaves for cache hits right now. When the hits do not fit, the request
         waits for sequences to finish: they free the memory."""
-        reading = self._governor.read(
-            lanes_bytes=self._lanes_bytes(), prefix_ram_bytes=self._cache.ram_bytes
-        )
+        reading = self._read_memory()
         return self._governor.load_room_bytes(reading, self._projected_lanes_bytes())
 
     def _free_load_room(self, needed: int) -> bool:
@@ -946,9 +946,7 @@ class Scheduler:
         if not prefilling:
             return
         pass_tokens = self._governor.prefill_pass_tokens(
-            self._governor.read(
-                lanes_bytes=self._lanes_bytes(), prefix_ram_bytes=self._cache.ram_bytes
-            ),
+            self._read_memory(),
             self._projected_lanes_bytes(),
         )
         row_limit = self._config.prefill_batch_size
@@ -1026,9 +1024,7 @@ class Scheduler:
             rows = min(prefilling, generator.prefill_batch_size)
             planned = self._governor.prefill_activation_bytes(rows * generator.prefill_step_size)
         self._extract_room = self._governor.extract_room_bytes(
-            self._governor.read(
-                lanes_bytes=self._lanes_bytes(), prefix_ram_bytes=self._cache.ram_bytes
-            ),
+            self._read_memory(),
             self._projected_lanes_bytes(),
             planned,
         )

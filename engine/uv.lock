@@ -1663,7 +1663,7 @@ wheels = [
 
 [[package]]
 name = "silica-engine"
-version = "0.2.2"
+version = "0.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "llguidance", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },

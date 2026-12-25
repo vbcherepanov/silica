@@ -224,7 +224,7 @@ def test_read_combines_inputs_with_live_pressure(
     governor: MemoryGovernor, pressure: FakePressure
 ) -> None:
     pressure.current = Pressure.WARNING
-    reading = governor.read(lanes_bytes=11, prefix_ram_bytes=22)
+    reading = governor.read(lanes_bytes=11, prefix_ram_bytes=22, has_work=True)
     assert reading.lanes_bytes == 11
     assert reading.prefix_ram_bytes == 22
     assert reading.pressure is Pressure.WARNING
@@ -359,7 +359,10 @@ class FakeSwap:
 
 
 def _capped(
-    pressure: FakePressure, process: FakeProcess | None = None, swap: FakeSwap | None = None
+    pressure: FakePressure,
+    process: FakeProcess | None = None,
+    swap: FakeSwap | None = None,
+    swap_sample_interval_s: float = SWAP_SAMPLE_INTERVAL_S,
 ) -> MemoryGovernor:
     plan = MemoryPlan(LIMIT, 1, BUDGET, CACHE_RAM, 1, False)
     return MemoryGovernor(
@@ -369,6 +372,7 @@ def _capped(
         ceilings=Ceilings(hard_limit_bytes=HARD, swap_limit_bytes=SWAP),
         process=process,  # type: ignore[arg-type]
         swap=swap,  # type: ignore[arg-type]
+        swap_sample_interval_s=swap_sample_interval_s,
     )
 
 
@@ -381,13 +385,14 @@ def test_governor_without_ceilings_never_sheds(governor: MemoryGovernor) -> None
 
 def test_read_reports_what_the_process_is_charged_for(pressure: FakePressure) -> None:
     reading = _capped(pressure, FakeProcess(123), FakeSwap(45)).read(
-        lanes_bytes=1, prefix_ram_bytes=2
+        lanes_bytes=1, prefix_ram_bytes=2, has_work=True
     )
-    assert (reading.footprint_bytes, reading.swapped_bytes) == (123, 45)
+    assert (reading.footprint_bytes, reading.swapped_bytes) == (123, 0)
+    assert reading.system_swapped_bytes == 45
 
 
 def test_read_without_probes_reports_zero(pressure: FakePressure) -> None:
-    reading = _capped(pressure).read(lanes_bytes=1, prefix_ram_bytes=2)
+    reading = _capped(pressure).read(lanes_bytes=1, prefix_ram_bytes=2, has_work=True)
     assert (reading.footprint_bytes, reading.swapped_bytes) == (0, 0)
 
 
@@ -488,11 +493,11 @@ def test_governor_polls_swap_on_the_timer_not_per_reading(pressure: FakePressure
         clock=clock,
     )
     for _ in range(50):
-        governor.read(lanes_bytes=1, prefix_ram_bytes=2)
+        governor.read(lanes_bytes=1, prefix_ram_bytes=2, has_work=True)
     assert swap.calls == 1
     swap.growth = SWAP + 1
     clock.now = SWAP_SAMPLE_INTERVAL_S
-    reading = governor.read(lanes_bytes=1, prefix_ram_bytes=2)
+    reading = governor.read(lanes_bytes=1, prefix_ram_bytes=2, has_work=True)
     assert swap.calls == 2
     assert governor.over_swap(reading) is True
 
@@ -646,3 +651,76 @@ def test_an_idle_engine_whose_own_footprint_grew_is_held_to_the_limit() -> None:
 
 def test_a_zero_limit_disables_the_swap_check() -> None:
     assert not SwapPolicy().over(_reading(swapped=10**12), limit_bytes=0, has_work=True)
+
+
+def test_a_reading_carries_the_net_swap_and_keeps_the_system_figure(
+    pressure: FakePressure,
+) -> None:
+    governor = _capped(pressure, FakeProcess(123), FakeSwap(45))
+    idle = governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=False)
+    assert (idle.swapped_bytes, idle.system_swapped_bytes) == (0, 45)
+    busy = governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
+    assert (busy.swapped_bytes, busy.system_swapped_bytes) == (0, 45)
+
+
+def test_swap_counted_stays_within_the_own_footprint_growth_while_it_is_flat() -> None:
+    policy = SwapPolicy()
+    policy.net(_reading(footprint=4 * GIB, swapped=0), has_work=False)
+    flat = _reading(footprint=4 * GIB, swapped=50 * GIB)
+    assert policy.net(flat, has_work=True) == 0
+    assert not policy.over(flat, limit_bytes=GIB, has_work=True)
+
+
+def test_swap_is_charged_in_full_when_the_engine_grew_as_much_as_the_swap() -> None:
+    policy = SwapPolicy()
+    policy.net(_reading(footprint=4 * GIB, swapped=0), has_work=False)
+    grown = _reading(footprint=4 * GIB + 3 * GIB, swapped=2 * GIB)
+    assert policy.over(grown, limit_bytes=GIB, has_work=True)
+    assert policy.net(grown, has_work=True) == 2 * GIB
+
+
+def test_swap_counted_equals_the_own_growth_when_that_is_below_the_system_growth() -> None:
+    policy = SwapPolicy()
+    policy.net(_reading(footprint=4 * GIB, swapped=0), has_work=False)
+    reading = _reading(footprint=4 * GIB + GIB // 4, swapped=9 * GIB)
+    assert policy.net(reading, has_work=True) == GIB // 4
+
+
+def test_a_first_reading_under_work_is_the_footprint_baseline() -> None:
+    policy = SwapPolicy()
+    assert policy.net(_reading(footprint=8 * GIB, swapped=10 * GIB), has_work=True) == 0
+    later = _reading(footprint=8 * GIB + GIB // 2, swapped=10 * GIB)
+    assert policy.net(later, has_work=True) == GIB // 2
+
+
+def test_a_falling_footprint_counts_nothing_and_an_idle_reading_rebases_to_it() -> None:
+    policy = SwapPolicy()
+    policy.net(_reading(footprint=8 * GIB, swapped=0), has_work=False)
+    assert policy.net(_reading(footprint=2 * GIB, swapped=5 * GIB), has_work=True) == 0
+    assert policy.net(_reading(footprint=2 * GIB, swapped=5 * GIB), has_work=False) == 0
+    regrown = _reading(footprint=2 * GIB + GIB // 2, swapped=9 * GIB)
+    assert policy.net(regrown, has_work=True) == GIB // 2
+
+
+def test_memory_regrown_after_a_fall_under_work_still_counts() -> None:
+    policy = SwapPolicy()
+    policy.net(_reading(footprint=8 * GIB, swapped=0), has_work=False)
+    policy.net(_reading(footprint=2 * GIB, swapped=0), has_work=True)
+    regrown = _reading(footprint=8 * GIB, swapped=3 * GIB)
+    assert policy.net(regrown, has_work=True) == 3 * GIB
+
+
+def test_the_governor_counts_foreign_swap_only_up_to_its_own_growth(
+    pressure: FakePressure,
+) -> None:
+    process, swap = FakeProcess(HARD // 4), FakeSwap(0)
+    governor = _capped(pressure, process, swap, swap_sample_interval_s=0.0)
+    governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=False)
+    swap.growth = 50 * GIB
+    flat = governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
+    assert (flat.swapped_bytes, flat.system_swapped_bytes) == (0, 50 * GIB)
+    assert governor.admission_allowed(flat)
+    process.footprint = HARD // 4 + SWAP + 1
+    grown = governor.read(lanes_bytes=0, prefix_ram_bytes=0, has_work=True)
+    assert grown.swapped_bytes == SWAP + 1
+    assert not governor.admission_allowed(grown)

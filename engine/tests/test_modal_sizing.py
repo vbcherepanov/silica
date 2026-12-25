@@ -334,7 +334,7 @@ class ScriptedGovernor:
         self.sizing = Sizing.AUTO
         self.reserve_bytes = 0
 
-    def read(self, *, lanes_bytes: int, prefix_ram_bytes: int) -> Reading:
+    def read(self, *, lanes_bytes: int, prefix_ram_bytes: int, has_work: bool) -> Reading:
         value = self.footprints.pop(0) if len(self.footprints) > 1 else self.footprints[0]
         return Reading(value)
 
@@ -342,6 +342,9 @@ class ScriptedGovernor:
         return True
 
     def must_shed(self, reading: Reading) -> bool:
+        return False
+
+    def over_swap(self, reading: Reading) -> bool:
         return False
 
 

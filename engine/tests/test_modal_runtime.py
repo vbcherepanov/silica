@@ -16,7 +16,14 @@ import pytest
 from silica_engine import jail, protocol
 from silica_engine.errors import InvalidRequest, Overloaded, RequestRejected
 from silica_engine.jail import JailError
-from silica_engine.memory import SwapWatch
+from silica_engine.memory import (
+    Ceilings,
+    MemoryGovernor,
+    MemoryPlan,
+    Pressure,
+    SwapPolicy,
+    SwapWatch,
+)
 from silica_engine.modalities import runtime as runtime_module
 from silica_engine.modalities.base import (
     Description,
@@ -444,17 +451,28 @@ class FakeGovernor:
         self.kv_budget_bytes = 77
         self.sizing = Sizing.FIXED
         self.reserve_bytes = 0
+        self.policy = SwapPolicy()
 
     failing_reads = 0
 
-    def read(self, *, lanes_bytes: int, prefix_ram_bytes: int) -> Any:
+    def read(self, *, lanes_bytes: int, prefix_ram_bytes: int, has_work: bool) -> Any:
         if self.failing_reads:
             if self.failing_reads > 0:
                 self.failing_reads -= 1
             raise JailError("task_info failed with kern_return 5")
-        return SimpleNamespace(
+        raw = SimpleNamespace(
             active_bytes=5, footprint_bytes=self.footprint, swapped_bytes=self.swapped
         )
+        net = self.policy.net(raw, has_work=has_work)  # type: ignore[arg-type]
+        return SimpleNamespace(
+            active_bytes=5,
+            footprint_bytes=self.footprint,
+            swapped_bytes=net,
+            system_swapped_bytes=self.swapped,
+        )
+
+    def over_swap(self, reading: Any) -> bool:
+        return reading.swapped_bytes > self.ceilings.swap_limit_bytes
 
     def admission_allowed(self, reading: Any) -> bool:
         return self.allowed
@@ -500,7 +518,7 @@ def test_memory_pressure_closes_and_reopens_admission() -> None:
     h.submit("b")
     h.sink.wait_for(lambda f: any(isinstance(x, Scores) for x in f))
     stats = h.sink.of(protocol.Stats)[-1]
-    assert (stats.active_memory_bytes, stats.footprint_bytes, stats.swapped_bytes) == (5, 6, 7)
+    assert (stats.active_memory_bytes, stats.footprint_bytes, stats.swapped_bytes) == (5, 6, 0)
     assert stats.kv_budget_bytes == 77
     h.close()
 
@@ -522,6 +540,7 @@ def test_swap_growth_while_the_engine_works_is_fatal_after_the_grace_period() ->
     time.sleep(0.6)
     h.handler.behaviour = lambda job, ctx: _block(ctx)
     h.submit("work")
+    governor.footprint = 6 + 101
     governor.swapped = 7 + 101
     h.thread.join(WAIT_S)
     assert len(h.fatal) == 1
@@ -1079,3 +1098,189 @@ def test_the_buffer_cache_is_freed_after_a_large_group_only(
         assert cleared == [True]
     finally:
         harness.close()
+
+
+# --- swap counted as the policy counts it, through the real governor ---------------------------
+
+SWAP_LIMIT = 100
+
+
+class _Machine:
+    """The machine as the governor reads it: swap grown since the engine started, and the
+    engine's own footprint."""
+
+    def __init__(self) -> None:
+        self.swap = 0
+        self.bytes = 1000
+
+    def read(self) -> int:
+        return self.swap
+
+    def footprint_bytes(self) -> int:
+        return self.bytes
+
+    def level(self) -> Pressure:
+        return Pressure.NORMAL
+
+
+class _Store:
+    """An expert cache that records being shed."""
+
+    def __init__(self) -> None:
+        self.sheds = 0
+        self.regrows = 0
+
+    def shed(self) -> int:
+        self.sheds += 1
+        return 1
+
+    def regrow(self) -> None:
+        self.regrows += 1
+
+    def frame(self) -> None:
+        return None
+
+
+def _real_governor(machine: _Machine) -> MemoryGovernor:
+    plan = MemoryPlan(
+        memory_limit_bytes=100_000_000,
+        model_bytes=1,
+        kv_budget_bytes=10_000_000,
+        cache_ram_bytes=4_000_000,
+        buffer_cache_bytes=1,
+        clamped=False,
+    )
+    return MemoryGovernor(
+        plan,
+        machine,  # type: ignore[arg-type]
+        1000,
+        ceilings=Ceilings(swap_limit_bytes=SWAP_LIMIT),
+        process=machine,  # type: ignore[arg-type]
+        swap=machine,  # type: ignore[arg-type]
+        swap_sample_interval_s=0.0,
+    )
+
+
+def _wait_until(predicate: Callable[[], bool]) -> bool:
+    deadline = time.monotonic() + WAIT_S
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return predicate()
+
+
+def _real_harness(machine: _Machine, store: _Store, grace_s: float = 3600.0) -> Harness:
+    return Harness(
+        governor=_real_governor(machine),
+        offload=store,
+        swap_watch=SwapWatch(grace_s=grace_s),
+    )
+
+
+def test_an_idle_engine_takes_a_request_however_far_other_programs_swap_grew() -> None:
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store)
+    time.sleep(0.3)
+    machine.swap = 50 * SWAP_LIMIT
+    time.sleep(0.3)
+    h.submit("a")
+    h.sink.wait_for(lambda f: any(isinstance(x, Scores) for x in f))
+    assert store.sheds == 0
+    assert h.runtime._admitting.is_set()
+    h.close()
+
+
+def test_an_idle_engine_that_was_held_back_admits_without_waiting_for_the_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime_module, "MONITOR_TICK_S", 3600.0)
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store)
+    machine.swap = 50 * SWAP_LIMIT
+    h.runtime._admitting.clear()
+    h.submit("a")
+    h.sink.wait_for(lambda f: any(isinstance(x, Scores) for x in f))
+    assert store.sheds == 0
+    assert h.runtime._admitting.is_set()
+    h.close()
+
+
+def test_swap_growth_above_the_idle_baseline_counts_once_work_has_started() -> None:
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store)
+    time.sleep(0.3)
+    machine.swap = 50 * SWAP_LIMIT
+    time.sleep(0.3)
+    h.handler.behaviour = lambda job, ctx: _block(ctx)
+    h.submit("work")
+    machine.bytes += SWAP_LIMIT + 1
+    machine.swap = 50 * SWAP_LIMIT + SWAP_LIMIT
+    time.sleep(0.4)
+    assert h.runtime._admitting.is_set()
+    machine.swap = 50 * SWAP_LIMIT + SWAP_LIMIT + 1
+    assert _wait_until(lambda: not h.runtime._admitting.is_set())
+    with pytest.raises(Overloaded, match="memory ceiling"):
+        h.submit("late")
+    h.runtime.stop()
+    h.thread.join(WAIT_S)
+
+
+def test_swap_that_keeps_growing_under_work_ends_the_engine_after_the_grace() -> None:
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store, grace_s=0.3)
+    time.sleep(0.3)
+    machine.swap = 50 * SWAP_LIMIT
+    time.sleep(0.3)
+    h.handler.behaviour = lambda job, ctx: _block(ctx)
+    h.submit("work")
+    machine.bytes += SWAP_LIMIT + 1
+    machine.swap = 50 * SWAP_LIMIT + SWAP_LIMIT + 1
+    h.thread.join(WAIT_S)
+    assert len(h.fatal) == 1
+    assert "swap limit exceeded" in str(h.fatal[0])
+
+
+def test_stats_report_the_swap_that_counts_against_the_engine() -> None:
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store)
+    time.sleep(0.3)
+    machine.swap = 50 * SWAP_LIMIT
+    assert _wait_until(lambda: h.sink.of(protocol.Stats) != [])
+    time.sleep(0.3)
+    assert h.sink.of(protocol.Stats)[-1].swapped_bytes == 0
+    h.handler.behaviour = lambda job, ctx: _block(ctx)
+    h.submit("work")
+    machine.bytes += 40
+    machine.swap = 50 * SWAP_LIMIT + 40
+    assert _wait_until(lambda: h.sink.of(protocol.Stats)[-1].swapped_bytes == 40)
+    h.runtime.stop()
+    h.thread.join(WAIT_S)
+
+
+def test_foreign_swap_growth_is_not_charged_to_a_working_engine_whose_footprint_is_flat() -> None:
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store, grace_s=0.3)
+    time.sleep(0.3)
+    h.handler.behaviour = lambda job, ctx: _block(ctx)
+    h.submit("work")
+    machine.swap = 50 * SWAP_LIMIT
+    assert _wait_until(lambda: h.sink.of(protocol.Stats)[-1].swapped_bytes == 0)
+    time.sleep(0.8)
+    assert h.fatal == []
+    assert h.runtime._admitting.is_set()
+    assert store.sheds == 0
+    h.runtime.stop()
+    h.thread.join(WAIT_S)
+
+
+def test_the_swap_limit_message_names_the_counted_and_the_system_swap() -> None:
+    machine, store = _Machine(), _Store()
+    h = _real_harness(machine, store, grace_s=0.3)
+    time.sleep(0.3)
+    h.handler.behaviour = lambda job, ctx: _block(ctx)
+    h.submit("work")
+    machine.bytes += SWAP_LIMIT + 5
+    machine.swap = 50 * SWAP_LIMIT
+    h.thread.join(WAIT_S)
+    message = str(h.fatal[0])
+    assert f"{SWAP_LIMIT + 5} bytes of swap growth count" in message
+    assert f"system swap grew by {50 * SWAP_LIMIT}" in message
