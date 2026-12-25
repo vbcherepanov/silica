@@ -9,13 +9,18 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import accumulate, pairwise
 from math import prod
-from typing import Any
+from typing import Any, Self
 
 import mlx.core as mx
 from mlx import nn
-from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 
 SWITCH_PROJECTION_AXIS = 1
+# The expert-indexed projection classes of mlx-lm and of mlx-vlm share their names and layout.
+SWITCH_MODULES = frozenset({"mlx_lm.models.switch_layers", "mlx_vlm.models.switch_layers"})
+QUANTIZED_SWITCH = "QuantizedSwitchLinear"
+DENSE_SWITCH = "SwitchLinear"
+# Class attribute of a module that computes experts from a table of slots (see `offload`).
+PAGED_MARKER = "silica_paged"
 
 _deferred: ContextVar[bool] = ContextVar("silica_fastpath_deferred", default=False)
 
@@ -41,6 +46,11 @@ class QuantSpec:
     bits: int
     group_size: int
     mode: str
+
+
+def _switch_class(part: Any, name: str) -> bool:
+    cls = type(part)
+    return cls.__name__ == name and cls.__module__ in SWITCH_MODULES
 
 
 def _quant_spec(part: Any) -> QuantSpec:
@@ -145,6 +155,16 @@ class MergedLinear(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         return self._matmul(x, slice(None))
 
+    def share_storage(self, parts: Sequence[Any]) -> None:
+        """Point each of the original `parts` at its rows of the merged weight.
+
+        A slice along the leading axis is a view: the originals' own buffers can then be freed
+        and the weights stay in memory once, whoever reads them.
+        """
+        for part, (low, high) in zip(parts, pairwise(self._layout.offsets), strict=True):
+            for key in self.keys():
+                part[key] = self[key][low:high]
+
     def part(self, x: mx.array, index: int) -> mx.array:
         """One original projection on its own rows of the merged weight."""
         lo, hi = self._layout.offsets[index : index + 2]
@@ -177,7 +197,7 @@ class MergedSwitchLinear(nn.Module):
 
     def __init__(self, parts: Sequence[Any], shared: Sequence[Any] = ()) -> None:
         super().__init__()
-        self._spec = _quant_spec(parts[0]) if isinstance(parts[0], QuantizedSwitchLinear) else None
+        self._spec = _quant_spec(parts[0]) if _switch_class(parts[0], QUANTIZED_SWITCH) else None
         self._layout = Layout(tuple(int(part.weight.shape[1]) for part in parts))
         self._experts = int(parts[0].weight.shape[0])
         self._stacked = bool(shared)
@@ -188,6 +208,29 @@ class MergedSwitchLinear(nn.Module):
                 )
                 settle(self[key])
         self.freeze()
+
+    @classmethod
+    def from_arrays(
+        cls,
+        arrays: dict[str, mx.array],
+        *,
+        sizes: tuple[int, ...],
+        spec: QuantSpec | None,
+        experts: int,
+        stacked: bool,
+    ) -> Self:
+        """A projection over arrays laid out as the merge would have left them: `experts` rows of
+        routed experts, then the shared one when `stacked`. The arrays are taken as they are."""
+        merged = cls.__new__(cls)
+        nn.Module.__init__(merged)
+        merged._spec = spec
+        merged._layout = Layout(sizes)
+        merged._experts = experts
+        merged._stacked = stacked
+        for key, value in arrays.items():
+            merged[key] = value
+        merged.freeze()
+        return merged
 
     @staticmethod
     def compatible(parts: Sequence[Any], shared: Sequence[Any] = ()) -> bool:
@@ -212,6 +255,18 @@ class MergedSwitchLinear(nn.Module):
 
     def split(self, merged: mx.array) -> tuple[mx.array, ...]:
         return self._layout.split(merged)
+
+    def share_storage(self, parts: Sequence[Any]) -> None:
+        """Point each of the original `parts` at its slice of the merged weight (a view).
+
+        Only the vector kernels of a gather matmul read such a view without copying it; the
+        callers that keep the originals use them for single-token steps only.
+        """
+        if self._stacked:
+            raise ValueError("a stacked weight has no per-part views")
+        for part, (low, high) in zip(parts, pairwise(self._layout.offsets), strict=True):
+            for key in self.keys():
+                part[key] = self[key][:, low:high]
 
     def __call__(
         self,
@@ -290,12 +345,12 @@ def _switch_kind(parts: Sequence[Any]) -> tuple[tuple[str, ...], type] | None:
     """Array keys and the dense layer type for parts that can be merged, else None."""
     if any(type(part) is not type(parts[0]) or "bias" in part for part in parts):
         return None
-    if type(parts[0]) is QuantizedSwitchLinear:
+    if _switch_class(parts[0], QUANTIZED_SWITCH):
         one_spec = len({_quant_spec(part) for part in parts}) == 1
-        if one_spec and all(part.global_scale is None for part in parts):
+        if one_spec and all(getattr(part, "global_scale", None) is None for part in parts):
             return ("weight", "scales", "biases"), nn.QuantizedLinear
         return None
-    if type(parts[0]) is SwitchLinear:
+    if _switch_class(parts[0], DENSE_SWITCH):
         return ("weight",), nn.Linear
     return None
 
@@ -320,6 +375,19 @@ def _shared_fits(
     return True
 
 
+def gather_sort(x: mx.array, indices: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    """Rows of `x` repeated per route and ordered by expert, the order, and its inverse."""
+    *_, top_k = indices.shape
+    flat = indices.flatten()
+    order = mx.argsort(flat)
+    inv_order = mx.argsort(order)
+    return x.flatten(0, -3)[order // top_k], flat[order], inv_order
+
+
+def scatter_unsort(x: mx.array, inv_order: mx.array, shape: tuple[int, ...]) -> mx.array:
+    return mx.unflatten(x[inv_order], 0, shape)
+
+
 def gather_rows(*shape: int) -> mx.array:
     """Constant row numbers for a gather matmul, so no `arange` kernel runs per token."""
     return _gather_rows(shape)
@@ -341,7 +409,7 @@ def apply_switch(
     """
     if isinstance(projection, MergedSwitchLinear):
         return projection(x, indices, lhs_indices=lhs_indices)
-    if type(projection) is QuantizedSwitchLinear and projection.global_scale is None:
+    if _switch_class(projection, QUANTIZED_SWITCH) and projection.global_scale is None:
         if "bias" not in projection:
             return mx.gather_qmm(
                 x,
@@ -355,7 +423,7 @@ def apply_switch(
                 bits=projection.bits,
                 mode=projection.mode,
             )
-    elif type(projection) is SwitchLinear and "bias" not in projection:
+    elif _switch_class(projection, DENSE_SWITCH) and "bias" not in projection:
         return mx.gather_mm(
             x,
             projection["weight"].swapaxes(-1, -2),

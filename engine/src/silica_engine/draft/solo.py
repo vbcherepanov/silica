@@ -16,7 +16,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Protocol, runtime_checkable
 
 import mlx.core as mx
 
@@ -39,6 +39,22 @@ def as_int(value: Any) -> int:
 
 Sampler = Callable[[mx.array], mx.array]
 LogitsProcessor = Callable[[mx.array, mx.array], mx.array]
+
+
+@runtime_checkable
+class StatefulProcessor(Protocol):
+    """A logits processor that follows the sequence token by token (a reasoning budget).
+
+    A verify pass shows it draft tokens the model may reject, so its state is marked after every
+    position and put back to the mark of the last settled one."""
+
+    def checkpoint(self) -> Any:
+        """The state after the tokens seen so far; cheap, taken once per verified position."""
+        ...
+
+    def restore(self, saved: Any) -> None:
+        """Go back to a state `checkpoint` returned."""
+        ...
 
 
 @dataclass(slots=True)
@@ -122,6 +138,10 @@ class Solo:
         self._stats = stats
         self._policy = policy or DraftPolicy()
         self._context = Context(fed) if processors else None
+        self._stateful: list[StatefulProcessor] = []
+        for processor in processors:
+            if isinstance(processor, StatefulProcessor):
+                self._stateful.append(processor)
         self._recurrent = state.has_recurrent(cache)
         self._pending: mx.array | None = None
         self._pending_lp: mx.array | None = None
@@ -269,15 +289,7 @@ class Solo:
         if self._recurrent:
             state.record(self.cache, True)
         logits = self._model(mx.array([inputs]), cache=self.cache)[0]
-        if self.processors and self._context is not None:
-            rows = []
-            context = self._context.extend(mx.array(inputs))
-            for index in range(len(inputs)):
-                row = logits[index : index + 1]
-                for processor in self.processors:
-                    row = processor(context[: base + index + 1], row)
-                rows.append(row)
-            logits = mx.concatenate(rows, axis=0)
+        logits, marks = self._process(logits, inputs, base)
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         drafts = inputs[1:]
         extra: int | None
@@ -294,7 +306,33 @@ class Solo:
             state.release(self.cache)
         if self._context is not None:
             self._context.cut(base + settled)
+        if marks:
+            # The processors saw every draft; only the settled ones are part of the sequence.
+            for processor, saved in zip(self._stateful, marks[settled], strict=True):
+                processor.restore(saved)
         return kept, extra, logprobs
+
+    def _process(
+        self, logits: mx.array, inputs: list[int], base: int
+    ) -> tuple[mx.array, list[list[Any]]]:
+        """The rows of a verify pass after the logits processors, each row with the context it
+        would have in a plain step, and the marks of the stateful processors: marks[n] is their
+        state after the first n inputs (empty when there are none)."""
+        marks: list[list[Any]] = []
+        if not self.processors or self._context is None:
+            return logits, marks
+        rows = []
+        context = self._context.extend(mx.array(inputs))
+        if self._stateful:
+            marks.append([processor.checkpoint() for processor in self._stateful])
+        for index in range(len(inputs)):
+            row = logits[index : index + 1]
+            for processor in self.processors:
+                row = processor(context[: base + index + 1], row)
+            rows.append(row)
+            if self._stateful:
+                marks.append([processor.checkpoint() for processor in self._stateful])
+        return mx.concatenate(rows, axis=0), marks
 
     def _rollback(self, inputs: list[int], settled: int, snapshot: state.Snapshot | None) -> None:
         if snapshot is None:

@@ -2,6 +2,6 @@
 
 import time
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 # First thing the process does once Python is up; a standby reports its warm-up from here.
 PROCESS_STARTED = time.perf_counter()

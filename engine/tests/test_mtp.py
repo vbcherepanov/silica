@@ -15,8 +15,9 @@ from test_ngram_table import ANSWER_TOKENS, _generate, _prompt
 from test_ngram_table import backend as backend  # noqa: PLC0414 - a fixture
 from test_ngram_table import tiny as tiny  # noqa: PLC0414 - a fixture
 
-from silica_engine.modalities import mtp
+from silica_engine.modalities import mtp, mtp_head
 from silica_engine.modalities.mtp import MAX_GUESSES, MtpDecoder, MtpPolicy
+from silica_engine.modalities.mtp_head import HeadSource
 from silica_engine.modalities.vision_backend import MlxVlmBackend
 
 PLAIN_S = 0.018
@@ -210,11 +211,11 @@ def _save_head(folder: Path, model: Any, **changed: Any) -> None:
 
 
 def test_a_head_next_to_the_weights_is_found_and_used(backend: MlxVlmBackend, tiny: Path) -> None:
-    assert mtp.find_head(tiny, "qwen4_moe") is None
-    _save_head(tiny / mtp.HEAD_FOLDER, backend._model)
-    assert mtp.find_head(tiny, "qwen3_vl") is None
-    folder = mtp.find_head(tiny, "qwen4_moe")
-    assert folder == tiny / mtp.HEAD_FOLDER
+    assert mtp_head.find_head(tiny, "qwen4_moe") is None
+    _save_head(tiny / mtp_head.HEAD_FOLDER, backend._model)
+    assert mtp_head.find_head(tiny, "qwen3_vl") is None
+    folder = mtp_head.find_head(tiny, "qwen4_moe")
+    assert folder == HeadSource(tiny / mtp_head.HEAD_FOLDER, embedded=False)
     prompt = _prompt(33, 4)
     expected = _generate(backend, [prompt], 1)[0][0]
     head = mtp.load_head(folder, backend._model)
@@ -224,10 +225,45 @@ def test_a_head_next_to_the_weights_is_found_and_used(backend: MlxVlmBackend, ti
     assert decoder.stats.drafted > 0
 
 
+@pytest.mark.parametrize("prefix", ["mtp.", "model.mtp.", "language_model.mtp."])
+def test_a_head_inside_the_checkpoint_is_built_in_memory(
+    backend: MlxVlmBackend, tiny: Path, tmp_path_factory: pytest.TempPathFactory, prefix: str
+) -> None:
+    from mlx.utils import tree_flatten  # noqa: PLC0415
+
+    split = tmp_path_factory.mktemp("split") / "head"
+    _save_head(split, backend._model)
+    expected = mx.load(str(split / "model.safetensors"))
+    mx.save_safetensors(
+        str(tiny / "mtp.safetensors"), {prefix + name: value for name, value in expected.items()}
+    )
+    index = tiny / "model.safetensors.index.json"
+    weight_map = json.loads(index.read_text())["weight_map"]
+    weight_map.update({prefix + name: "mtp.safetensors" for name in expected})
+    index.write_text(json.dumps({"weight_map": weight_map}))
+    # The tiny model's config names only the fields its own layers need; a real one lists all.
+    config_file = tiny / "config.json"
+    config = json.loads(config_file.read_text())
+    config["text_config"] = json.loads(
+        json.dumps(
+            {**config["text_config"], **dataclasses.asdict(backend._model.language_model.args)}
+        )
+    )
+    config_file.write_text(json.dumps(config))
+    before = sorted(path.name for path in tiny.iterdir())
+    source = mtp_head.find_head(tiny, "qwen4_moe")
+    assert source == HeadSource(tiny, embedded=True)
+    head = mtp.load_head(source, backend._model)
+    got = dict(tree_flatten(head.parameters()))
+    assert got.keys() == expected.keys()
+    assert all(mx.array_equal(got[name], expected[name]).item() for name in expected)
+    assert sorted(path.name for path in tiny.iterdir()) == before
+
+
 def test_a_head_of_another_model_is_refused(backend: MlxVlmBackend, tiny: Path) -> None:
-    _save_head(tiny / mtp.HEAD_FOLDER, backend._model, hidden_size=128)
+    _save_head(tiny / mtp_head.HEAD_FOLDER, backend._model, hidden_size=128)
     with pytest.raises(ValueError, match="another model"):
-        mtp.load_head(tiny / mtp.HEAD_FOLDER, backend._model)
+        mtp.load_head(HeadSource(tiny / mtp_head.HEAD_FOLDER, embedded=False), backend._model)
 
 
 # --- when to guess --------------------------------------------------------------------------------
@@ -250,6 +286,77 @@ def _run_policy(policy: MtpPolicy, accepted: Callable[[int], int], steps: int) -
     return chosen
 
 
+FIRST_S = 0.024
+EXTRA_S = 0.005
+SLOW_FACTOR = 2.5
+RECOVERY_BOUND = 200
+
+
+def _honest_cost(guesses: int) -> float:
+    return FIRST_S + EXTRA_S * (guesses - 1)
+
+
+def _warmed(policy: MtpPolicy) -> MtpPolicy:
+    for _ in range(mtp.PLAIN_WARMUP_STEPS):
+        policy.record_plain(PLAIN_S)
+    return policy
+
+
+def _feed(policy: MtpPolicy, cost: Callable[[int], float], steps: int) -> list[int]:
+    """Passes where every guess is right and a pass of `guesses` costs `cost(guesses)`."""
+    chosen = []
+    for _ in range(steps):
+        guesses = policy.guesses()
+        chosen.append(guesses)
+        if guesses == 0:
+            policy.record_plain(PLAIN_S)
+        else:
+            policy.record_pass(guesses=guesses, accepted=guesses, elapsed_s=cost(guesses))
+    return chosen
+
+
+def _after_a_load_spike(policy: MtpPolicy) -> list[int]:
+    """Cheap, accepted deep passes; slow ones until one guess wins; then honest one-guess passes."""
+    _feed(_warmed(policy), _honest_cost, 40)
+    assert policy.guesses() >= 2
+    for _ in range(100):
+        guesses = policy.guesses()
+        if guesses < 2:
+            break
+        policy.record_pass(
+            guesses=guesses, accepted=guesses, elapsed_s=SLOW_FACTOR * _honest_cost(guesses)
+        )
+    assert policy.guesses() == 1
+    return _feed(policy, lambda guesses: _honest_cost(1), RECOVERY_BOUND)
+
+
+def test_a_load_spike_does_not_pin_the_depth_to_one() -> None:
+    chosen = _after_a_load_spike(MtpPolicy())
+    assert max(chosen) >= 2
+
+
+def test_without_cost_recovery_the_depth_stays_at_one() -> None:
+    chosen = _after_a_load_spike(MtpPolicy(cost_recovery=False))
+    assert set(chosen) == {1}
+
+
+def test_an_untimed_policy_ignores_cost_recovery() -> None:
+    def accepted(guesses: int) -> int:
+        return guesses if guesses % 2 else guesses - 1
+
+    on = _run_policy(MtpPolicy(timed=False, cost_recovery=True), accepted, 400)
+    off = _run_policy(MtpPolicy(timed=False, cost_recovery=False), accepted, 400)
+    assert on == off
+
+
+def test_deeper_guesses_that_really_cost_more_are_rarely_retried() -> None:
+    def cost(guesses: int) -> float:
+        return FIRST_S * guesses
+
+    chosen = _feed(_warmed(MtpPolicy()), cost, 2000)
+    assert sum(1 for guesses in chosen if guesses == 1) >= 0.9 * len(chosen)
+
+
 def test_text_the_head_predicts_well_is_guessed_far_ahead() -> None:
     chosen = _run_policy(MtpPolicy(), lambda guesses: guesses, 200)
     assert 0 not in chosen[mtp.PLAIN_WARMUP_STEPS :]
@@ -260,6 +367,19 @@ def test_text_the_head_cannot_predict_is_left_alone_for_longer_and_longer() -> N
     chosen = _run_policy(MtpPolicy(), lambda guesses: 0, 1200)
     assert sum(1 for guesses in chosen if guesses) < 0.08 * len(chosen)
     assert any(chosen[600:]), "it still has to try now and then"
+
+
+def test_the_first_pause_is_short_and_each_further_one_twice_as_long() -> None:
+    chosen = _run_policy(MtpPolicy(), lambda guesses: 0, 400)[mtp.PLAIN_WARMUP_STEPS :]
+    pauses, run = [], 0
+    for guesses in chosen:
+        if guesses == 0:
+            run += 1
+        elif run:
+            pauses.append(run)
+            run = 0
+    first = mtp.MIN_PAUSE_TOKENS
+    assert pauses[:3] == [first, 2 * first, 4 * first]
 
 
 def test_a_new_answer_starts_with_a_fresh_chance() -> None:

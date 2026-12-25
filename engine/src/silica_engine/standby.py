@@ -21,7 +21,7 @@ from typing import Any, Final
 
 import msgspec
 
-from silica_engine import PROCESS_STARTED, __version__, jail, log
+from silica_engine import PROCESS_STARTED, __version__, jail, log, sizing
 from silica_engine.config import ConfigError, EngineConfig, config_from_load
 from silica_engine.exitcodes import EXIT_FATAL, EXIT_OK, EXIT_USAGE
 from silica_engine.protocol import (
@@ -71,6 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--parent-pid", type=int)
     parser.add_argument("--hard-limit-bytes", type=int, help="ceiling to re-exec under")
     parser.add_argument("--log-level", choices=LOG_LEVELS, default="info")
+    parser.add_argument(
+        "--sizing",
+        choices=sizing.SIZING_MODES,
+        default=sizing.DEFAULT_SIZING.value,
+        help="how far the ceiling of this standby may sit above a model's hard limit: a share "
+        "of physical memory (auto) or fixed byte amounts (fixed)",
+    )
     parser.add_argument(
         "--no-torch",
         action="store_true",
@@ -150,7 +157,23 @@ class LoadRefused(Exception):
     """The standby cannot serve this load and stays available for another."""
 
 
-def check_ceiling(cfg: EngineConfig, installed_bytes: int) -> None:
+def allowed_ceiling(wanted: int, mode: str, physical_bytes: int) -> int:
+    """The highest kernel ceiling under which a model wanting `wanted` bytes is still protected."""
+    if mode == sizing.Sizing.AUTO:
+        return wanted + sizing.ceiling_slack(wanted, physical_bytes)
+    return min(
+        max(int(wanted * CEILING_SLACK_FACTOR), wanted + CEILING_SLACK_BYTES),
+        wanted + CEILING_SLACK_MAX_BYTES,
+    )
+
+
+def check_ceiling(
+    cfg: EngineConfig,
+    installed_bytes: int,
+    *,
+    mode: str = sizing.Sizing.FIXED,
+    physical_bytes: int = 0,
+) -> None:
     """The kernel limit of a standby is fixed at spawn, so a model gets it only when it fits:
     the ceiling must cover the model's hard limit and not exceed it by more than the slack."""
     wanted = cfg.hard_limit_bytes
@@ -162,11 +185,7 @@ def check_ceiling(cfg: EngineConfig, installed_bytes: int) -> None:
             f"the model needs a hard limit of {wanted} bytes, above the ceiling this standby "
             f"was spawned under ({installed_bytes})"
         )
-    slack = min(
-        max(int(wanted * CEILING_SLACK_FACTOR), wanted + CEILING_SLACK_BYTES),
-        wanted + CEILING_SLACK_MAX_BYTES,
-    )
-    if installed_bytes > slack:
+    if installed_bytes > allowed_ceiling(wanted, mode, physical_bytes):
         raise LoadRefused(
             f"this standby's ceiling ({installed_bytes} bytes) is too far above the model's hard "
             f"limit ({wanted} bytes): the kernel would not protect the model"
@@ -178,10 +197,11 @@ def config_for(frame: dict[str, Any], args: argparse.Namespace) -> EngineConfig:
     installed = jail.installed_limit_bytes()
     if installed and not {"hard_limit_bytes", "memory_limit_bytes"} & values.keys():
         values["hard_limit_bytes"] = installed
+    physical = jail.physical_memory_bytes()
     cfg = config_from_load(
         values, socket=args.socket, parent_pid=args.parent_pid, log_level=args.log_level
-    ).with_memory_ceilings(jail.physical_memory_bytes())
-    check_ceiling(cfg, installed)
+    ).with_memory_ceilings(physical)
+    check_ceiling(cfg, installed, mode=args.sizing, physical_bytes=physical)
     return cfg
 
 
@@ -222,6 +242,15 @@ def prepare(args: argparse.Namespace) -> int | None:
     return None
 
 
+def _footprint_bytes(logger: Any) -> int:
+    """The footprint of the warm process; 0 (not measured) when the kernel refuses the reading."""
+    try:
+        return jail.ProcessMemory().footprint_bytes()
+    except jail.JailError as exc:
+        logger.warning("footprint_unreadable", error=str(exc))
+        return 0
+
+
 def run(argv: Sequence[str]) -> int:
     args = build_parser().parse_args(argv)
     refused = prepare(args)
@@ -232,6 +261,7 @@ def run(argv: Sequence[str]) -> int:
     log.configure(args.log_level)
     logger = log.get("standby")
     warm_imports()
+    footprint = _footprint_bytes(logger)
     preimport(args.preimport)
     imports_ms = (time.perf_counter() - PROCESS_STARTED) * 1000.0
     server = listen(args.socket)
@@ -245,7 +275,15 @@ def run(argv: Sequence[str]) -> int:
         return EXIT_OK
     logger.info("standby", imports_ms=round(imports_ms, 1), ceiling=jail.installed_limit_bytes())
     try:
-        conn.sendall(encode_frame(Standby(engine_version=__version__, imports_ms=imports_ms)))
+        conn.sendall(
+            encode_frame(
+                Standby(
+                    engine_version=__version__,
+                    imports_ms=imports_ms,
+                    footprint_bytes=footprint,
+                )
+            )
+        )
         cfg = receive_load(conn, args)
     except (ConfigError, ProtocolError) as exc:
         logger.error("load_refused", error=str(exc))

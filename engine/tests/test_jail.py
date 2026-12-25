@@ -193,3 +193,14 @@ def test_usage_error_without_a_command() -> None:
         check=False,
     )
     assert result.returncode == 2
+
+
+def test_process_memory_keeps_the_lifetime_peak() -> None:
+    probe = jail.ProcessMemory()
+    block = bytearray(96 * MIB)
+    for offset in range(0, len(block), 4096):
+        block[offset] = 1
+    held = probe.footprint_bytes()
+    del block
+    assert probe.peak_footprint_bytes() >= held
+    assert probe.peak_footprint_bytes() >= probe.footprint_bytes()

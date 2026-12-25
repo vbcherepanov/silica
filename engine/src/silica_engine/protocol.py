@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import socket
 import struct
-from typing import Any, Final
+from typing import Annotated, Any, Final, Literal
 
 import msgspec
 
@@ -69,6 +69,14 @@ class ResponseFormat(msgspec.Struct, omit_defaults=True):
     json_schema: JsonSchemaFormat | None = None
 
 
+# Tokens of reasoning a request may spend; the engine closes the thinking block at the limit.
+ThinkingBudget = Annotated[int, msgspec.Meta(ge=0)]
+# `auto` derives the budget from the request's length, `off` lifts it; both override the server's.
+ThinkingBudgetWord = Literal["auto", "off"]
+
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+
+
 class GrammarSpec(msgspec.Struct):
     """A grammar the output must follow: `gbnf` (llama.cpp), `lark` (llguidance) or `regex`."""
 
@@ -91,6 +99,8 @@ class Generate(msgspec.Struct, tag_field="op", tag="generate"):
     logprobs: bool = False
     top_logprobs: int = 0
     chat_template_kwargs: dict[str, Any] | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    thinking_budget: ThinkingBudget | ThinkingBudgetWord | None = None
     add_generation_prompt: bool = True
     continue_final_message: bool = False
     echo: bool = False
@@ -109,6 +119,7 @@ class Tokenize(msgspec.Struct, tag_field="op", tag="tokenize"):
     add_special_tokens: bool = True
     add_generation_prompt: bool = True
     chat_template_kwargs: dict[str, Any] | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class Detokenize(msgspec.Struct, tag_field="op", tag="detokenize"):
@@ -163,6 +174,81 @@ class Limits(msgspec.Struct):
     kernel_ceiling_bytes: int = 0
 
 
+class OffloadReport(msgspec.Struct):
+    """How the engine holds the experts of a mixture-of-experts model (`ready.memory.offload`).
+
+    `mode` is `on` or `off` as resolved and `auto` tells that nobody asked for it. With the mode
+    on: `cache_bytes` is the expert cache, allocated whole at load and so part of
+    `baseline_bytes`; `slots_per_layer` the experts a paged layer holds; `resident_bytes` the
+    weights kept in memory besides the cache; `read_bytes_per_s` the read rate of the weight
+    files measured at load; `self_check` whether cached experts matched the files.
+    `full_layers` hold all their experts and never read, `paged_layers` read on a miss.
+    """
+
+    mode: str
+    auto: bool = False
+    cache_bytes: int = 0
+    slots_per_layer: int = 0
+    resident_bytes: int = 0
+    read_bytes_per_s: float = 0.0
+    self_check: bool = False
+    full_layers: int | None = None
+    paged_layers: int | None = None
+
+
+class OffloadStats(msgspec.Struct):
+    """Totals of the expert cache since the engine started (`stats.offload`).
+
+    `hits` and `misses` count expert lookups, `evictions` experts dropped for another,
+    `bytes_read` and `read_s` what the misses read and how long that took, `sync_s` the time
+    spent bringing routing choices to the CPU, `tokens` the token rows routed and `step_s` the
+    wall time of the steps that routed them (reads and syncs included). `prefetch_reads` are
+    experts read ahead of need and `prefetch_used` those later asked for.
+    """
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    bytes_read: int = 0
+    read_s: float = 0.0
+    sync_s: float = 0.0
+    tokens: int = 0
+    step_s: float = 0.0
+    prefetch_reads: int = 0
+    prefetch_used: int = 0
+    cache_bytes: int = 0
+    slots_per_layer: int = 0
+
+
+class MemoryReport(msgspec.Struct):
+    """What the engine measured and planned at load, for the gateway's calibration.
+
+    `runtime_bytes` is the footprint after the imports and before the weights were read,
+    `baseline_bytes` the footprint of the loaded, idle engine. `kv_requested_bytes` is the
+    budget asked for (0: derived), `kv_planned_bytes` what the MLX limit leaves of it; the
+    budget granted under the hard limit is `limits.kv_budget_bytes`. `reserve_bytes` stays
+    free of weights and KV under the hard limit, `pass_reserve_bytes` is the part of it one
+    prompt pass may always use. `load_peak_bytes` is the highest footprint the process had up to
+    ready (imports, reading the weights, the measuring pass), which the idle `baseline_bytes`
+    leaves out; `pass_bytes` is what the largest forward pass of an embedding or rerank model
+    raises memory by, measured on a smaller pass and scaled (0: not measured).
+    """
+
+    sizing: str
+    runtime_bytes: int = 0
+    baseline_bytes: int = 0
+    kv_layers: int = 0
+    activation_bytes_per_token: int = 0
+    kv_requested_bytes: int = 0
+    kv_planned_bytes: int = 0
+    reserve_bytes: int = 0
+    pass_reserve_bytes: int = 0
+    load_peak_bytes: int = 0
+    pass_bytes: int = 0
+    # None from an engine that serves a model without experts.
+    offload: OffloadReport | None = None
+
+
 class Ready(msgspec.Struct, tag_field="ev", tag="ready"):
     engine_version: str
     mlx_version: str
@@ -173,6 +259,7 @@ class Ready(msgspec.Struct, tag_field="ev", tag="ready"):
     protocol: int = PROTOCOL_VERSION
     # Where load_ms went, in milliseconds per stage (config, weights, tokenizer, probe, ...).
     load_breakdown_ms: dict[str, float] = {}
+    memory: MemoryReport | None = None
 
 
 class Standby(msgspec.Struct, tag_field="ev", tag="standby"):
@@ -181,6 +268,9 @@ class Standby(msgspec.Struct, tag_field="ev", tag="standby"):
     engine_version: str
     imports_ms: float
     protocol: int = PROTOCOL_VERSION
+    # Footprint once the imports are done. Stacks imported in the background add to it later,
+    # so this is a lower bound of what a standby holds.
+    footprint_bytes: int = 0
 
 
 class Refused(msgspec.Struct, tag_field="ev", tag="refused"):
@@ -206,6 +296,12 @@ class Usage(msgspec.Struct):
     prompt_tokens: int
     completion_tokens: int
     cached_tokens: int
+    # Completion tokens produced inside the reasoning block, the reasoning budget in force (null:
+    # none), whether the engine derived it, and whether it ended the block for the model.
+    reasoning_tokens: int = 0
+    thinking_budget: int | None = None
+    thinking_budget_auto: bool = False
+    thinking_cut: bool = False
 
 
 class Timing(msgspec.Struct):
@@ -272,6 +368,14 @@ class Stats(msgspec.Struct, tag_field="ev", tag="stats"):
     peak_memory_bytes: int = 0
     mlx_cache_bytes: int = 0
     footprint_bytes: int = 0
+    # Highest readings since the engine started: the footprint, the footprint besides the
+    # loaded engine and its KV, and the KV held.
+    footprint_peak_bytes: int = 0
+    working_peak_bytes: int = 0
+    kv_peak_bytes: int = 0
+    # Working memory one prompt token costs, as the engine plans with it now (the most its
+    # prompt passes measured, where it measures them); 0: not known.
+    activation_bytes_per_token: int = 0
     swapped_bytes: int = 0
     prefix_ram_bytes: int = 0
     prefix_ram_entries: int = 0
@@ -282,6 +386,9 @@ class Stats(msgspec.Struct, tag_field="ev", tag="stats"):
     prefix_cached_tokens_total: int = 0
     spills_total: int = 0
     disk_loads_total: int = 0
+    prefix_dropped_total: int = 0
+    prefix_deferred_total: int = 0
+    prefix_disk_full_total: int = 0
     preemptions_total: int = 0
     prompt_tokens_total: int = 0
     generation_tokens_total: int = 0
@@ -291,6 +398,8 @@ class Stats(msgspec.Struct, tag_field="ev", tag="stats"):
     draft_accepted_total: int = 0
     draft_passes_total: int = 0
     modality: dict[str, Any] | None = None
+    # None while the experts are all in memory.
+    offload: OffloadStats | None = None
 
 
 class Bye(msgspec.Struct, tag_field="ev", tag="bye"):

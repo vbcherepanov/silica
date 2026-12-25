@@ -16,8 +16,22 @@ from mlx.utils import tree_flatten
 
 from silica_engine import compute_dtype, loader, log
 from silica_engine.config import DRAFT_OFF, EngineConfig
-from silica_engine.memory import MIB, scratch_bytes
-from silica_engine.modalities import mtp, ngram_table
+from silica_engine.memory import (
+    MIB,
+    KvShape,
+    derive_kv_budget,
+    kv_layer_count,
+    scratch_bytes,
+)
+from silica_engine.modalities import (
+    head_prefill,
+    mtp,
+    mtp_head,
+    ngram_table,
+    qwen4_decode,
+    qwen4_layout,
+    resident_scales,
+)
 from silica_engine.modalities.asr import AsrBackend
 from silica_engine.modalities.asr_families import AsrFamily, asr_family, whisper_cpp_weights
 from silica_engine.modalities.base import Handler
@@ -29,7 +43,15 @@ from silica_engine.modalities.capabilities import (
 from silica_engine.modalities.kinds import Kind, UnsupportedModel, readme_languages
 from silica_engine.modalities.lm_pool import HALF_TWIN_MAX_BYTES
 from silica_engine.modalities.media import MediaDir
+from silica_engine.modalities.options import (
+    DEFAULT_VISION_CHECKPOINT_TOKENS,
+    DEFAULT_VISION_PREFILL_TOKENS,
+)
+from silica_engine.modalities.probe import kv_bytes_per_token, prefill_activation_bytes_per_token
+from silica_engine.modalities.qwen4_prefill import PrefillSettings
+from silica_engine.offload import setup as offload_setup
 from silica_engine.sampling import SamplerFactory, SamplingDefaults
+from silica_engine.sizing import Sizing
 
 FALLBACK_MAX_MODEL_LEN: Final = 32768
 WEIGHT_SUFFIXES: Final = (".safetensors", ".gguf", ".bin")
@@ -76,13 +98,35 @@ def _read_config(model_dir: Path) -> dict[str, Any]:
     return raw
 
 
-def build_handler(cfg: EngineConfig, kind: Kind) -> Handler:
+def decide_offload(cfg: EngineConfig, runtime_bytes: int) -> offload_setup.Decision:
+    """Whether a vision model keeps its routed experts on disk. What the n-gram table maps from
+    its file and the head the engine leaves out are not part of the weights it holds."""
+    config = _read_config(cfg.model)
+    table = _ngram_table(cfg)
+    model_type = str(config.get("model_type", ""))
+    return offload_setup.decide(
+        cfg,
+        config,
+        runtime_bytes=runtime_bytes,
+        rows_wanted=vision_concurrency(cfg.modality, model_type),
+        held_elsewhere_bytes=(table.mapped_nbytes if table is not None else 0)
+        + mtp_head.unused_head_bytes(cfg.model, model_type),
+    )
+
+
+def build_handler(
+    cfg: EngineConfig, kind: Kind, offload: offload_setup.Decision | None = None
+) -> Handler:
     """Load the weights and wrap them. Runs under the engine's memory ceiling."""
     LOAD_STAGES.clear()
     table = _ngram_table(cfg) if kind is Kind.VISION else None
+    paged = offload is not None and offload.enabled and offload.layout is not None
     with loader.loading(
         loader.resolve_strategy(cfg.load_strategy, cfg.model, cfg.memory_limit_bytes),
         ngram_table.is_table_tensor if table is not None else None,
+        offload.layout.is_expert_tensor
+        if paged and offload is not None and offload.layout is not None
+        else None,
     ):
         match kind:
             case Kind.EMBEDDING:
@@ -90,7 +134,7 @@ def build_handler(cfg: EngineConfig, kind: Kind) -> Handler:
             case Kind.RERANK:
                 return _rerank(cfg)
             case Kind.VISION:
-                return _vision(cfg, table)
+                return _vision(cfg, table, offload)
             case Kind.ASR:
                 return _asr(cfg)
             case Kind.TTS:
@@ -197,16 +241,29 @@ def _ngram_table(cfg: EngineConfig) -> ngram_table.TableInfo | None:
         raise UnsupportedModel(f"{cfg.model.name}: {exc}", Kind.VISION) from exc
 
 
+def _verify_heads(cfg: EngineConfig, table: ngram_table.MappedTable, model: Any) -> None:
+    try:
+        ngram_table.verify_heads(table, model.language_model)
+    except ngram_table.NgramTableError as exc:
+        table.close()
+        raise UnsupportedModel(f"{cfg.model.name}: {exc}", Kind.VISION) from exc
+
+
 def _mtp_head(cfg: EngineConfig, model: Any, model_type: str) -> Any:
     """The model's MTP head in the model's dtype, or None: the model works without it."""
-    folder = mtp.find_head(cfg.model, model_type) if cfg.draft != DRAFT_OFF else None
-    if folder is None:
+    source = mtp_head.find_head(cfg.model, model_type) if cfg.draft != DRAFT_OFF else None
+    if source is None:
         return None
     try:
         with stage("mtp_head"):
-            head = mtp.load_head(folder, model)
-    except (OSError, ValueError, KeyError) as exc:
-        log.get("vision").warning("mtp_head_skipped", folder=str(folder), error=str(exc))
+            head = mtp.load_head(source, model)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        log.get("vision").warning(
+            "mtp_head_skipped",
+            folder=str(source.path),
+            layout="embedded" if source.embedded else "split",
+            reason=str(exc),
+        )
         return None
     dtype = compute_dtype.native_dtype(model)
     if dtype is not None:
@@ -214,8 +271,145 @@ def _mtp_head(cfg: EngineConfig, model: Any, model_type: str) -> Any:
     return head
 
 
-def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
-    from silica_engine.modalities.probe import kv_bytes_per_token  # noqa: PLC0415
+def _prefill_activation(text_config: dict[str, Any]) -> int:
+    """Working memory per prompt token, or 0 when the configuration does not say."""
+    try:
+        return prefill_activation_bytes_per_token(text_config)
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def _prefill_settings(cfg: EngineConfig) -> PrefillSettings:
+    options = cfg.modality
+    return PrefillSettings(
+        plain=options.vision_prefill_plain,
+        readahead=options.ngram_readahead,
+        step_tokens=(
+            DEFAULT_VISION_PREFILL_TOKENS
+            if options.vision_prefill_tokens is None
+            else options.vision_prefill_tokens
+        ),
+        step_explicit=options.vision_prefill_tokens is not None,
+        checkpoint_tokens=(
+            DEFAULT_VISION_CHECKPOINT_TOKENS
+            if options.vision_checkpoint_tokens is None
+            else options.vision_checkpoint_tokens
+        ),
+    )
+
+
+def _accelerate_vision(model: Any) -> None:
+    """Rewrite the modules of a model the fast path knows (Qwen4 of mlx-vlm), self-checked."""
+    from silica_engine import fastpath  # noqa: PLC0415
+
+    with stage("fastpath"):
+        report = fastpath.accelerate(model)
+    if report.accelerator is not None:
+        log.get("vision").info("fast_path", **report.fields())
+
+
+def _stop_tokens(tokenizer: Any) -> list[int]:
+    """The token ids that end an answer, as the tokenizer's stopping criteria know them."""
+    criteria = getattr(tokenizer, "stopping_criteria", None)
+    found = getattr(criteria, "eos_token_ids", None) or ()
+    return [int(token) for token in found]
+
+
+def _decode_patches(cfg: EngineConfig, model: Any, *, guessing: bool) -> int | None:
+    """Apply the decode options to the loaded model; the context length where its attention
+    starts to select blocks (None: it never does). Only a model with a head checks guesses."""
+    start = qwen4_decode.sparse_start_tokens(model)
+    if start is None:
+        return None
+    qwen4_decode.enable_index_buffer(cfg.modality.qsa_prealloc_index)
+    qwen4_decode.enable_wide_verify(model, guessing and cfg.modality.mtp_wide_verify)
+    head_prefill.set_tail_capture(guessing and cfg.modality.mtp_head_prefill)
+    return start
+
+
+def held_model_bytes(model: Any, head: Any, mapped: ngram_table.MappedTable | None) -> int:
+    """What the loaded model holds: its arrays, the head's, and the n-gram table's resident
+    scales (numpy arrays, so `parameter_bytes` does not see them) that the plan must count."""
+    return (
+        parameter_bytes(model)
+        + (parameter_bytes(head) if head is not None else 0)
+        + (mapped.resident_bytes if mapped is not None else 0)
+    )
+
+
+def _resident_scales(
+    cfg: EngineConfig,
+    config: dict[str, Any],
+    table: ngram_table.TableInfo | None,
+    kv_bytes: int,
+    max_model_len: int,
+    *,
+    on_disk_bytes: int = 0,
+) -> bool:
+    """Resolve `ngram_resident_scales` against the memory limit and the KV budget the plan
+    will pick, and log the outcome. `on_disk_bytes` is what an expert store leaves in the
+    weight files beyond its cache."""
+    setting = cfg.modality.ngram_resident_scales
+    if table is None:
+        return setting != resident_scales.FALSE
+    limit = cfg.memory_limit_bytes
+    mode = Sizing(cfg.sizing)
+    kv_budget = 0
+    scratch = 0
+    if limit is not None:
+        kv_budget = (
+            cfg.kv_budget_bytes
+            if cfg.kv_budget_bytes is not None
+            else derive_kv_budget(
+                # The recurrent state per sequence is measured by the probe after the load; the
+                # working space below covers it.
+                KvShape(kv_bytes, 0, cfg.max_num_seqs, max_model_len),
+                limit,
+                mode,
+            )
+        )
+        scratch = scratch_bytes(limit, mode)
+    held = (
+        weights_bytes(cfg.model)
+        - table.mapped_nbytes
+        - mtp_head.unused_head_bytes(cfg.model, str(config.get("model_type", "")))
+        - on_disk_bytes
+    )
+    decision = resident_scales.resolve_resident_scales(
+        setting,
+        scales_bytes=table.resident_nbytes,
+        weights_bytes=held,
+        kv_budget_bytes=kv_budget,
+        scratch_bytes=scratch,
+        limit_bytes=limit,
+    )
+    resident_scales.log_decision(decision, setting)
+    return decision.resident
+
+
+def _experts_on_disk(offload: offload_setup.Decision) -> int:
+    """Expert bytes a paged model does not hold: all of them but the cache."""
+    if offload.layout is None:
+        return 0
+    return max(offload.layout.experts_bytes - offload.plan.cache_bytes, 0)
+
+
+def _kv_layers(model: Any) -> int:
+    """Layers of the language model's prompt cache that hold keys and values, counted on the
+    empty cache mlx-vlm builds for it; 0 for a model it can build none for."""
+    from mlx_vlm.models.cache import make_prompt_cache  # noqa: PLC0415
+
+    language_model = getattr(model, "language_model", model)
+    if not hasattr(language_model, "make_cache") and not hasattr(language_model, "layers"):
+        return 0
+    return kv_layer_count(make_prompt_cache(language_model))
+
+
+def _vision(
+    cfg: EngineConfig,
+    table: ngram_table.TableInfo | None,
+    offload: offload_setup.Decision | None = None,
+) -> Handler:
     from silica_engine.modalities.vision import VisionHandler, build_text_side  # noqa: PLC0415
     from silica_engine.modalities.vision_backend import MlxVlmBackend  # noqa: PLC0415
 
@@ -225,21 +419,58 @@ def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
             from mlx_vlm import stream_generate  # noqa: PLC0415
     except ImportError as exc:
         raise _extra_hint("vision", exc) from exc
-    with stage("weights"), ngram_table.mapped_loading(table) as mapped:
-        model, processor = load_vlm(str(cfg.model))
-    compute_dtype.apply(model, cfg.modality.vision_dtype, "vision")
-    if mapped is not None:
-        mapped.dtype = compute_dtype.native_dtype(model) or mapped.dtype
     config = _read_config(cfg.model)
     text_config = config.get("text_config", config)
-    tokenizer: Any = getattr(processor, "tokenizer", processor)
-    model_type = str(config.get("model_type", ""))
-    batched = vision_batched(cfg.modality, model_type)
-    head = _mtp_head(cfg, model, model_type) if batched else None
     try:
         kv_bytes = kv_bytes_per_token(text_config)
     except (KeyError, ValueError):
         kv_bytes = 0
+    max_model_len = cfg.max_model_len or int(
+        text_config.get("max_position_embeddings", FALLBACK_MAX_MODEL_LEN)
+    )
+    paged = offload is not None and offload.enabled
+    resident_scales = _resident_scales(
+        cfg,
+        config,
+        table,
+        kv_bytes,
+        max_model_len,
+        on_disk_bytes=_experts_on_disk(offload) if paged and offload is not None else 0,
+    )
+    with (
+        stage("weights"),
+        ngram_table.mapped_loading(table, resident_scales=resident_scales) as mapped,
+        qwen4_layout.loading(qwen4_layout.detect_checkpoint(cfg.model, config)),
+    ):
+        model, processor = load_vlm(str(cfg.model), lazy=paged)
+    installed = None
+    offload_report = offload.report() if offload is not None else None
+    if paged and offload is not None:
+        with stage("offload"):
+            installed = offload_setup.install(
+                model, offload, vision=True, usage=offload_setup.usage_path(cfg)
+            )
+            mx.eval(model.parameters())
+    if mapped is not None and table is not None and table.per_head:
+        _verify_heads(cfg, mapped, model)
+    compute_dtype.apply(model, cfg.modality.vision_dtype, "vision")
+    if mapped is not None:
+        mapped.dtype = compute_dtype.native_dtype(model) or mapped.dtype
+    tokenizer: Any = getattr(processor, "tokenizer", processor)
+    model_type = str(config.get("model_type", ""))
+    batched = vision_batched(cfg.modality, model_type)
+    if batched and cfg.fast_path:
+        _accelerate_vision(model)
+    head = _mtp_head(cfg, model, model_type) if batched else None
+    long_context = _decode_patches(cfg, model, guessing=head is not None) if batched else None
+    held = held_model_bytes(model, head, mapped)
+    concurrency = vision_concurrency(cfg.modality, model_type)
+    if installed is not None and offload is not None:
+        # The tables of the expert store are not parameters; the plan must count them. No more
+        # rows run at once than the cache was sized for.
+        offload_report = installed.store.report(held)
+        held += installed.store.nbytes
+        concurrency = min(concurrency, offload.rows_per_step)
     return VisionHandler(
         model=model,
         processor=processor,
@@ -252,20 +483,38 @@ def _vision(cfg: EngineConfig, table: ngram_table.TableInfo | None) -> Handler:
             processor,
             image_cache_bytes=cfg.modality.vision_image_cache_bytes,
             prefill_rows=cfg.modality.vision_prefill_rows,
-            mtp=mtp.MtpDecoder(model, head) if head is not None else None,
+            prefill=_prefill_settings(cfg),
+            sizing=Sizing(cfg.sizing),
+            activation_bytes_per_token=_prefill_activation(text_config),
+            calibrated_activation_bytes_per_token=cfg.activation_bytes_per_token or 0,
+            mtp=mtp.MtpDecoder(
+                model,
+                head,
+                sampling=cfg.modality.mtp_sampling,
+                long_context_tokens=long_context,
+                prefill_head=cfg.modality.mtp_head_prefill,
+                cost_recovery=cfg.modality.mtp_cost_recovery,
+                draft_vocab=cfg.modality.mtp_draft_vocab,
+                stop_tokens=_stop_tokens(tokenizer),
+            )
+            if head is not None
+            else None,
         )
         if batched
         else None,
-        concurrency=vision_concurrency(cfg.modality, model_type),
+        concurrency=concurrency,
         kv_bytes_per_token=kv_bytes,
+        kv_layers=_kv_layers(model),
         samplers=SamplerFactory(SamplingDefaults.from_model(cfg.model), len(tokenizer)),
         media=MediaDir(_media_dir(cfg)),
         options=cfg.modality,
-        model_bytes=parameter_bytes(model) + (parameter_bytes(head) if head is not None else 0),
-        max_model_len=cfg.max_model_len
-        or int(text_config.get("max_position_embeddings", FALLBACK_MAX_MODEL_LEN)),
+        model_bytes=held,
+        max_model_len=max_model_len,
+        offload=installed,
+        offload_report=offload_report,
         tokens_per_image=tokens_per_image(config.get("vision_config", {}), cfg.modality),
         default_template_kwargs=cfg.chat_template_kwargs,
+        thinking_budget=cfg.thinking_budget,
     )
 
 

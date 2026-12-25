@@ -15,6 +15,7 @@ from mlx import nn
 from mlx.utils import tree_flatten
 
 from silica_engine import log
+from silica_engine.modalities.mlx_peak import PassPeak
 
 PAD_ID: Final = 0
 # A batch whose longest member is at least this long is not padded for much shorter ones.
@@ -27,6 +28,13 @@ BUCKET_MIN_FILL: Final = 0.5
 # Measured on an M2 Max (Qwen3-Embedding-0.6B, 4-bit): +33-38% tokens/s from one text to 32
 # texts, because the GPU has no bfloat16 arithmetic; the 4-bit weights themselves are shared.
 HALF_TWIN_MAX_BYTES: Final = 1024**3
+
+
+# What a pass of a full token budget costs is measured on a pass of 1/PASS_SAMPLE_DIVISOR of it,
+# over at most PASS_SAMPLE_ROWS rows, and scaled up: measuring the full pass would need the very
+# memory the measurement is for.
+PASS_SAMPLE_DIVISOR: Final = 8
+PASS_SAMPLE_ROWS: Final = 8
 
 
 class UnsupportedArchitecture(ValueError):
@@ -178,3 +186,34 @@ def project_to_vocab(model: Any, hidden: mx.array) -> mx.array:
     if getattr(model, "lm_head", None) is not None:
         return cast(mx.array, model.lm_head(hidden))
     return cast(mx.array, body_of(model).embed_tokens.as_linear(hidden))
+
+
+class PassBudget:
+    """Tokens one forward pass may hold: the full budget, lowered to what the memory given to the
+    pass holds once the cost of a token is measured.
+
+    A pass pads its rows to the longest, so its memory follows `rows x width` tokens whatever
+    they say. A request alone always runs, so a pass never holds less than one row.
+    """
+
+    def __init__(self, full_tokens: int, max_rows: int, max_width: int) -> None:
+        self._full = full_tokens
+        self._rows = max(1, min(max_rows, PASS_SAMPLE_ROWS))
+        self._width = max(1, min(max_width, full_tokens // (PASS_SAMPLE_DIVISOR * self._rows)))
+        self.tokens = full_tokens
+        self.bytes_per_token = 0
+
+    def measure(self, run: Callable[[list[list[int]]], object], token_id: int) -> int:
+        """Run `run` on a sample batch, keep what a padded token cost and return what a pass of
+        the full budget costs, or 0 when the sample raised MLX's memory by nothing."""
+        sample = [[token_id] * self._width for _ in range(self._rows)]
+        with PassPeak() as peak:
+            run(sample)
+        tokens = self._rows * self._width
+        self.bytes_per_token = -(-peak.growth_bytes // tokens)
+        return self.bytes_per_token * self._full
+
+    def bind(self, budget_bytes: int) -> None:
+        """Hold the passes to `budget_bytes`; 0, or a model not measured, keeps the full budget."""
+        if self.bytes_per_token > 0 and budget_bytes > 0:
+            self.tokens = max(1, min(self._full, budget_bytes // self.bytes_per_token))

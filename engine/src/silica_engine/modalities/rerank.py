@@ -26,6 +26,7 @@ from silica_engine.modalities.kinds import Kind
 from silica_engine.modalities.lm_pool import (
     HALF_TWIN_MAX_BYTES,
     Bodies,
+    PassBudget,
     live_batches,
     pooled_states,
     project_to_vocab,
@@ -73,6 +74,7 @@ class RerankHandler:
         self._no = int(tokenizer.convert_tokens_to_ids("no"))
         self._prefix = list(tokenizer.encode(PREFIX))
         self._suffix = list(tokenizer.encode(SUFFIX))
+        self._pass = PassBudget(BATCH_TOKEN_BUDGET, options.max_batch, options.max_input_tokens)
 
     def describe(self) -> Description:
         return Description(
@@ -87,6 +89,24 @@ class RerankHandler:
         pair = [*self._prefix, self._yes, *self._suffix]
         hidden = pooled_states(self._model, [pair], self._bodies)
         mx.eval(project_to_vocab(self._model, hidden.astype(self._bodies.native_dtype)))
+
+    def measure_pass(self) -> int:
+        """Bytes a pass of BATCH_TOKEN_BUDGET tokens raises memory by, measured on a smaller one."""
+        self.warm_up()
+        return self._pass.measure(self._score, self._yes)
+
+    def bind_pass_memory(self, budget_bytes: int) -> None:
+        self._pass.bind(budget_bytes)
+
+    def _score(self, pairs: Sequence[Sequence[int]]) -> list[float]:
+        """P(yes) of each pair, evaluated."""
+        hidden = pooled_states(self._model, pairs, self._bodies)
+        logits = project_to_vocab(self._model, hidden.astype(self._bodies.native_dtype))
+        logits = logits.astype(mx.float32)
+        two = mx.stack([logits[:, self._no], logits[:, self._yes]], axis=-1)
+        probability = mx.softmax(two, axis=-1)[:, 1]
+        mx.eval(probability)
+        return [float(value) for value in cast(list[float], probability.tolist())]
 
     def prepare(self, op: Rerank) -> Prepared[RerankJob]:
         if not op.query.strip():
@@ -162,16 +182,10 @@ class RerankHandler:
         owners = [k for k, (job, _) in enumerate(entries) for _ in job.data.pairs]
         scores = [0.0] * len(flat)
         for batch in live_batches(
-            [len(p) for p in flat], owners, dead, self._options.max_batch, BATCH_TOKEN_BUDGET
+            [len(p) for p in flat], owners, dead, self._options.max_batch, self._pass.tokens
         ):
-            hidden = pooled_states(self._model, [flat[i] for i in batch], self._bodies)
-            logits = project_to_vocab(self._model, hidden.astype(self._bodies.native_dtype))
-            logits = logits.astype(mx.float32)
-            two = mx.stack([logits[:, self._no], logits[:, self._yes]], axis=-1)
-            probability = mx.softmax(two, axis=-1)[:, 1]
-            mx.eval(probability)
-            for slot, value in zip(batch, cast(list[float], probability.tolist()), strict=True):
-                scores[slot] = float(value)
+            for slot, value in zip(batch, self._score([flat[i] for i in batch]), strict=True):
+                scores[slot] = value
         start = 0
         for k, (job, ctx) in enumerate(entries):
             count = len(job.data.pairs)

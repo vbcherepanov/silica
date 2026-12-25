@@ -36,9 +36,11 @@ from mlx_lm.models.cache import (
 )
 
 from silica_engine import log
+from silica_engine.disk_budget import DirLock, DiskGuard
 
 BLOCK_TOKENS: Final = 32
-DEFAULT_SPILL_BACKLOG_BYTES: Final = 2 * 1024**3
+# Entries waiting for the disk may hold at least this share of the KV budget in RAM.
+SPILL_BACKLOG_KV_SHARE: Final = 0.25
 # A disk entry must save at least this much time per reuse, reading it back included; shorter
 # prefixes cost less to compute again than the disk space they would take.
 DISK_MIN_SAVED_S: Final = 1.0
@@ -63,6 +65,12 @@ _TMP_SUFFIX: Final = ".tmp.safetensors"
 
 Tokens = npt.NDArray[np.uint32]
 KVState = list[Any]
+
+
+def spill_backlog_bytes(cache_ram_bytes: int, kv_budget_bytes: int) -> int:
+    """RAM that entries waiting to be written may hold: the cache's own RAM, or a share of the
+    KV budget when an explicit small cache RAM would leave the queue unusable."""
+    return max(cache_ram_bytes, int(kv_budget_bytes * SPILL_BACKLOG_KV_SHARE))
 
 
 def model_fingerprint(model_dir: Path) -> str:
@@ -117,6 +125,8 @@ class _Entry:
     file_bytes: int = 0
     spilling: bool = False
     spill_failed: bool = False
+    # Kept in RAM beyond the cap until the write queue has room for it.
+    deferred: bool = False
     supersedes: list[str] = field(default_factory=list)
 
 
@@ -135,6 +145,8 @@ class CacheCounters:
     spills: int = 0
     disk_loads: int = 0
     dropped: int = 0
+    deferred: int = 0
+    disk_full: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,14 +361,23 @@ class PrefixCache:
         min_tokens: int,
         disk_dir: Path | None,
         disk_cap_bytes: int,
-        spill_backlog_bytes: int = DEFAULT_SPILL_BACKLOG_BYTES,
+        spill_backlog_bytes: int | None = None,
+        defer_bytes: int | None = None,
         disk_min_saved_s: float = DISK_MIN_SAVED_S,
+        disk_guard: DiskGuard | None = None,
+        disk_lock: DirLock | None = None,
     ) -> None:
         self._log = log.get("prefix_cache")
         self._ram_cap = ram_cap_bytes
         self._min_tokens = max(min_tokens, BLOCK_TOKENS)
         self._disk_cap = disk_cap_bytes
-        self._spill_backlog = spill_backlog_bytes
+        self._disk_guard = disk_guard
+        self._disk_lock = disk_lock
+        # Default: what the RAM tier itself may hold.
+        self._spill_backlog = ram_cap_bytes if spill_backlog_bytes is None else spill_backlog_bytes
+        # Entries that wait in RAM for room in the write queue: bounded like the queue itself.
+        self._defer_budget = self._spill_backlog if defer_bytes is None else defer_bytes
+        self._deferred_bytes = 0
         self._disk_min_saved_s = disk_min_saved_s
         self._entries: dict[str, _Entry] = {}
         self._by_chain: dict[int, set[str]] = {}
@@ -409,6 +430,11 @@ class PrefixCache:
         return self._pending_spills
 
     @property
+    def deferred_bytes(self) -> int:
+        """RAM held beyond the cap by entries that wait for room in the write queue."""
+        return self._deferred_bytes
+
+    @property
     def spilling_bytes(self) -> int:
         """RAM held by entries that are being written out: it cannot be taken back until the
         write is done."""
@@ -439,9 +465,13 @@ class PrefixCache:
         """Whether an entry of `nbytes` may join the entries waiting to be written: they stay in
         RAM until written, so their total is bounded, not their number. One is always taken, or
         an entry bigger than the bound could never be kept."""
-        if self._worker is None:
+        if self._worker is None or self._disk_full():
             return False
         return self._spilling_bytes == 0 or self._spilling_bytes + nbytes <= self._spill_backlog
+
+    def _disk_full(self) -> bool:
+        """Whether the volume is short of its reserve, so nothing more may be written."""
+        return self._disk_guard is not None and self._disk_guard.is_full()
 
     # --- startup -------------------------------------------------------------------------------
 
@@ -715,6 +745,7 @@ class PrefixCache:
             if not np.array_equal(other.tokens, entry.tokens[: len(other.tokens)]):
                 continue
             if other.cache is not None:
+                self._undefer(other)
                 other.cache = None
                 self._ram_bytes -= other.nbytes
             if other.on_disk:
@@ -734,16 +765,70 @@ class PrefixCache:
         """Evict until the RAM tier plus `incoming` bytes fits its cap. An entry larger than the
         cap never fits: it is not worth evicting everything else for it."""
         incoming = min(incoming, self._ram_cap)
-        while self._ram_bytes - self._spilling_bytes + incoming > self._ram_cap:
-            victim = self._lru(lambda e: e.cache is not None and not e.spilling)
+        if self._ram_cap == 0:
+            # Memory is short: nothing waits for the disk any longer.
+            self._drop_deferred()
+        while self._ram_bytes - self._spilling_bytes - self._deferred_bytes + incoming > (
+            self._ram_cap
+        ):
+            victim = self._lru(lambda e: e.cache is not None and not e.spilling and not e.deferred)
             if victim is None:
                 return
             if victim.on_disk:
                 victim.cache = None
                 self._ram_bytes -= victim.nbytes
-            elif not self._start_spill(victim):
+            elif not (self._start_spill(victim) or self._defer(victim)):
+                self._log.info(
+                    "entry_dropped", entry=victim.id, tokens=len(victim.tokens), bytes=victim.nbytes
+                )
                 self._forget(victim)
                 self.counters.dropped += 1
+
+    def _defer(self, entry: _Entry) -> bool:
+        """Keep `entry` in RAM until the write queue has room, instead of dropping it. Only when
+        the disk would take it and the queue is merely busy; the deferred entries have a budget
+        of their own and give way to memory pressure."""
+        if (
+            self._ram_cap == 0
+            or entry.spill_failed
+            or not self.worth_disk(len(entry.tokens), entry.nbytes)
+            or self._worker is None
+            or self._disk_full()
+            or self._deferred_bytes + entry.nbytes > self._defer_budget
+        ):
+            return False
+        entry.deferred = True
+        self._deferred_bytes += entry.nbytes
+        self.counters.deferred += 1
+        self._log.info(
+            "entry_deferred", entry=entry.id, tokens=len(entry.tokens), bytes=entry.nbytes
+        )
+        return True
+
+    def _undefer(self, entry: _Entry) -> None:
+        if entry.deferred:
+            entry.deferred = False
+            self._deferred_bytes -= entry.nbytes
+
+    def _drop_deferred(self) -> None:
+        for entry in [e for e in self._entries.values() if e.deferred]:
+            self._undefer(entry)
+            self._log.info(
+                "entry_dropped",
+                entry=entry.id,
+                tokens=len(entry.tokens),
+                bytes=entry.nbytes,
+                reason="memory",
+            )
+            self._forget(entry)
+            self.counters.dropped += 1
+
+    def _promote_deferred(self) -> None:
+        """Hand deferred entries to the write queue as it frees up, most recent first."""
+        while self._deferred_bytes:
+            waiting = [e for e in self._entries.values() if e.deferred]
+            if not self._start_spill(max(waiting, key=lambda e: e.last_used)):
+                return
 
     def _start_spill(self, entry: _Entry) -> bool:
         if (
@@ -753,9 +838,14 @@ class PrefixCache:
             or entry.spilling
             or entry.spill_failed
             or not self.worth_disk(len(entry.tokens), entry.nbytes)
-            or not self._spill_has_room(entry.nbytes)
         ):
             return False
+        if self._disk_full():
+            self.counters.disk_full += 1
+            return False
+        if not self._spill_has_room(entry.nbytes):
+            return False
+        self._undefer(entry)
         entry.spilling = True
         self._pending_spills += 1
         self._spilling_bytes += entry.nbytes
@@ -821,6 +911,7 @@ class PrefixCache:
     def _forget(self, entry: _Entry) -> None:
         """Remove an entry from both tiers."""
         had_file = entry.on_disk
+        self._undefer(entry)
         if entry.cache is not None:
             entry.cache = None
             self._ram_bytes -= entry.nbytes
@@ -871,6 +962,7 @@ class PrefixCache:
             self.counters.spills += 1
             self._drop_superseded(entry)
             self._enforce_disk()
+        self._promote_deferred()
         self._enforce_ram()
 
     def _drop_superseded(self, entry: _Entry) -> None:
@@ -923,6 +1015,10 @@ class PrefixCache:
             self._readahead.stop()
             self._readahead.join(timeout=WORKER_JOIN_MIN_S)
             self._readahead = None
+        if self._disk_lock is not None:
+            self._disk_lock.release()
+            self._disk_lock = None
         self._entries.clear()
         self._by_chain.clear()
         self._ram_bytes = 0
+        self._deferred_bytes = 0

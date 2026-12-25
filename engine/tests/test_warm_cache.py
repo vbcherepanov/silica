@@ -17,7 +17,7 @@ from silica_engine.app import DeferredTokenizer, load_tokenizers
 from silica_engine.guided.lazy import LazyGuides
 from silica_engine.modalities.errors import UnsupportedFeature
 from silica_engine.protocol import GrammarSpec, ResponseFormat
-from silica_engine.warm_cache import ProbeResult, WarmCache, source_digest
+from silica_engine.warm_cache import PROBE_SCHEMA, ProbeResult, WarmCache, source_digest
 
 PROBE = ProbeResult(
     kv_bytes_per_token=114688,
@@ -62,6 +62,26 @@ def test_a_probe_written_before_memory_costs_were_measured_is_measured_again(
     del body["probe"]["kv_layers"], body["probe"]["activation_bytes_per_token"]
     path.write_text(json.dumps(body))
     assert WarmCache(tmp_path / "cache", model_dir).read_probe() is None
+
+
+def test_a_probe_that_counted_every_cache_layer_is_measured_again(
+    model_dir: Path, tmp_path: Path
+) -> None:
+    """Before the schema field the probe counted the recurrent layers of a hybrid model too."""
+    cache = WarmCache(tmp_path / "cache", model_dir)
+    cache.write_probe(PROBE)
+    (path,) = (tmp_path / "cache").rglob("probe.json")
+    body = json.loads(path.read_text())
+    assert body["schema"] == PROBE_SCHEMA
+    del body["schema"]
+    path.write_text(json.dumps(body))
+    assert WarmCache(tmp_path / "cache", model_dir).read_probe() is None
+    body["schema"] = PROBE_SCHEMA - 1
+    path.write_text(json.dumps(body))
+    assert WarmCache(tmp_path / "cache", model_dir).read_probe() is None
+    body["schema"] = PROBE_SCHEMA
+    path.write_text(json.dumps(body))
+    assert WarmCache(tmp_path / "cache", model_dir).read_probe() == PROBE
 
 
 def test_no_cache_directory_means_no_cache(model_dir: Path) -> None:

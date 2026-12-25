@@ -31,6 +31,7 @@ from silica_engine.llamacpp.translate import (
     FINISH_CANCELLED,
     StreamState,
     chat_body,
+    chat_kwargs,
     completion_body,
 )
 from silica_engine.modalities.errors import UnsupportedFeature
@@ -45,6 +46,15 @@ from silica_engine.protocol import (
     Step,
     Tokenize,
 )
+from silica_engine.reasoning import apply_reasoning_effort
+from silica_engine.thinking_policy import (
+    OFF,
+    UNLIMITED,
+    BudgetSetting,
+    Resolved,
+    template_can_reason,
+)
+from silica_engine.thinking_policy import resolve as resolve_budget
 
 MAX_TOP_LOGPROBS: Final = 20
 MS_PER_S: Final = 1000.0
@@ -85,13 +95,17 @@ class LlamaService:
         max_waiting: int,
         slots: int,
         template_kwargs: dict[str, Any],
+        chat_template: str = "",
+        thinking_budget: BudgetSetting = OFF,
     ) -> None:
+        self._thinking_budget = thinking_budget
         self._client = client
         self._emit = emit
         self._max_model_len = max_model_len
         self._max_waiting = max_waiting
         self._slots = slots
         self._template_kwargs = template_kwargs
+        self._chat_template = chat_template
         self._streams: dict[str, Stream] = {}
         # Ids of generates between dispatch and the end of their worker; a cancel is only
         # recorded for these, so `_cancelled` is bounded by the live requests.
@@ -182,7 +196,11 @@ class LlamaService:
         body: dict[str, Any] = {"messages": op.messages}
         if op.tools:
             body["tools"] = op.tools
-        kwargs = {**self._template_kwargs, **(op.chat_template_kwargs or {})}
+        kwargs = apply_reasoning_effort(
+            self._chat_template,
+            {**self._template_kwargs, **(op.chat_template_kwargs or {})},
+            op.reasoning_effort,
+        )
         if kwargs:
             body["chat_template_kwargs"] = kwargs
         try:
@@ -245,8 +263,18 @@ class LlamaService:
                 self._inflight.discard(op.id)
             self.counters.end(prompt_tokens, completion_tokens)
 
-    def _prepare(self, op: Generate) -> tuple[str, dict[str, Any], int, str]:
-        """Route, request body, prompt length and the text to echo, after the context check."""
+    def _budget(self, op: Generate, max_tokens: int) -> Resolved:
+        """The reasoning budget of a chat request. An automatic one applies only where the chat
+        template can open a reasoning block with the request's template arguments."""
+        resolved = resolve_budget(op.thinking_budget, self._thinking_budget, max_tokens)
+        if not resolved.automatic:
+            return resolved
+        kwargs = chat_kwargs(op, self._template_kwargs, self._chat_template)
+        return resolved if template_can_reason(self._chat_template, kwargs) else UNLIMITED
+
+    def _prepare(self, op: Generate) -> tuple[str, dict[str, Any], int, str, Resolved]:
+        """Route, request body, prompt length, the text to echo and the reasoning budget, after
+        the context check."""
         chat = op.kind == "chat"
         echo_text = ""
         if chat:
@@ -274,8 +302,13 @@ class LlamaService:
             )
         max_tokens = op.max_tokens if op.max_tokens is not None else left
         if chat:
-            return CHAT_ROUTE, chat_body(op, max_tokens, self._template_kwargs), prompt_len, ""
-        return COMPLETION_ROUTE, completion_body(op, prompt, max_tokens), prompt_len, echo_text
+            budget = self._budget(op, max_tokens)
+            body = chat_body(
+                op, max_tokens, self._template_kwargs, self._chat_template, budget=budget.limit
+            )
+            return CHAT_ROUTE, body, prompt_len, "", budget
+        body = completion_body(op, prompt, max_tokens)
+        return COMPLETION_ROUTE, body, prompt_len, echo_text, UNLIMITED
 
     def _is_cancelled(self, request_id: str) -> bool:
         with self._lock:
@@ -299,8 +332,14 @@ class LlamaService:
         return state.prompt_tokens, state.completion_tokens
 
     def _run(self, op: Generate, arrived: float) -> tuple[int, int]:
-        route, body, prompt_len, echo_text = self._prepare(op)
-        state = StreamState(op.id, prompt_len, chat=op.kind == "chat")
+        route, body, prompt_len, echo_text, budget = self._prepare(op)
+        state = StreamState(
+            op.id,
+            prompt_len,
+            chat=op.kind == "chat",
+            thinking_budget=budget.limit,
+            thinking_budget_auto=budget.automatic,
+        )
         if self._is_cancelled(op.id):
             return self._finish_unstarted(op.id, prompt_len, state, arrived)
         try:
@@ -336,6 +375,19 @@ class LlamaService:
             self._emit(Step(d=[state.failure("internal", reason)]))
         else:
             self._emit(Step(d=[state.final(None, queue_ms)]))
+        usage = state.usage()
+        self._log.info(
+            "gguf_request_stats",
+            id=op.id,
+            fin=FINISH_CANCELLED if was_cancelled else state.finish,
+            prompt_tokens=usage.prompt_tokens,
+            cached_tokens=usage.cached_tokens,
+            completion_tokens=usage.completion_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+            thinking_budget=usage.thinking_budget,
+            thinking_budget_auto=usage.thinking_budget_auto,
+            thinking_cut=usage.thinking_cut,
+        )
         return state.prompt_tokens, state.completion_tokens
 
 

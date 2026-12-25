@@ -46,15 +46,17 @@ from silica_engine.guided.guard import Guard
 from silica_engine.keepwarm import KeepWarm
 from silica_engine.memory import (
     MemoryGovernor,
+    PeakWindow,
     Pressure,
     Reading,
     SwapPolicy,
     SwapWatch,
     Verdict,
 )
+from silica_engine.offload import blocks as offload_blocks
 from silica_engine.prefix_cache import PrefixCache, common_prefix
 from silica_engine.priority import rank
-from silica_engine.prompt import THINKING_NONE
+from silica_engine.prompt import THINKING_INSIDE, THINKING_NONE
 from silica_engine.protocol import (
     Delta,
     DeltaError,
@@ -69,6 +71,7 @@ from silica_engine.protocol import (
 )
 from silica_engine.sampling import LogitsProcessor, Sampler, SamplerFactory, SeededSampler
 from silica_engine.textstream import CHANNEL_CONTENT, Chunk, TextPipeline
+from silica_engine.thinking import Budget, BudgetProcessor, Markers, markers_of
 
 if TYPE_CHECKING:
     from silica_engine.guided.factory import Compiled
@@ -140,6 +143,10 @@ class Submission:
     guide: Compiled | None = None
     thinking: str = THINKING_NONE
     stable_prefix: int = 0
+    # Tokens the reply may reason before the end of the thinking block is forced; None: no limit.
+    thinking_budget: int | None = None
+    # Whether the engine derived that budget from the request's length.
+    budget_automatic: bool = False
 
 
 @dataclass(slots=True, eq=False)
@@ -160,6 +167,12 @@ class Sequence:
     guide: Compiled | None = None
     thinking: str = THINKING_NONE
     guard: Guard | None = None
+    thinking_budget: BudgetProcessor | None = None
+    budget_limit: int | None = None
+    budget_automatic: bool = False
+    # The same budget followed in Python over the tokens the sequence emitted: what it forced.
+    budget_tally: Budget | None = None
+    reasoning_tokens: int = 0
     stable_prefix: int = 0
     checkpoint_at: int = 0
     # Tokens its prompt shares with requests that wait for its prefill to get there; the id of the
@@ -179,6 +192,8 @@ class Sequence:
     queue_s: float = 0.0
     prefill_s: float = 0.0
     prefill_started: float = 0.0
+    # Memory peaks while the request runs, for the sizing self-check.
+    peak_window: PeakWindow | None = None
 
     @property
     def length(self) -> int:
@@ -269,12 +284,15 @@ class Scheduler:
         self._governor = governor
         self._cache = cache
         self._checkpoints = _needs_checkpoints(model)
+        self._offload = offload_blocks.store_of(model)
         self._samplers = samplers
         self._guides = guides
         self._emit = emit
         self._prefill_rate = max(prefill_tokens_per_s, 1.0)
         cache.set_prefill_rate(self._prefill_rate)
         self._machine = make_text_state_machine(tokenizer)
+        self._markers = markers_of(tokenizer)
+        self._answer_markers = markers_of(tokenizer, with_suffix=False)
         self._stop_tokens = [[token] for token in sorted(tokenizer.eos_token_ids)]
         self._log = log.get("scheduler")
 
@@ -295,7 +313,7 @@ class Scheduler:
         self._extract_room = 0
         self._last_stats = 0.0
         self._swap_watch = SwapWatch()
-        self._swap_policy = SwapPolicy()
+        self._swap_policy = SwapPolicy(governor.idle_slack_bytes)
         self._swap_shedding = False
         self._counters = _Counters()
         self._draft_stats = DraftStats()
@@ -412,6 +430,7 @@ class Scheduler:
             stop=sub.stop,
             tools=sub.tools,
         )
+        budget = self._budget_of(sub)
         seq = Sequence(
             id=sub.id,
             prompt=sub.tokens,
@@ -428,13 +447,30 @@ class Scheduler:
             plan=None if sub.guide is not None else self._draft_plan(sub.sampling),
             guide=sub.guide,
             thinking=sub.thinking,
+            budget_limit=budget,
+            budget_automatic=budget is not None and sub.budget_automatic,
             stable_prefix=sub.stable_prefix,
         )
+        markers = self._budget_markers(seq)
+        if budget is not None and markers is not None:
+            seq.budget_tally = Budget(budget, markers, inside=sub.thinking == THINKING_INSIDE)
         self._order += 1
         self._by_id[seq.id] = seq
         heapq.heappush(self._waiting, (self._rank(seq), seq.order, seq))
         if self._early_cancels.take(seq.id):
             self._cancel(seq.id)
+
+    def _budget_of(self, sub: Submission) -> int | None:
+        """The reasoning budget that applies to `sub`: none for a request that cannot reason (the
+        template closed the block, or the model has no such block)."""
+        if sub.thinking_budget is None or self._markers is None or sub.thinking == THINKING_NONE:
+            return None
+        return sub.thinking_budget
+
+    def _budget_markers(self, seq: Sequence) -> Markers | None:
+        """The tokens that close the block. A constrained answer takes no newline after them: the
+        grammar decides what comes first."""
+        return self._markers if seq.guide is None else self._answer_markers
 
     def _rank(self, seq: Sequence) -> float:
         return rank(seq.priority, seq.arrived, self._config.priority_aging_s)
@@ -477,7 +513,11 @@ class Scheduler:
         reading = self._net_of_foreign_swap(reading)
         self._cache.set_ram_cap(self._governor.cache_target_bytes(reading))
         if reading.pressure >= Pressure.CRITICAL or self._governor.must_shed(reading):
+            if self._offload is not None:
+                self._offload.shed()
             mx.clear_cache()
+        elif self._offload is not None and reading.pressure < Pressure.WARNING:
+            self._offload.regrow()
         self._enforce_swap_limit(reading)
         verdict = self._governor.assess(reading)
         if (verdict is Verdict.PREEMPT or self._governor.must_shed(reading)) and self._release():
@@ -774,6 +814,8 @@ class Scheduler:
             seq.cached_tokens = reused
             seq.queue_s = now - seq.arrived
             seq.admitted_at = now
+            if seq.peak_window is None:
+                seq.peak_window = self._governor.open_window()
             self._counters.prompt_tokens += len(seq.prompt)
         if lane is None:
             lane = self._open_lane()
@@ -784,6 +826,14 @@ class Scheduler:
             seq.guard = self._guides.guard(seq.guide, seq.thinking)
             seq.guard.replay(seq.generated)
             processors.append(seq.guard)
+        markers = self._budget_markers(seq)
+        if seq.budget_limit is not None and markers is not None:
+            # Replayed like the guard: a restart after a preemption carries on where it left off.
+            seq.thinking_budget = BudgetProcessor(
+                seq.budget_limit, markers, inside=seq.thinking == THINKING_INSIDE
+            )
+            seq.thinking_budget.replay(seq.generated)
+            processors.insert(len(seq.logits_processors), seq.thinking_budget)
         options: dict[str, Any] = {
             "max_tokens": [seq.remaining],
             "caches": [hit.cache] if hit is not None else None,
@@ -823,13 +873,20 @@ class Scheduler:
         A cache that cannot be trimmed serves a request only if everything in it is a prefix of
         the request, so the state after a finished sequence helps nothing but its own repeat.
         The state after the part of the prompt that the last message does not influence helps
-        every request that starts with it: same system prompt, same tools, same earlier turns."""
+        every request that starts with it: same system prompt, same tools, same earlier turns.
+        When the last message is most of the prompt, the state at the end of the prompt is kept
+        instead: the request that comes again, or a longer one that starts with it, skips it all."""
         # Two tokens at least stay behind the checkpoint: with only the last one left the prompt
         # is processed in a single pass, and no state of exactly `at` tokens exists to keep.
         last_at = len(seq.prompt) - MIN_TOKENS_AFTER_CHECKPOINT
         at = seq.stable_prefix
         if seq.shared_prefix:
             at = min(max(at, seq.shared_prefix), last_at)
+        elif last_at - at > max(at - reused, 0):
+            # The last message is the bulk of the prompt (a document, a single long question):
+            # the state at the end of the prompt serves its repeat and the turns that extend it,
+            # and saves more than the little that comes before the message.
+            at = last_at
         if (
             not (self._checkpoints or seq.shared_prefix)
             or seq.generated
@@ -1065,6 +1122,9 @@ class Scheduler:
     ) -> tuple[list[Chunk], str | None]:
         """The text a token adds, and how the sequence ends if it does."""
         chunks: list[Chunk] = []
+        seq.reasoning_tokens += seq.pipeline.reasoning
+        if seq.budget_tally is not None:
+            seq.budget_tally.observe(token)
         if seq.echo_text is not None:
             chunks.append((CHANNEL_CONTENT, seq.echo_text))
             seq.echo_text = None
@@ -1124,10 +1184,15 @@ class Scheduler:
     def _seal(self, seq: Sequence, reason: str, delta: Delta) -> None:
         total = time.monotonic() - seq.arrived
         delta.fin = reason
+        cut = seq.budget_tally is not None and seq.budget_tally.cut
         delta.usage = Usage(
             prompt_tokens=len(seq.prompt),
             completion_tokens=len(seq.generated),
             cached_tokens=seq.cached_tokens,
+            reasoning_tokens=seq.reasoning_tokens,
+            thinking_budget=seq.budget_limit,
+            thinking_budget_auto=seq.budget_automatic,
+            thinking_cut=cut,
         )
         delta.timing = Timing(
             queue_ms=seq.queue_s * 1000.0,
@@ -1136,6 +1201,42 @@ class Scheduler:
         )
         if seq.pipeline.tool_calls:
             delta.tool_calls = seq.pipeline.tool_calls
+        self._log.info(
+            "chat_request_stats",
+            id=seq.id,
+            fin=reason,
+            prompt_tokens=len(seq.prompt),
+            cached_tokens=seq.cached_tokens,
+            completion_tokens=len(seq.generated),
+            queue_s=round(seq.queue_s, 4),
+            prefill_s=round(seq.prefill_s, 4),
+            decode_s=round(max(total - seq.queue_s - seq.prefill_s, 0.0), 4),
+            preemptions=seq.preemptions,
+            reasoning_tokens=seq.reasoning_tokens,
+            thinking_budget=seq.budget_limit,
+            thinking_budget_auto=seq.budget_automatic,
+            thinking_cut=cut,
+        )
+        self._log_sizing(seq)
+
+    def _log_sizing(self, seq: Sequence) -> None:
+        """Planned against measured memory of one finished request: the sizing self-check."""
+        if seq.peak_window is None:
+            return
+        peaks = self._governor.close_window(seq.peak_window)
+        seq.peak_window = None
+        hard = self._governor.ceilings.hard_limit_bytes
+        self._log.info(
+            "sizing_request",
+            id=seq.id,
+            sizing=self._governor.sizing.value,
+            kv_reserved=self._governor.lane_cost_bytes(1, len(seq.prompt) + seq.max_tokens),
+            kv_peak=peaks.kv_bytes,
+            footprint_peak=peaks.footprint_bytes,
+            working_peak=peaks.working_bytes,
+            reserve=self._governor.reserve_bytes,
+            headroom_min=hard - peaks.footprint_bytes if hard > 0 else None,
+        )
 
     # --- cancellation and failure --------------------------------------------------------------
 
@@ -1248,6 +1349,10 @@ class Scheduler:
                 peak_memory_bytes=int(mx.get_peak_memory()),
                 mlx_cache_bytes=int(mx.get_cache_memory()),
                 footprint_bytes=reading.footprint_bytes,
+                footprint_peak_bytes=self._governor.peaks.footprint_bytes,
+                working_peak_bytes=self._governor.peaks.working_bytes,
+                kv_peak_bytes=self._governor.peaks.kv_bytes,
+                activation_bytes_per_token=self._governor.costs.activation_bytes_per_token,
                 swapped_bytes=reading.swapped_bytes,
                 prefix_ram_bytes=cache.ram_bytes,
                 prefix_ram_entries=cache.ram_entries,
@@ -1258,6 +1363,9 @@ class Scheduler:
                 prefix_cached_tokens_total=cache.counters.cached_tokens,
                 spills_total=cache.counters.spills,
                 disk_loads_total=cache.counters.disk_loads,
+                prefix_dropped_total=cache.counters.dropped,
+                prefix_deferred_total=cache.counters.deferred,
+                prefix_disk_full_total=cache.counters.disk_full,
                 preemptions_total=self._counters.preemptions,
                 prompt_tokens_total=self._counters.prompt_tokens,
                 generation_tokens_total=self._counters.generation_tokens,
@@ -1266,5 +1374,6 @@ class Scheduler:
                 draft_tokens_total=self._draft_stats.drafted,
                 draft_accepted_total=self._draft_stats.accepted,
                 draft_passes_total=self._draft_stats.passes,
+                offload=self._offload.frame() if self._offload is not None else None,
             )
         )

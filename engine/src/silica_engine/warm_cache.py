@@ -23,12 +23,15 @@ from typing import Any, Final
 
 import mlx.core as mx
 
-from silica_engine import __version__, log
+from silica_engine import __version__, disk_budget, log
 from silica_engine.prefix_cache import model_fingerprint
+from silica_engine.sizing import Sizing
 
 CACHE_SUBDIR: Final = ".warm"
 TOKENIZER_FILE: Final = "tokenizers.pkl"
 PROBE_FILE: Final = "probe.json"
+# Raised when a field of the probe changes its meaning: 2 counts only the layers that hold KV.
+PROBE_SCHEMA: Final = 2
 FASTPATH_FILE: Final = "fastpath.json"
 FUSED_SUFFIX: Final = ".safetensors"
 FUSED_FILE: Final = f"fused{FUSED_SUFFIX}"
@@ -95,8 +98,15 @@ def _stat_line(path: Path) -> str:
 
 
 class WarmCache:
-    def __init__(self, root: Path | None, model_dir: Path, variant: str = "") -> None:
+    def __init__(
+        self,
+        root: Path | None,
+        model_dir: Path,
+        variant: str = "",
+        sizing: Sizing = Sizing.FIXED,
+    ) -> None:
         self._logger = log.get("warm_cache")
+        self._sizing = sizing
         self._dir: Path | None = None
         self._environment = ""
         self._tokenizer_key = ""
@@ -136,7 +146,7 @@ class WarmCache:
             return None
         try:
             raw = json.loads((self._dir / PROBE_FILE).read_text())
-            if raw["environment"] != self._environment:
+            if raw["environment"] != self._environment or raw.get("schema") != PROBE_SCHEMA:
                 return None
             return ProbeResult(**raw["probe"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -144,7 +154,9 @@ class WarmCache:
 
     def write_probe(self, probe: ProbeResult) -> None:
         if self._dir is not None:
-            body = json.dumps({"environment": self._environment, "probe": asdict(probe)})
+            body = json.dumps(
+                {"environment": self._environment, "schema": PROBE_SCHEMA, "probe": asdict(probe)}
+            )
             self._write(self._dir / PROBE_FILE, body.encode())
 
     # --- fast path ---------------------------------------------------------------------------
@@ -184,6 +196,12 @@ class WarmCache:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def _free_margin(self, volume_bytes: int) -> int:
+        """Free space a saved copy of the weights must leave on the cache volume."""
+        if self._sizing is Sizing.AUTO:
+            return disk_budget.reserve_bytes(volume_bytes)
+        return FUSED_FREE_MARGIN_BYTES
+
     def write_fused_weights(
         self,
         settings: str,
@@ -204,7 +222,8 @@ class WarmCache:
             for stale in self._dir.glob(f"fused.*.tmp{FUSED_SUFFIX}"):
                 with contextlib.suppress(OSError):
                     stale.unlink()
-            if shutil.disk_usage(self._dir).free < size + FUSED_FREE_MARGIN_BYTES:
+            usage = shutil.disk_usage(self._dir)
+            if usage.free < size + self._free_margin(usage.total):
                 return False
             # MLX appends the suffix itself unless the name already ends with it.
             temporary = self._dir / f"fused.{os.getpid()}.tmp{FUSED_SUFFIX}"

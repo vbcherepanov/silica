@@ -27,6 +27,7 @@ SCHEMA = {
     "scratch_bytes",
     "supported",
     "reason",
+    "features",
 }
 
 

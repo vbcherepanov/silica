@@ -34,6 +34,7 @@ from silica_engine.modalities.kinds import Kind
 from silica_engine.modalities.lm_pool import (
     HALF_TWIN_MAX_BYTES,
     Bodies,
+    PassBudget,
     live_batches,
     pooled_states,
 )
@@ -74,6 +75,7 @@ class EmbeddingHandler:
         self._model_bytes = model_bytes + self._bodies.extra_bytes
         self._options = options
         self._vocab_size = vocab_size
+        self._pass = PassBudget(BATCH_TOKEN_BUDGET, options.max_batch, options.max_input_tokens)
 
     def describe(self) -> Description:
         return Description(
@@ -86,6 +88,16 @@ class EmbeddingHandler:
     def warm_up(self) -> None:
         """Compile the kernels now, so the first request does not pay for it."""
         pooled_states(self._model, [[self._eos_id] * WARMUP_TOKENS], self._bodies)
+
+    def measure_pass(self) -> int:
+        """Bytes a pass of BATCH_TOKEN_BUDGET tokens raises memory by, measured on a smaller one."""
+        self.warm_up()
+        return self._pass.measure(
+            lambda batch: pooled_states(self._model, batch, self._bodies), self._eos_id
+        )
+
+    def bind_pass_memory(self, budget_bytes: int) -> None:
+        self._pass.bind(budget_bytes)
 
     def prepare(self, op: Embed) -> Prepared[EmbedJob]:
         if op.items is not None:
@@ -162,7 +174,7 @@ class EmbeddingHandler:
         owners = [k for k, (job, _) in enumerate(entries) for _ in job.data.sequences]
         pooled = np.empty((len(flat), self._hidden_size), dtype=np.float32)
         for batch in live_batches(
-            [len(s) for s in flat], owners, dead, self._options.max_batch, BATCH_TOKEN_BUDGET
+            [len(s) for s in flat], owners, dead, self._options.max_batch, self._pass.tokens
         ):
             states = pooled_states(self._model, [flat[i] for i in batch], self._bodies)
             pooled[batch] = np.array(states.astype(mx.float32))

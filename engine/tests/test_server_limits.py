@@ -77,3 +77,53 @@ def test_the_default_max_tokens_is_clamped_to_the_kv_budget() -> None:
     reader, scheduler, _ = _reader()
     reader._generate(_op())
     assert scheduler.submitted[0].max_tokens == KV_TOKENS_ALONE - PROMPT_TOKENS
+
+
+def _reader_with(setting: Any) -> tuple[RequestReader, _Scheduler]:
+    reader, scheduler, _ = _reader()
+    reader._thinking_budget = setting
+    return reader, scheduler
+
+
+def test_the_automatic_budget_is_half_of_an_explicit_max_tokens() -> None:
+    reader, scheduler = _reader_with("auto")
+    reader._generate(_op(max_tokens=1000))
+    assert (scheduler.submitted[0].thinking_budget, scheduler.submitted[0].budget_automatic) == (
+        500,
+        True,
+    )
+
+
+def test_the_automatic_budget_is_half_of_the_room_left_without_max_tokens() -> None:
+    reader, scheduler = _reader_with("auto")
+    reader._generate(_op())
+    room = KV_TOKENS_ALONE - PROMPT_TOKENS
+    assert scheduler.submitted[0].max_tokens == room
+    assert scheduler.submitted[0].thinking_budget == room // 2
+    assert scheduler.submitted[0].budget_automatic
+
+
+def test_a_request_budget_or_off_overrides_the_automatic_one() -> None:
+    reader, scheduler = _reader_with("auto")
+    reader._generate(_op(max_tokens=1000, thinking_budget=64))
+    reader._generate(_op(max_tokens=1000, thinking_budget="off"))
+    reader._generate(_op(max_tokens=1000, thinking_budget=0))
+    budgets = [(s.thinking_budget, s.budget_automatic) for s in scheduler.submitted]
+    assert budgets == [(64, False), (None, False), (0, False)]
+
+
+def test_a_server_number_or_off_applies_and_a_request_can_ask_for_auto() -> None:
+    reader, scheduler = _reader_with(300)
+    reader._generate(_op(max_tokens=1000))
+    reader._generate(_op(max_tokens=1000, thinking_budget="auto"))
+    off_reader, off_scheduler = _reader_with("off")
+    off_reader._generate(_op(max_tokens=1000))
+    budgets = [(s.thinking_budget, s.budget_automatic) for s in scheduler.submitted]
+    assert budgets == [(300, False), (500, True)]
+    assert off_scheduler.submitted[0].thinking_budget is None
+
+
+def test_a_reader_built_without_a_setting_sets_no_budget() -> None:
+    reader, scheduler, _ = _reader()
+    reader._generate(_op(max_tokens=1000))
+    assert scheduler.submitted[0].thinking_budget is None

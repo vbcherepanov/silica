@@ -11,9 +11,12 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from silica_engine import compute_dtype as dtypes
-from silica_engine import moe_routing
+from silica_engine import jail, moe_routing, sizing
 from silica_engine.modalities import options as modality_options
 from silica_engine.modalities.kinds import MEDIA_KINDS, Kind, UnsupportedModel, detect_kind
+from silica_engine.thinking_policy import DEFAULT_SETTING as DEFAULT_THINKING_BUDGET
+from silica_engine.thinking_policy import BudgetSetting
+from silica_engine.thinking_policy import parse_setting as parse_thinking_budget
 
 DEFAULT_MAX_NUM_SEQS = 32
 DEFAULT_MAX_LANES = 2
@@ -25,8 +28,8 @@ DEFAULT_LANE_WASTE_FRACTION = 0.25
 DEFAULT_PREFILL_SHARE = 0.5
 DEFAULT_ADMISSION_GATHER_MS = 3.0
 DEFAULT_CACHE_RAM_FRACTION = 0.30
-DEFAULT_CACHE_DISK_BYTES = 48 * 1024**3
 DEFAULT_CACHE_MIN_TOKENS = 64
+CACHE_DISK_AUTO = "auto"
 # Least time one reuse of a disk entry must save, reading it back included (seconds).
 DEFAULT_CACHE_DISK_MIN_SAVED_S = 1.0
 DEFAULT_MAX_WAITING = 1024
@@ -48,6 +51,9 @@ DRAFT_MODES = (DRAFT_OFF, DRAFT_LOOKUP)
 DEFAULT_DRAFT = DRAFT_LOOKUP
 # Kinds a folder of GGUF weights can serve, through a llama-server child.
 LLAMA_CPP_KINDS = ("chat", "embedding")
+# Kinds whose models can keep their experts on disk; `auto` is decided by the folder.
+OFFLOAD_KINDS = ("chat", "vision", "auto")
+DEFAULT_OFFLOAD = sizing.DEFAULT_OFFLOAD.value
 
 
 _STANDBY_OWNED = frozenset({"socket", "parent_pid", "log_level", "standby", "op"})
@@ -65,6 +71,15 @@ class EngineConfig:
     memory_limit_bytes: int | None = None
     hard_limit_bytes: int | None = None
     swap_limit_bytes: int = DEFAULT_SWAP_LIMIT_BYTES
+    sizing: str = sizing.DEFAULT_SIZING.value
+    # Working memory the gateway measured on earlier runs of this model; None: no measurement.
+    working_reserve_bytes: int | None = None
+    # Working memory per prompt token the gateway kept from earlier runs; None: no measurement.
+    activation_bytes_per_token: int | None = None
+    # Experts of a mixture-of-experts model on disk behind a cache: auto, on or off.
+    offload: str = DEFAULT_OFFLOAD
+    # The size of that cache; None: derived from the room under the hard limit.
+    offload_cache_bytes: int | None = None
     kv_budget_bytes: int | None = None
     max_num_seqs: int = DEFAULT_MAX_NUM_SEQS
     max_model_len: int | None = None
@@ -77,7 +92,8 @@ class EngineConfig:
     prefill_share: float = DEFAULT_PREFILL_SHARE
     admission_gather_ms: float = DEFAULT_ADMISSION_GATHER_MS
     cache_dir: Path | None = None
-    cache_disk_bytes: int = DEFAULT_CACHE_DISK_BYTES
+    # None: sized from the free space of the cache volume when the cache is built.
+    cache_disk_bytes: int | None = None
     fused_cache_bytes: int = DEFAULT_FUSED_CACHE_BYTES
     cache_ram_bytes: int | None = None
     cache_min_tokens: int = DEFAULT_CACHE_MIN_TOKENS
@@ -96,6 +112,7 @@ class EngineConfig:
     load_strategy: str = DEFAULT_LOAD_STRATEGY
     draft: str = DEFAULT_DRAFT
     draft_seeded: bool = False
+    thinking_budget: BudgetSetting = DEFAULT_THINKING_BUDGET
     log_level: str = "info"
     modality: modality_options.ModalityOptions = field(
         default_factory=modality_options.ModalityOptions
@@ -123,6 +140,7 @@ class EngineConfig:
             "kv_budget_bytes": self.kv_budget_bytes,
             "max_model_len": self.max_model_len,
             "cache_ram_bytes": self.cache_ram_bytes,
+            "offload_cache_bytes": self.offload_cache_bytes,
         }
         for name, optional in optional_positive.items():
             if optional is not None and optional <= 0:
@@ -131,15 +149,20 @@ class EngineConfig:
             raise ConfigError("lane_waste_fraction must be within [0, 1]")
         if not 0 < self.prefill_share <= 1:
             raise ConfigError("prefill_share must be within (0, 1]")
+        if isinstance(self.thinking_budget, int) and self.thinking_budget < 0:
+            raise ConfigError(f"thinking_budget must be >= 0, got {self.thinking_budget}")
         non_negative = {
-            "cache_disk_bytes": self.cache_disk_bytes,
+            "cache_disk_bytes": self.cache_disk_bytes or 0,
             "fused_cache_bytes": self.fused_cache_bytes,
             "swap_limit_bytes": self.swap_limit_bytes,
+            "working_reserve_bytes": self.working_reserve_bytes or 0,
+            "activation_bytes_per_token": self.activation_bytes_per_token or 0,
             "admission_gather_ms": self.admission_gather_ms,
         }
         for name, amount in non_negative.items():
             if amount < 0:
                 raise ConfigError(f"{name} must be >= 0")
+
         self._check_choices()
         if (
             self.hard_limit_bytes is not None
@@ -157,6 +180,15 @@ class EngineConfig:
         ):
             raise ConfigError(f"{self.model} has no config.json")
         self._check_moe()
+        self._check_offload()
+
+    def _check_offload(self) -> None:
+        if self.offload != sizing.Offload.ON:
+            return
+        if self.modality.kind not in OFFLOAD_KINDS:
+            raise ConfigError("offload applies to chat and vision models only")
+        if not self.sizes_automatically:
+            raise ConfigError("offload needs --sizing auto")
 
     def _check_moe(self) -> None:
         if self.modality.kind not in {"chat", "auto"}:
@@ -171,6 +203,8 @@ class EngineConfig:
     def _check_choices(self) -> None:
         choices = {
             "draft": (self.draft, DRAFT_MODES),
+            "sizing": (self.sizing, sizing.SIZING_MODES),
+            "offload": (self.offload, sizing.OFFLOAD_MODES),
             "compute_dtype": (self.compute_dtype, dtypes.MODES),
             "moe_rescale": (self.moe_rescale, moe_routing.RESCALE_MODES),
         }
@@ -185,7 +219,11 @@ class EngineConfig:
 
     @property
     def disk_cache_enabled(self) -> bool:
-        return self.cache_dir is not None and self.cache_disk_bytes > 0
+        return self.cache_dir is not None and self.cache_disk_bytes != 0
+
+    @property
+    def sizes_automatically(self) -> bool:
+        return self.sizing == sizing.Sizing.AUTO
 
     def with_memory_ceilings(self, physical_bytes: int) -> EngineConfig:
         """Fill in whichever of the two memory limits was not given.
@@ -193,7 +231,13 @@ class EngineConfig:
         The MLX limit covers weights, KV and scratch; the hard limit covers the whole process,
         which also holds the interpreter and the tokenizers. With neither given the engine
         takes a fixed share of physical memory instead of whatever happens to be free.
+
+        Automatic sizing leaves the MLX limit open when only the hard limit is known: it is
+        derived from the measured runtime once the interpreter has its imports
+        (`with_runtime`).
         """
+        if self.sizes_automatically:
+            return self._with_automatic_ceilings(physical_bytes)
         memory = self.memory_limit_bytes
         hard = self.hard_limit_bytes
         if memory is None and hard is not None:
@@ -209,12 +253,58 @@ class EngineConfig:
             hard = memory + PROCESS_OVERHEAD_BYTES
         return dataclasses.replace(self, memory_limit_bytes=memory, hard_limit_bytes=hard)
 
+    def _with_automatic_ceilings(self, physical_bytes: int) -> EngineConfig:
+        hard = self.hard_limit_bytes
+        if hard is None:
+            # An explicit MLX limit has no measured runtime to add yet: the fixed overhead is
+            # the only amount known before the interpreter is under its ceiling.
+            hard = (
+                self.memory_limit_bytes + PROCESS_OVERHEAD_BYTES
+                if self.memory_limit_bytes is not None
+                else int(physical_bytes * DEFAULT_MEMORY_FRACTION)
+            )
+        return dataclasses.replace(self, hard_limit_bytes=hard)
+
+    def with_runtime(self, runtime_bytes: int, hard_limit_bytes: int | None = None) -> EngineConfig:
+        """The configuration with its MLX limit settled: an explicit one stays, a missing one
+        is what the hard limit leaves over the measured runtime footprint. `hard_limit_bytes`
+        is the limit actually in force when it differs from the requested one."""
+        hard = hard_limit_bytes or self.hard_limit_bytes
+        if self.memory_limit_bytes is not None or hard is None or not self.sizes_automatically:
+            return self
+        if runtime_bytes <= 0:
+            memory = hard - PROCESS_OVERHEAD_BYTES
+        else:
+            memory = sizing.mlx_limit(hard, runtime_bytes)
+        if memory <= 0:
+            raise ConfigError(
+                f"hard_limit_bytes ({hard}) leaves no memory for a model: the engine without "
+                f"one already takes {runtime_bytes} bytes"
+            )
+        return dataclasses.replace(self, memory_limit_bytes=memory)
+
 
 class _RaisingParser(argparse.ArgumentParser):
     """A parser for frames, not for a terminal: a bad option is an error, never an exit."""
 
     def error(self, message: str) -> NoReturn:
         raise ConfigError(message)
+
+
+def _thinking_budget(value: str) -> BudgetSetting:
+    try:
+        return parse_thinking_budget(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _bytes_or_auto(value: str) -> int | None:
+    if value == CACHE_DISK_AUTO:
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a byte count or {CACHE_DISK_AUTO!r}") from exc
 
 
 def build_parser(
@@ -228,7 +318,47 @@ def build_parser(
     parser.add_argument("--parent-pid", type=int)
     parser.add_argument("--memory-limit-bytes", type=int)
     parser.add_argument("--hard-limit-bytes", type=int)
-    parser.add_argument("--swap-limit-bytes", type=int, default=DEFAULT_SWAP_LIMIT_BYTES)
+    parser.add_argument(
+        "--swap-limit-bytes",
+        type=int,
+        default=None,
+        help="default: a share of physical memory (--sizing auto) or 1 GiB (--sizing fixed)",
+    )
+    parser.add_argument(
+        "--sizing",
+        choices=sizing.SIZING_MODES,
+        default=sizing.DEFAULT_SIZING.value,
+        help="auto derives memory amounts from the machine, the model and measurements; fixed "
+        "keeps the byte amounts of earlier versions",
+    )
+    parser.add_argument(
+        "--working-reserve-bytes",
+        type=int,
+        default=None,
+        help="working memory measured on earlier runs of this model: kept free of weights and "
+        "KV when it is above the engine's own reserve (--sizing auto)",
+    )
+    parser.add_argument(
+        "--activation-bytes-per-token",
+        type=int,
+        default=None,
+        help="working memory one prompt token cost on earlier runs of this model: replaces the "
+        "engine's own estimate until its prompt passes measure more (--sizing auto)",
+    )
+    parser.add_argument(
+        "--offload",
+        choices=sizing.OFFLOAD_MODES,
+        default=DEFAULT_OFFLOAD,
+        help="keep the experts of a mixture-of-experts model on disk behind a cache in memory: "
+        "auto does it only for a model that does not fit under its limit, on always, off never",
+    )
+    parser.add_argument(
+        "--offload-cache-bytes",
+        type=int,
+        default=None,
+        help="size of the expert cache (default: all the room the hard limit leaves next to "
+        "the KV budget)",
+    )
     parser.add_argument("--kv-budget-bytes", type=int)
     parser.add_argument("--max-num-seqs", type=int, default=DEFAULT_MAX_NUM_SEQS)
     parser.add_argument("--max-model-len", type=int)
@@ -247,7 +377,14 @@ def build_parser(
         "prompt, so a burst is prefilled as one batch; 0 starts at once",
     )
     parser.add_argument("--cache-dir", type=Path)
-    parser.add_argument("--cache-disk-bytes", type=int, default=DEFAULT_CACHE_DISK_BYTES)
+    parser.add_argument(
+        "--cache-disk-bytes",
+        type=_bytes_or_auto,
+        default=None,
+        metavar="BYTES|auto",
+        help="disk budget of the prefix cache (0 disables); default and auto: sized from the "
+        "free space of the cache volume",
+    )
     parser.add_argument(
         "--fused-cache-bytes",
         type=int,
@@ -310,6 +447,16 @@ def build_parser(
         "differs from the same seed without drafts)",
     )
     parser.add_argument(
+        "--thinking-budget",
+        type=_thinking_budget,
+        default=DEFAULT_THINKING_BUDGET,
+        metavar="auto|off|TOKENS",
+        help="most tokens a request may reason before the engine closes its thinking block: "
+        "auto (default) is half of what the request may generate, off is no limit, a number is "
+        "that many tokens (0 closes the block at once); a request's own thinking_budget "
+        "overrides it",
+    )
+    parser.add_argument(
         "--log-level", choices=["debug", "info", "warning", "error"], default="info"
     )
     modality_options.add_arguments(parser)
@@ -351,6 +498,17 @@ def config_from_load(
     return _config_from(parser.parse_args(argv))
 
 
+def _swap_limit(requested: int | None, mode: str) -> int:
+    if requested is not None:
+        return requested
+    if mode != sizing.Sizing.AUTO:
+        return DEFAULT_SWAP_LIMIT_BYTES
+    try:
+        return sizing.swap_limit(jail.physical_memory_bytes())
+    except jail.JailError as exc:
+        raise ConfigError(f"cannot size the swap limit: {exc}") from exc
+
+
 def _config_from(args: argparse.Namespace) -> EngineConfig:
     try:
         template_kwargs = json.loads(args.chat_template_kwargs)
@@ -387,7 +545,12 @@ def _config_from(args: argparse.Namespace) -> EngineConfig:
         parent_pid=args.parent_pid,
         memory_limit_bytes=args.memory_limit_bytes,
         hard_limit_bytes=args.hard_limit_bytes,
-        swap_limit_bytes=args.swap_limit_bytes,
+        swap_limit_bytes=_swap_limit(args.swap_limit_bytes, args.sizing),
+        sizing=args.sizing,
+        working_reserve_bytes=args.working_reserve_bytes,
+        activation_bytes_per_token=args.activation_bytes_per_token,
+        offload=args.offload,
+        offload_cache_bytes=args.offload_cache_bytes,
         kv_budget_bytes=args.kv_budget_bytes,
         max_num_seqs=args.max_num_seqs,
         max_model_len=args.max_model_len,
@@ -417,6 +580,7 @@ def _config_from(args: argparse.Namespace) -> EngineConfig:
         load_strategy=args.load_strategy,
         draft=args.draft,
         draft_seeded=args.draft_seeded,
+        thinking_budget=args.thinking_budget,
         log_level=args.log_level,
         modality=options,
     )

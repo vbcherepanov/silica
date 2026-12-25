@@ -9,6 +9,7 @@ from mlx import nn
 
 from silica_engine.fastpath.generic import merge_projections
 from silica_engine.fastpath.qwen3_5 import Qwen35Accelerator
+from silica_engine.fastpath.qwen4 import Qwen4Accelerator
 from silica_engine.fastpath.report import Report
 
 
@@ -22,7 +23,7 @@ class Accelerator(Protocol):
     ) -> Report: ...
 
 
-FAMILIES: tuple[Accelerator, ...] = (Qwen35Accelerator(),)
+FAMILIES: tuple[Accelerator, ...] = (Qwen35Accelerator(), Qwen4Accelerator())
 GENERIC_NAME = "generic"
 
 

@@ -45,6 +45,7 @@ from silica_engine.modalities.runtime import (
 )
 from silica_engine.protocol import RequestError
 from silica_engine.scheduler import FatalEngineError
+from silica_engine.sizing import Sizing
 
 WAIT_S = 5.0
 
@@ -439,8 +440,10 @@ class FakeGovernor:
         self.shed = True
         self.swapped = 7
         self.footprint = 6
-        self.ceilings = SimpleNamespace(swap_limit_bytes=100)
+        self.ceilings = SimpleNamespace(swap_limit_bytes=100, hard_limit_bytes=0)
         self.kv_budget_bytes = 77
+        self.sizing = Sizing.FIXED
+        self.reserve_bytes = 0
 
     failing_reads = 0
 

@@ -34,6 +34,9 @@ _JETSAM_MEMLIMIT_ACTIVE_FATAL: Final = 0x04
 _JETSAM_MEMLIMIT_INACTIVE_FATAL: Final = 0x08
 _JETSAM_PRIORITY_DEFAULT: Final = 180
 _TASK_VM_INFO: Final = 22
+# Words of task_vm_info past the lifetime footprint peak: the kernel returns the revisions that fit
+# the buffer, and a buffer that ends at the peak is answered with a shorter one that leaves it 0.
+_TASK_VM_INFO_TAIL_WORDS: Final = 40
 _SIZE_UNITS: Final = {"": 1, "B": 1, "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4}
 _SIZE_PATTERN: Final = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$")
 _EXIT_USAGE: Final = 2
@@ -149,7 +152,8 @@ def enter(limit_bytes: int) -> int:
 
 
 class _TaskVMInfo(ctypes.Structure):
-    """The leading part of mach's task_vm_info, up to the footprint."""
+    """The leading part of mach's task_vm_info, up to the lifetime footprint peak, and the room
+    the kernel may fill after it (it fills as many revisions as the buffer holds)."""
 
     _pack_ = 4
     _fields_ = (
@@ -173,6 +177,10 @@ class _TaskVMInfo(ctypes.Structure):
         ("compressed_peak", ctypes.c_uint64),
         ("compressed_lifetime", ctypes.c_uint64),
         ("phys_footprint", ctypes.c_uint64),
+        ("min_address", ctypes.c_uint64),
+        ("max_address", ctypes.c_uint64),
+        ("ledger_phys_footprint_peak", ctypes.c_int64),
+        ("later_revisions", ctypes.c_uint32 * _TASK_VM_INFO_TAIL_WORDS),
     )
 
 
@@ -189,7 +197,7 @@ class ProcessMemory:
         self._task = ctypes.c_uint.in_dll(self._libc, "mach_task_self_")
         self._count = ctypes.sizeof(_TaskVMInfo) // ctypes.sizeof(ctypes.c_uint32)
 
-    def footprint_bytes(self) -> int:
+    def _info(self) -> _TaskVMInfo:
         info = _TaskVMInfo()
         count = ctypes.c_uint32(self._count)
         rc = self._libc.task_info(
@@ -197,7 +205,15 @@ class ProcessMemory:
         )
         if rc != 0:
             raise JailError(f"task_info failed with kern_return {rc}")
-        return int(info.phys_footprint)
+        return info
+
+    def footprint_bytes(self) -> int:
+        return int(self._info().phys_footprint)
+
+    def peak_footprint_bytes(self) -> int:
+        """The highest footprint this process has had since it started, load included."""
+        info = self._info()
+        return max(int(info.ledger_phys_footprint_peak), int(info.phys_footprint))
 
 
 class _SwapUsage(ctypes.Structure):

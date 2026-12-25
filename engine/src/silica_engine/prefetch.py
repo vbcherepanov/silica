@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 from typing import Final
 
+from silica_engine import jail, sizing
 from silica_engine.config import EngineConfig
 from silica_engine.modalities.kinds import Kind, detect_kind
 
@@ -72,6 +73,20 @@ class Prefetch:
         return False
 
 
+def max_bytes_for(cfg: EngineConfig, shards: list[Path], physical_bytes: int | None = None) -> int:
+    """How much may be read ahead of the loader: with automatic sizing no more than the weights
+    and a share of physical memory, so a small machine is not filled with pages nobody asked
+    for yet."""
+    if not cfg.sizes_automatically:
+        return MAX_BYTES
+    try:
+        weights = sum(shard.stat().st_size for shard in shards)
+        physical = physical_bytes or jail.physical_memory_bytes()
+    except (OSError, jail.JailError):
+        return MAX_BYTES
+    return sizing.prefetch_max(weights, physical)
+
+
 def shards_of(model_dir: Path) -> list[Path]:
     """The weight files of a model folder, in the order mlx-lm opens them."""
     return sorted(model_dir.glob(SAFETENSORS_GLOB))
@@ -87,6 +102,6 @@ def start_for(cfg: EngineConfig) -> Prefetch | None:
     shards = shards_of(cfg.model)
     if not shards:
         return None
-    prefetch = Prefetch(shards)
+    prefetch = Prefetch(shards, max_bytes_for(cfg, shards))
     prefetch.start()
     return prefetch

@@ -21,12 +21,24 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.utils import load_config, load_tokenizer
 from mlx_lm.utils import load_model as mlx_lm_load_model
 
-from silica_engine import __version__, compute_dtype, fastpath, jail, loader, log, moe_routing
+from silica_engine import (
+    __version__,
+    compute_dtype,
+    disk_budget,
+    fastpath,
+    jail,
+    loader,
+    log,
+    moe_routing,
+    sizing,
+)
 from silica_engine.config import (
     DEFAULT_CACHE_RAM_FRACTION,
     DEFAULT_MEMORY_FRACTION,
+    ConfigError,
     EngineConfig,
 )
+from silica_engine.disk_budget import DiskReader
 from silica_engine.exitcodes import EXIT_FATAL, EXIT_OK
 from silica_engine.guided.lazy import LazyGuides
 from silica_engine.guided.lazy import available as guides_available
@@ -41,22 +53,41 @@ from silica_engine.memory import (
     ProcessCosts,
     SystemPressure,
     apply_limits,
+    kv_layer_count,
     plan_memory,
     split_cache_bytes,
 )
 from silica_engine.modalities.capabilities import GPU, MLX
 from silica_engine.modalities.kinds import Kind, detect_kind
-from silica_engine.prefix_cache import DEFAULT_SPILL_BACKLOG_BYTES, PrefixCache, model_fingerprint
+from silica_engine.offload import setup as offload_setup
+from silica_engine.prefix_cache import PrefixCache, model_fingerprint, spill_backlog_bytes
 from silica_engine.prompt import PromptBuilder, resolve_max_model_len
-from silica_engine.protocol import Bye, Fatal, Limits, ModelInfo, Ready, encode_frame
+from silica_engine.protocol import (
+    Bye,
+    Fatal,
+    Limits,
+    MemoryReport,
+    ModelInfo,
+    OffloadReport,
+    Ready,
+    encode_frame,
+)
 from silica_engine.sampling import SamplerFactory, SamplingDefaults
 from silica_engine.scheduler import FatalEngineError, Scheduler
-from silica_engine.server import Endpoint, Outbox, ParentWatch, RequestReader
+from silica_engine.server import (
+    OUTBOX_MAX_QUEUED_BYTES,
+    Endpoint,
+    Outbox,
+    ParentWatch,
+    RequestReader,
+)
+from silica_engine.sizing import Sizing
 from silica_engine.warm_cache import FusedWeights, ProbeResult, WarmCache, pickle_pair
 
 if TYPE_CHECKING:
     from silica_engine.guided.factory import GuideFactory
     from silica_engine.guided.lazy import Guides
+    from silica_engine.offload import blocks as offload_blocks
 
 OUTBOX_DRAIN_S: Final = 5.0
 # Reported as the load strategy when the weights came from the saved rewritten file.
@@ -76,6 +107,10 @@ class LoadedModel:
     fast_path: fastpath.Report | None = None
     load_strategy: str = ""
     stages: dict[str, float] = field(default_factory=dict)
+    # The expert store of a model whose experts stay on disk, and what the ready frame says of
+    # the experts either way (None: the model has none).
+    offload: offload_blocks.Installed | None = None
+    offload_report: OffloadReport | None = None
 
 
 Probe = ProbeResult
@@ -134,9 +169,12 @@ def _trained_top_k(model: Any) -> int:
     return int(moe_routing.moe_blocks(model)[0].top_k)
 
 
-def _accelerate(model: Any, cfg: EngineConfig, warm: WarmCache) -> fastpath.Report:
+def _accelerate(
+    model: Any, cfg: EngineConfig, warm: WarmCache, *, save: bool = True
+) -> fastpath.Report:
     """Rewrite the model for faster decoding; the self-checks run only the first time the
-    same weights are loaded here, because a pass is a property of weights, software and chip."""
+    same weights are loaded here, because a pass is a property of weights, software and chip.
+    `save` keeps the rewritten weights for the next start."""
     settings = _fast_settings(cfg)
     verified = warm.fastpath_verified(settings)
     report = fastpath.accelerate(
@@ -144,7 +182,7 @@ def _accelerate(model: Any, cfg: EngineConfig, warm: WarmCache) -> fastpath.Repo
     )
     if not verified and report.self_checked:
         warm.write_fastpath_verified(settings)
-    if report.self_checked and not cfg.fast_path_generic:
+    if save and report.self_checked and not cfg.fast_path_generic:
         parameters = dict(tree_flatten(model.parameters()))
         saved_started = time.perf_counter()
         if warm.write_fused_weights(settings, parameters, report.applied, cfg.fused_cache_bytes):
@@ -160,6 +198,7 @@ def cache_variant(cfg: EngineConfig) -> str:
         compute_dtype.cache_tag(cfg.compute_dtype)
         + moe_routing.cache_tag(cfg.model, cfg.moe_active_experts, cfg.moe_rescale)
         + _fast_path_tag(cfg)
+        + offload_setup.cache_tag(cfg)
     )
 
 
@@ -210,18 +249,48 @@ def _restore_rewritten(
     return model, model_config, report, trained_experts
 
 
-def load_model(cfg: EngineConfig, warm: WarmCache | None = None) -> LoadedModel:
+def _load_paged(
+    cfg: EngineConfig, decision: offload_setup.Decision, strategy: str
+) -> tuple[Any, dict[str, Any], int | None, offload_blocks.Installed]:
+    """Load the model without its routed experts and put the paged blocks in: the expert
+    tensors are handed over unread, and whatever is left is read after the blocks that would
+    have held them are gone."""
+    assert decision.layout is not None
+    with loader.loading(strategy, defer=decision.layout.is_expert_tensor):
+        model, model_config = mlx_lm_load_model(cfg.model, True)
+    trained_experts = moe_routing.apply_active_experts(model, cfg.moe_active_experts)
+    installed = offload_setup.install(
+        model,
+        decision,
+        vision=False,
+        fused_kernels=cfg.fast_path_fused_moe,
+        usage=offload_setup.usage_path(cfg),
+    )
+    mx.eval(model.parameters())
+    compute_dtype.apply(model, cfg.compute_dtype, "text")
+    return model, model_config, trained_experts, installed
+
+
+def load_model(
+    cfg: EngineConfig,
+    warm: WarmCache | None = None,
+    decision: offload_setup.Decision | None = None,
+) -> LoadedModel:
     started = time.perf_counter()
     stages: dict[str, float] = {}
     warm = warm or WarmCache(None, cfg.model)
     eos = load_config(cfg.model).get("eos_token_id")
     strategy = loader.resolve_strategy(cfg.load_strategy, cfg.model, cfg.memory_limit_bytes)
     stages["config"] = _since(started)
+    paged = decision is not None and decision.enabled
+    # The rewritten weights a start saves hold every expert: a paged model neither reads nor
+    # writes them.
     saved = (
         warm.fused_weights(_fast_settings(cfg))
-        if cfg.fast_path and not cfg.fast_path_generic and cfg.fused_cache_bytes > 0
+        if cfg.fast_path and not cfg.fast_path_generic and cfg.fused_cache_bytes > 0 and not paged
         else None
     )
+    installed: offload_blocks.Installed | None = None
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenizers") as pool:
         tokenizers = pool.submit(load_tokenizers, cfg.model, eos, warm, stages)
         weights_started = time.perf_counter()
@@ -229,6 +298,9 @@ def load_model(cfg: EngineConfig, warm: WarmCache | None = None) -> LoadedModel:
         if restored is not None:
             model, model_config, report, trained_experts = restored
             strategy = FUSED_STRATEGY
+        elif paged and decision is not None:
+            model, model_config, trained_experts, installed = _load_paged(cfg, decision, strategy)
+            report = None
         else:
             with loader.loading(strategy):
                 model, model_config = mlx_lm_load_model(cfg.model, False)
@@ -241,13 +313,18 @@ def load_model(cfg: EngineConfig, warm: WarmCache | None = None) -> LoadedModel:
         stages["tokenizer_wait"] = _since(waited)
     fast_started = time.perf_counter()
     if restored is None and cfg.fast_path:
-        report = _accelerate(model, cfg, warm)
+        report = _accelerate(model, cfg, warm, save=not paged)
     stages["fastpath"] = _since(fast_started)
     if cfg.moe_rescale != moe_routing.RESCALE_NONE:
         moe_routing.apply_rescale(model, cfg.moe_rescale, trained_experts or _trained_top_k(model))
     model_bytes = sum(
         value.nbytes for _, value in tree_flatten(model.parameters()) if isinstance(value, mx.array)
     )
+    offload_report = decision.report() if decision is not None else None
+    if installed is not None:
+        # The tables of the expert store are not parameters; the plan must count them.
+        offload_report = installed.store.report(int(model_bytes))
+        model_bytes += installed.store.nbytes
     return LoadedModel(
         model=model,
         tokenizer=tokenizer,
@@ -258,6 +335,8 @@ def load_model(cfg: EngineConfig, warm: WarmCache | None = None) -> LoadedModel:
         fast_path=report,
         load_strategy=strategy,
         stages=stages,
+        offload=installed,
+        offload_report=offload_report,
     )
 
 
@@ -280,7 +359,7 @@ def probe_model(loaded: LoadedModel) -> Probe:
     cache, elapsed, logits_width = run()
     peak = int(mx.get_peak_memory())
     bytes_per_token, state_bytes = split_cache_bytes(cache, KV_ALLOC_STEP_TOKENS)
-    layers = len(cache)
+    layers = kv_layer_count(cache)
     cache_bytes = int(sum(entry.nbytes for entry in cache))
     del cache
     _warm_decode(loaded, token)
@@ -343,17 +422,45 @@ def mlx_chat_capabilities(guides: Guides | None) -> dict[str, Any]:
     return capabilities
 
 
-def build_cache(cfg: EngineConfig, plan: MemoryPlan) -> PrefixCache:
+def build_cache(
+    cfg: EngineConfig, plan: MemoryPlan, reader: DiskReader = disk_budget.read_disk_usage
+) -> PrefixCache:
+    """The prefix cache. Its disk tier lives in `<cache_dir>/<fingerprint+variant>`; the budget is
+    the explicit one, else sized from the free space of that volume."""
     disk_dir = None
+    disk_cap = 0
+    guard = None
+    lock = None
+    logger = log.get("app")
     if cfg.disk_cache_enabled and cfg.cache_dir is not None:
-        disk_dir = cfg.cache_dir / (model_fingerprint(cfg.model) + cache_variant(cfg))
+        current = model_fingerprint(cfg.model) + cache_variant(cfg)
+        disk_dir = cfg.cache_dir / current
+        # Own lock first: another engine starting now sees this directory as in use.
+        lock = disk_budget.acquire_own(disk_dir, cfg.model)
+        if lock is None:
+            logger.warning("cache_dir_in_use", directory=str(disk_dir))
+            disk_dir = None
+        else:
+            disk_budget.remove_stale_dirs(cfg.cache_dir, current, cfg.model)
+            disk_cap = disk_budget.resolve_budget(
+                cfg.cache_disk_bytes, cfg.cache_dir, disk_budget.directory_bytes(disk_dir), reader
+            )
+            if disk_cap > 0:
+                guard = disk_budget.DiskGuard(cfg.cache_dir, reader=reader)
+            else:
+                lock.release()
+                lock = None
+                disk_dir = None
     return PrefixCache(
         ram_cap_bytes=plan.cache_ram_bytes,
         min_tokens=cfg.cache_min_tokens,
         disk_min_saved_s=cfg.cache_disk_min_saved_s,
         disk_dir=disk_dir,
-        disk_cap_bytes=cfg.cache_disk_bytes,
-        spill_backlog_bytes=max(plan.cache_ram_bytes, DEFAULT_SPILL_BACKLOG_BYTES),
+        disk_cap_bytes=disk_cap,
+        spill_backlog_bytes=spill_backlog_bytes(plan.cache_ram_bytes, plan.kv_budget_bytes),
+        defer_bytes=plan.cache_ram_bytes,
+        disk_guard=guard,
+        disk_lock=lock,
     )
 
 
@@ -396,8 +503,10 @@ def serve(
     swap: jail.SwapGrowth,
     *,
     warm: WarmCache,
+    runtime_bytes: int = 0,
 ) -> int:
     logger = log.get("app")
+    mode = Sizing(cfg.sizing)
     stages = Stages()
     device = DeviceMemory.detect()
     stages.mark("device")
@@ -422,6 +531,7 @@ def serve(
             max_num_seqs=cfg.max_num_seqs,
             max_model_len=max_model_len,
         ),
+        sizing=mode,
     )
     if plan.clamped:
         logger.warning(
@@ -439,6 +549,7 @@ def serve(
     process = jail.ProcessMemory()
     mx.clear_cache()
     baseline_bytes = process.footprint_bytes()
+    activation = planned_activation(probe.activation_bytes_per_token, cfg, mode)
     governor = MemoryGovernor(
         plan,
         SystemPressure(),
@@ -447,17 +558,20 @@ def serve(
         costs=ProcessCosts(
             baseline_bytes=baseline_bytes,
             kv_layers=probe.kv_layers,
-            activation_bytes_per_token=probe.activation_bytes_per_token,
+            activation_bytes_per_token=activation,
+            runtime_bytes=runtime_bytes,
+            working_floor_bytes=cfg.working_reserve_bytes or 0,
         ),
         ceilings=ceilings,
         process=process,
         swap=swap,
+        sizing=mode,
     )
     cache = build_cache(cfg, plan)
     stages.mark("governor_cache")
     samplers = SamplerFactory(SamplingDefaults.from_model(cfg.model), len(loaded.tokenizer))
     stages.mark("samplers")
-    outbox = Outbox(conn)
+    outbox = Outbox(conn, outbox_bytes(mode, runtime_bytes))
     scheduler = Scheduler(
         model=loaded.model,
         tokenizer=loaded.tokenizer,
@@ -479,6 +593,7 @@ def serve(
         guides=guides,
         max_waiting=cfg.max_waiting,
         max_tokens_alone=governor.max_tokens_alone(),
+        thinking_budget=cfg.thinking_budget,
     )
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: scheduler.stop())
@@ -514,7 +629,32 @@ def serve(
             ),
             load_ms=breakdown_total(breakdown),
             load_breakdown_ms=breakdown,
+            memory=MemoryReport(
+                sizing=mode.value,
+                runtime_bytes=runtime_bytes,
+                baseline_bytes=baseline_bytes,
+                kv_layers=probe.kv_layers,
+                activation_bytes_per_token=activation,
+                kv_requested_bytes=cfg.kv_budget_bytes or 0,
+                kv_planned_bytes=plan.kv_budget_bytes,
+                reserve_bytes=governor.reserve_bytes,
+                pass_reserve_bytes=governor.pass_reserve_bytes,
+                offload=loaded.offload_report,
+            ),
         )
+    )
+    logger.info(
+        "sizing_plan",
+        sizing=mode.value,
+        hard=ceilings.hard_limit_bytes,
+        memory_limit=plan.memory_limit_bytes,
+        runtime=runtime_bytes,
+        baseline=baseline_bytes,
+        reserve=governor.reserve_bytes,
+        working_floor=cfg.working_reserve_bytes or 0,
+        kv_requested=cfg.kv_budget_bytes or 0,
+        kv_planned=plan.kv_budget_bytes,
+        kv_granted=governor.kv_budget_bytes,
     )
     logger.info(
         "ready",
@@ -528,7 +668,7 @@ def serve(
         kv_budget_planned=plan.kv_budget_bytes,
         footprint_baseline=baseline_bytes,
         kv_layers=probe.kv_layers,
-        activation_bytes_per_token=probe.activation_bytes_per_token,
+        activation_bytes_per_token=activation,
         kv_bytes_per_token=probe.kv_bytes_per_token,
         state_bytes_per_seq=probe.state_bytes_per_seq,
         prefill_tokens_per_s=round(probe.prefill_tokens_per_s),
@@ -540,10 +680,47 @@ def serve(
         ParentWatch(cfg.parent_pid, scheduler).start()
 
     code = run_scheduler(scheduler, outbox, close_cache=lambda: cache.close(cfg.shutdown_persist_s))
+    peaks = governor.peaks
+    logger.info(
+        "sizing_summary",
+        sizing=mode.value,
+        hard=ceilings.hard_limit_bytes,
+        baseline=baseline_bytes,
+        reserve=governor.reserve_bytes,
+        kv_granted=governor.kv_budget_bytes,
+        footprint_peak=peaks.footprint_bytes,
+        working_peak=peaks.working_bytes,
+        kv_peak=peaks.kv_bytes,
+    )
     if code == EXIT_OK:
         outbox.send(Bye())
     outbox.close(OUTBOX_DRAIN_S)
     return code
+
+
+def planned_activation(probed: int, cfg: EngineConfig, mode: Sizing) -> int:
+    """Working memory per prompt token the governor plans with. The load-time probe reads a
+    short prompt; automatic sizing also takes what earlier runs measured when that is more."""
+    if mode is not Sizing.AUTO:
+        return probed
+    return max(probed, cfg.activation_bytes_per_token or 0)
+
+
+def outbox_bytes(mode: Sizing, runtime_bytes: int) -> int:
+    """Frames that may wait for a stalled gateway before the connection counts as broken."""
+    if mode is Sizing.AUTO and runtime_bytes > 0:
+        return sizing.outbox_max(runtime_bytes)
+    return OUTBOX_MAX_QUEUED_BYTES
+
+
+def measured_runtime_bytes() -> int:
+    """The footprint of the process with its imports done and no model; 0 when it cannot be
+    read, which sends the sizing back to its fixed overhead."""
+    try:
+        return jail.ProcessMemory().footprint_bytes()
+    except jail.JailError as exc:
+        log.get("app").warning("sizing_fallback", reason=f"runtime footprint unreadable: {exc}")
+        return 0
 
 
 def run_scheduler(scheduler: Scheduler, outbox: Outbox, *, close_cache: Callable[[], None]) -> int:
@@ -571,15 +748,28 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
     log.configure(cfg.log_level)
     logger = log.get("app")
     endpoint = endpoint or Endpoint(cfg.socket)
+    runtime_bytes = measured_runtime_bytes()
+    try:
+        cfg = cfg.with_runtime(
+            runtime_bytes, jail.policed_limit_bytes(cfg.hard_limit_bytes) or None
+        )
+    except ConfigError as exc:
+        logger.error("memory_plan_failed", error=str(exc))
+        endpoint.refuse(f"model load failed: {exc}")
+        return EXIT_FATAL
     kind = detect_kind(cfg.model, cfg.modality.kind)
     if kind is not Kind.CHAT:
         from silica_engine.modalities import entry  # noqa: PLC0415 - only non-chat kinds need it
 
-        return entry.run(cfg, kind, endpoint)
+        return entry.run(cfg, kind, endpoint, runtime_bytes=runtime_bytes)
     swap = jail.SwapGrowth()
     try:
-        warm = WarmCache(cfg.cache_dir, cfg.model, variant=cache_variant(cfg))
-        loaded = load_model(cfg, warm)
+        decision = offload_setup.decide(cfg, load_config(cfg.model), runtime_bytes=runtime_bytes)
+        cfg = decision.apply(cfg)
+        warm = WarmCache(
+            cfg.cache_dir, cfg.model, variant=cache_variant(cfg), sizing=Sizing(cfg.sizing)
+        )
+        loaded = load_model(cfg, warm, decision)
         max_model_len = resolve_max_model_len(
             loaded.config, getattr(loaded.tokenizer, "model_max_length", None), cfg.max_model_len
         )
@@ -606,7 +796,9 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
             return EXIT_OK
         with conn:
             try:
-                return serve(cfg, conn, loaded, max_model_len, swap, warm=warm)
+                return serve(
+                    cfg, conn, loaded, max_model_len, swap, warm=warm, runtime_bytes=runtime_bytes
+                )
             except MemoryConfigError as exc:
                 logger.error("memory_plan_failed", error=str(exc))
                 conn.sendall(encode_frame(Fatal(message=str(exc))))

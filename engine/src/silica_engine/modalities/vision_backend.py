@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import re
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -21,9 +22,19 @@ import mlx.core as mx
 import numpy as np
 
 from silica_engine import log
-from silica_engine.draft.stats import DraftStats
+from silica_engine.draft.stats import DraftStats, RowStats
+from silica_engine.modalities import auto_sizing
 from silica_engine.modalities.kinds import UnsupportedModel
+from silica_engine.modalities.mlx_peak import PassPeak
 from silica_engine.modalities.mtp import MtpDecoder
+from silica_engine.modalities.options import MIN_VISION_PREFILL_TOKENS
+from silica_engine.modalities.qwen4_prefill import (
+    DEFAULT_SETTINGS,
+    PrefillSettings,
+    install_prefill,
+)
+from silica_engine.sizing import Sizing
+from silica_engine.thinking import Budget
 
 Sampler = Callable[[mx.array], mx.array]
 Processor = Callable[[mx.array, mx.array], mx.array]
@@ -57,20 +68,45 @@ class Response(Protocol):
     def finish_reason(self) -> str | None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class KvHeld:
+    """The KV cache of the rows a runner decodes: its size as allocated, and whose rows."""
+
+    nbytes: int = 0
+    uids: frozenset[int] = frozenset()
+
+
 class Runner(Protocol):
     """One batch of requests that share a sampler."""
 
     def insert(
-        self, ids: list[int], *, max_tokens: int, kwargs: dict[str, Any], processors: list[Any]
-    ) -> int: ...
+        self,
+        ids: list[int],
+        *,
+        max_tokens: int,
+        kwargs: dict[str, Any],
+        processors: list[Any],
+        budget: Budget | None = None,
+    ) -> int:
+        """Queue a request. `budget` closes its reasoning block when it runs too long."""
+        ...
 
     def remove(self, uid: int) -> bool: ...
 
     def decode_step(self) -> list[Response]: ...
 
+    def take_stats(self, uid: int) -> RowStats:
+        """The decoding counters of a request, which are not kept after this."""
+        ...
+
     def prefill_step(self) -> dict[int, int]:
         """Advance the prefill; the answer maps the rows whose prefill just ended to the number
         of prompt tokens they took from the prefix cache."""
+        ...
+
+    def kv_held(self) -> KvHeld | None:
+        """The cache of the rows that finished their prefill, as last seen by the engine
+        thread; None when the runner cannot tell (the caller then estimates it)."""
         ...
 
     @property
@@ -100,6 +136,20 @@ class BatchBackend(Protocol):
     def configure_prefix_cache(self, budget_bytes: int, kv_bytes_per_token: int) -> None:
         """Memory for keeping the cache of finished prompts, so a request that starts the same
         way (same images, same leading text) skips most of its prefill. `0` turns it off."""
+        ...
+
+    def bind_working(self, working_bytes: int) -> None:
+        """Memory the plan leaves besides the weights and the KV: bounds a prefill step."""
+        ...
+
+    @property
+    def activation_bytes_per_token(self) -> int:
+        """Working memory one prompt token costs, as the backend plans with it now: the most
+        its passes measured, else what earlier runs measured, else the model's shape."""
+        ...
+
+    def prefix_resident_bytes(self) -> int:
+        """Memory the cache of finished prompts holds now."""
         ...
 
     def wired(self) -> AbstractContextManager[Any]:
@@ -168,6 +218,9 @@ PATCHED_ATTRIBUTES: Final = (
     "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._qsa_attention",
     "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._linear",
     "mlx_vlm.models.qwen4_exp.language:Qwen4ExpBatchInvariantForward._linears",
+    "mlx_vlm.models.qwen4_exp.language:_row_invariant_quantized_projection",
+    "mlx_vlm.models.qwen4_exp.language:Qwen4ExpNGramEmbedding.__call__",
+    "mlx_vlm.generate.ar:PromptProcessingBatch.prompt_step",
 )
 
 
@@ -308,10 +361,14 @@ def install_plain_projections() -> None:
 
 PREFIX_BLOCK_TOKENS: Final = 8
 MIN_PREFIX_BLOCKS: Final = 32
+# Prompt passes that are not measured: the first one of an engine sets up kernels and buffers.
+WARMUP_PASSES: Final = 1
+# A pass shorter than this says little about the cost of a token (the chat probe reads as many).
+ACTIVATION_SAMPLE_MIN_TOKENS: Final = 256
 # A model with recurrent layers cannot rebuild a prompt from blocks: its cache is kept whole, one
 # snapshot per prompt and one per reply. The memory budget bounds their size; this bounds their
 # number (mlx-vlm keeps two, which one conversation already fills).
-PREFIX_SNAPSHOTS: Final = 32
+PREFIX_SNAPSHOTS: Final = auto_sizing.FIXED_PREFIX_SNAPSHOTS
 WHOLE_SNAPSHOTS: Final = "exact"
 MEDIA_KEYS: Final = ("audio", "video", "second_per_grid_ts")
 
@@ -625,6 +682,29 @@ def install_prefix_reuse() -> None:
     generator.prefix_reuse_installed = True
 
 
+@dataclass(frozen=True, slots=True)
+class _PromptColumns:
+    """How far the prompt batch being read has come."""
+
+    batch: Any
+    done: int
+    rows: int
+
+
+def _prompt_columns(generator: Any) -> _PromptColumns | None:
+    """The prompt batch of mlx-vlm's generator and its progress; None between prompts, and
+    when this mlx-vlm does not keep the progress where it is expected (nothing is measured)."""
+    batch = getattr(generator, "_prompt_batch", None)
+    done = getattr(batch, "_processed_prompt_columns", None)
+    if batch is None or done is None:
+        return None
+    return _PromptColumns(batch, int(done), len(batch.uids))
+
+
+def _cache_states(batch: Any) -> list[Any]:
+    return [entry.state for entry in batch.prompt_cache if hasattr(entry, "state")]
+
+
 class _Runner:
     def __init__(
         self,
@@ -633,20 +713,40 @@ class _Runner:
         *,
         whole_snapshots: bool = False,
         mtp: MtpDecoder | None = None,
+        on_pass: Callable[[int, int], None] | None = None,
     ) -> None:
         self._inner = inner
         self._mtp = mtp
         self._manager = manager
         self._whole = whole_snapshots
         self._uids: set[int] = set()
+        self._rows: dict[int, RowStats] = {}
+        # Told the tokens and the working memory of each measured prompt pass; None: no measuring.
+        self._on_pass = on_pass
+        self._held = KvHeld()
 
     def insert(
-        self, ids: list[int], *, max_tokens: int, kwargs: dict[str, Any], processors: list[Any]
+        self,
+        ids: list[int],
+        *,
+        max_tokens: int,
+        kwargs: dict[str, Any],
+        processors: list[Any],
+        budget: Budget | None = None,
     ) -> int:
+        if self._mtp is not None:
+            kwargs = self._mtp.prompt_kwargs(kwargs)
         (uid,) = self._inner.insert(
-            [ids], max_tokens=max_tokens, prompt_kwargs=[kwargs], logits_processors=[processors]
+            [ids],
+            max_tokens=max_tokens,
+            prompt_kwargs=[kwargs],
+            logits_processors=[processors],
+            thinking_budget_criteria=[budget],
         )
         self._uids.add(int(uid))
+        self._rows[int(uid)] = RowStats()
+        if self._mtp is not None:
+            self._mtp.prompt_started(int(uid), ids)
         if self._manager is not None:
             _RECORDS[int(uid)] = _Record(
                 self._manager, list(ids), int(kwargs.get("_apc_semantic_hash", 0)), [], self._whole
@@ -655,10 +755,17 @@ class _Runner:
 
     def remove(self, uid: int) -> bool:
         removed = bool(self._inner.remove(uid))
+        if self._mtp is not None:
+            self._mtp.forget(uid)
         _RECORDS.pop(uid, None)
         _drop_deferred(uid)
         self._uids.discard(uid)
+        self._rows.pop(uid, None)
+        self._note_kv()
         return removed
+
+    def take_stats(self, uid: int) -> RowStats:
+        return self._rows.pop(uid, None) or RowStats()
 
     def decode_step(self) -> list[Response]:
         mtp, batch = self._mtp, self._inner._generation_batch
@@ -666,11 +773,20 @@ class _Runner:
         if mtp is not None and lone and mtp.wants(batch):
             return self._mtp_step(mtp, batch)
         responses: list[Response] = self._inner.decode_step()
+        for response in responses:
+            row = self._rows.get(response.uid)
+            if row is not None:
+                row.plain_steps += 1
+            if mtp is not None:
+                mtp.token_sent(response.uid, response.token)
+                if response.finish_reason is not None:
+                    mtp.forget(response.uid)
         if mtp is not None:
             if lone:
-                mtp.plain_step()
+                mtp.plain_step(batch)
             else:
                 mtp.interrupted()
+        self._note_kv()
         return responses
 
     def _mtp_step(self, mtp: MtpDecoder, batch: Any) -> list[Response]:
@@ -681,19 +797,80 @@ class _Runner:
             if record is not None:
                 record.generated.extend(result.tokens)
             if result.reason is not None:
+                mtp.forget(uid)
                 batch.filter([])
+        self._count_pass(uid, mtp)
+        self._note_kv()
         last = len(result.tokens) - 1
         return [
             batch.Response(uid, token, 0.0, result.reason if index == last else None)
             for index, token in enumerate(result.tokens)
         ]
 
+    def _count_pass(self, uid: int, mtp: MtpDecoder) -> None:
+        row, info = self._rows.get(uid), mtp.last
+        if row is None or info is None:
+            return
+        if info.guesses:
+            row.passes += 1
+            row.drafted += info.guesses
+            row.accepted += info.accepted
+            row.long_passes += info.long_context
+        row.pass_tokens += info.sent
+
     def prefill_step(self) -> dict[int, int]:
         self._store_deferred()
         if self._mtp is not None and self._inner.has_pending_prompts:
             self._mtp.interrupted()
-        progress = self._inner.prefill_step()
+        if self._on_pass is None or not self._inner.has_pending_prompts:
+            # With no prompt waiting the step reads nothing: there is no pass to measure, and a
+            # decode step must not pay for the memory counters of one.
+            progress = self._inner.prefill_step()
+        else:
+            progress = self._measured_prefill_step(self._on_pass)
+        self._note_kv()
         return {int(row.uid): int(row.cached_tokens) for row in progress}
+
+    def _measured_prefill_step(self, on_pass: Callable[[int, int], None]) -> Any:
+        """A prefill step whose working memory is measured: how far it raised MLX's memory,
+        less the KV it appended. mlx-vlm leaves the evaluation of a chunk running; it is
+        awaited here so that the peak belongs to this chunk."""
+        from mlx_vlm.models.cache import cache_nbytes  # noqa: PLC0415
+
+        earlier = _prompt_columns(self._inner)
+        kv_before = int(cache_nbytes(earlier.batch.prompt_cache)) if earlier is not None else 0
+        with PassPeak() as peak:
+            progress = self._inner.prefill_step()
+            columns = _prompt_columns(self._inner)
+            if columns is not None:
+                mx.eval(_cache_states(columns.batch))
+        if columns is None:
+            return progress
+        continued = earlier is not None and earlier.batch is columns.batch
+        start = earlier.done if earlier is not None and continued else 0
+        appended = int(cache_nbytes(columns.batch.prompt_cache)) - (kv_before if continued else 0)
+        working = max(0, peak.growth_bytes - max(0, appended))
+        on_pass((columns.done - start) * columns.rows, working)
+        return progress
+
+    def _note_kv(self) -> None:
+        """Remember the size of the decoding rows' cache for the monitor thread, which must
+        not walk a cache the engine thread is changing."""
+        from mlx_vlm.models.cache import cache_nbytes  # noqa: PLC0415
+
+        batch = self._inner._generation_batch
+        if batch is None:
+            self._held = KvHeld()
+            return
+        uids = frozenset(int(uid) for uid in batch.uids)
+        self._held = KvHeld(int(cache_nbytes(batch.prompt_cache)) if uids else 0, uids)
+
+    def kv_held(self) -> KvHeld | None:
+        return self._held
+
+    def set_step(self, tokens: int) -> None:
+        """A new bound of the prefill step; mlx-vlm reads it at every step."""
+        self._inner.prefill_step_size = tokens
 
     def _store_deferred(self) -> None:
         """Store the prompts whose first token has gone out, while no other prompt waits for
@@ -731,9 +908,12 @@ class _Runner:
 
     def close(self) -> None:
         for uid in self._uids:
+            if self._mtp is not None:
+                self._mtp.forget(uid)
             _RECORDS.pop(uid, None)
             _drop_deferred(uid)
         self._uids.clear()
+        self._rows.clear()
         self._inner.close()
 
 
@@ -746,8 +926,22 @@ class MlxVlmBackend:
         image_cache_bytes: int = 0,
         prefill_rows: int = 2,
         mtp: MtpDecoder | None = None,
+        prefill: PrefillSettings = DEFAULT_SETTINGS,
+        sizing: Sizing = Sizing.FIXED,
+        activation_bytes_per_token: int = 0,
+        calibrated_activation_bytes_per_token: int = 0,
     ) -> None:
         self._mtp = mtp
+        self._prefill = prefill
+        self._sizing = sizing
+        # The model's shape gives the first estimate; a measurement replaces it, from earlier
+        # runs (the gateway hands it back) and from this engine's own prompt passes.
+        self._activation_prior = activation_bytes_per_token
+        self._activation_measured = calibrated_activation_bytes_per_token
+        self._passes_measured = 0
+        self._working_bytes = 0
+        self._live_runners: weakref.WeakSet[_Runner] = weakref.WeakSet()
+        self._step_tokens = prefill.step_tokens
         self._model = model
         self._processor = processor
         self._prefill_rows = prefill_rows
@@ -760,6 +954,7 @@ class MlxVlmBackend:
         install_deepstack_merge()
         install_padded_sparse_decode()
         install_plain_projections()
+        install_prefill(model, prefill)
         tower = getattr(model, "vision_tower", None)
         if tower is not None and image_cache_bytes > 0:
             cache_vision_tower(tower, ImageFeatureCache(image_cache_bytes))
@@ -781,9 +976,63 @@ class MlxVlmBackend:
             block_size=PREFIX_BLOCK_TOKENS,
             overrides={
                 "memory_max_gb": budget_bytes / (1 << 30),
-                "checkpoint_entries": PREFIX_SNAPSHOTS,
+                "checkpoint_entries": auto_sizing.snapshot_entries(
+                    budget_bytes, kv_bytes_per_token, self._sizing
+                ),
+                "checkpoint_interval_tokens": self._prefill.checkpoint_tokens,
             },
         )
+
+    def bind_working(self, working_bytes: int) -> None:
+        self._working_bytes = working_bytes
+        self._bound_step()
+
+    @property
+    def activation_bytes_per_token(self) -> int:
+        return self._activation_measured or self._activation_prior
+
+    def _bound_step(self) -> None:
+        step = auto_sizing.prefill_step_tokens(
+            self._prefill.step_tokens,
+            explicit=self._prefill.step_explicit,
+            working=self._working_bytes,
+            activation_bytes_per_token=self.activation_bytes_per_token,
+            floor=MIN_VISION_PREFILL_TOKENS,
+            mode=self._sizing,
+        )
+        if step == self._step_tokens:
+            return
+        log.get("modalities").info(
+            "vision_prefill_step_bounded",
+            configured=self._prefill.step_tokens,
+            step=step,
+            working=self._working_bytes,
+            activation_bytes_per_token=self.activation_bytes_per_token,
+            measured=self._activation_measured > 0,
+        )
+        self._step_tokens = step
+        for runner in list(self._live_runners):
+            runner.set_step(step)
+
+    def _note_pass(self, tokens: int, working_bytes: int) -> None:
+        """One prompt pass was measured. The first pass of the engine also pays for kernels
+        and buffers that are set up once, and a short pass says little per token: neither
+        counts. The most any other pass cost per token is what the step is bounded with."""
+        self._passes_measured += 1
+        if self._passes_measured <= WARMUP_PASSES or tokens < ACTIVATION_SAMPLE_MIN_TOKENS:
+            return
+        per_token = -(-working_bytes // tokens)
+        if per_token <= self._activation_measured:
+            return
+        self._activation_measured = per_token
+        self._bound_step()
+
+    @property
+    def prefill_step_tokens(self) -> int:
+        return self._step_tokens
+
+    def prefix_resident_bytes(self) -> int:
+        return int(self._prefix.resident_bytes()) if self._prefix is not None else 0
 
     def _semantic_hash(self, pixels: Any, digest: bytes | None) -> int:
         from mlx_vlm import apc  # noqa: PLC0415
@@ -869,6 +1118,7 @@ class MlxVlmBackend:
             compute_logprobs=False,
             completion_batch_size=capacity,
             prefill_batch_size=self._prefill_rows,
+            prefill_step_size=self._step_tokens,
             manage_wired_limit=False,
             apc_manager=self._prefix,
         )
@@ -879,12 +1129,21 @@ class MlxVlmBackend:
         if not hasattr(inner, "_generation_batch"):
             raise IncompatibleMlxVlm("mlx-vlm's BatchGenerator no longer keeps _generation_batch")
         inner.uid_count = self._runners * _UID_SPAN
-        return _Runner(
+        runner = _Runner(
             inner,
             self._prefix,
             whole_snapshots=self._whole_snapshots,
             mtp=self._mtp if draft else None,
+            on_pass=self._note_pass if self._measures_passes else None,
         )
+        self._live_runners.add(runner)
+        return runner
+
+    @property
+    def _measures_passes(self) -> bool:
+        """Automatic sizing measures every engine, also one whose step the user set: the
+        gateway keeps the measurement for the loads that leave the step open."""
+        return self._sizing is Sizing.AUTO
 
     def detokenizer(self) -> Detokenizer:
         from mlx_vlm.tokenizer_utils import make_streaming_detokenizer  # noqa: PLC0415

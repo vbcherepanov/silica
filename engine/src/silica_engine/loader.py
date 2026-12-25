@@ -204,14 +204,22 @@ def load_safetensors(path: str | os.PathLike[str], skip: Skip | None = None) -> 
         os.close(fd)
 
 
+def _left_out(skip: Skip | None, defer: Skip | None) -> Skip | None:
+    if skip is None or defer is None:
+        return skip or defer
+    return lambda name: skip(name) or defer(name)
+
+
 @contextlib.contextmanager
-def uncached_loading(skip: Skip | None = None) -> Iterator[None]:
+def uncached_loading(skip: Skip | None = None, defer: Skip | None = None) -> Iterator[None]:
     """Route ``mx.load`` of ``.safetensors`` files through :func:`load_safetensors`.
 
     Anything the reader cannot handle (other formats, extra arguments, unsupported dtypes)
-    goes to the original ``mx.load`` unchanged.
+    goes to the original ``mx.load`` unchanged. Tensors `defer` names come back as the stock
+    reader's lazy arrays: present for the model to take, read only if something evaluates them.
     """
     original = mx.load
+    left_out = _left_out(skip, defer)
 
     def patched(file: Any, *args: Any, **kwargs: Any) -> Any:
         if (
@@ -221,9 +229,14 @@ def uncached_loading(skip: Skip | None = None) -> Iterator[None]:
             and not kwargs
         ):
             try:
-                return load_safetensors(file, skip)
+                tensors = load_safetensors(file, left_out)
             except SafetensorsError:
                 return original(str(file))
+            if defer is not None:
+                lazy = original(str(file))
+                if isinstance(lazy, dict):
+                    tensors.update({name: value for name, value in lazy.items() if defer(name)})
+            return tensors
         return original(file, *args, **kwargs)
 
     mx.load = patched
@@ -264,8 +277,9 @@ def evict_file_cache(path: str | os.PathLike[str]) -> bool:
 
 
 @contextlib.contextmanager
-def evicting_loading(skip: Skip | None = None) -> Iterator[None]:
-    """Load shards with the stock reader, then drop each shard's cached pages."""
+def evicting_loading(skip: Skip | None = None, defer: Skip | None = None) -> Iterator[None]:
+    """Load shards with the stock reader, then drop each shard's cached pages. Tensors `defer`
+    names stay lazy."""
     original = mx.load
 
     def patched(file: Any, *args: Any, **kwargs: Any) -> Any:
@@ -277,7 +291,7 @@ def evicting_loading(skip: Skip | None = None) -> Iterator[None]:
         ):
             if skip is not None:
                 result = {name: value for name, value in result.items() if not skip(name)}
-            mx.eval(list(result.values()))
+            mx.eval([value for name, value in result.items() if defer is None or not defer(name)])
             evict_file_cache(file)
         return result
 
@@ -310,17 +324,21 @@ def resolve_strategy(
     return "stock" if cached else "evict"
 
 
-def loading(strategy: str, skip: Skip | None = None) -> contextlib.AbstractContextManager[None]:
+def loading(
+    strategy: str, skip: Skip | None = None, defer: Skip | None = None
+) -> contextlib.AbstractContextManager[None]:
     """Context manager for the named load strategy: ``evict``, ``nocache`` or ``stock``.
 
-    `skip` names tensors the model will not take from the load, so they are never read. The stock
-    reader is lazy and needs no telling.
+    `skip` names tensors the model will not take from the load, so they are never read; `defer`
+    names tensors it takes without reading them (the caller loads the model lazily and replaces
+    whatever holds them before anything is evaluated). The stock reader is lazy and needs no
+    telling.
     """
     match strategy:
         case "evict":
-            return evicting_loading(skip)
+            return evicting_loading(skip, defer)
         case "nocache":
-            return uncached_loading(skip)
+            return uncached_loading(skip, defer)
         case "stock":
             return contextlib.nullcontext()
         case _:

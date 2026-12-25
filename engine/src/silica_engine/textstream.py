@@ -73,6 +73,11 @@ class TextPipeline:
         self.tool_calls: list[ToolCall] = []
         self.stopped = False
 
+    @property
+    def reasoning(self) -> bool:
+        """Whether the text so far leaves the stream inside its reasoning block."""
+        return self._machine_state is not None and self._machine_state[0] == _STATE_REASONING
+
     def push(self, token: int) -> list[Chunk]:
         """Feed one generated token; returns the text that became emittable."""
         self._detokenizer.add_token(token)

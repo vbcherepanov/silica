@@ -7,9 +7,10 @@ from typing import Any
 
 import mlx.core as mx
 import pytest
+import structlog
 from test_modal_vision import FakeProcessor, FakeText
 
-from silica_engine.draft.stats import DraftStats
+from silica_engine.draft.stats import DraftStats, RowStats
 from silica_engine.modalities.base import ContinuousHandler, Counters, JobContext
 from silica_engine.modalities.capabilities import vision_batched, vision_concurrency
 from silica_engine.modalities.media import MediaDir
@@ -18,11 +19,13 @@ from silica_engine.modalities.vision import TextSide, VisionHandler
 from silica_engine.modalities.vision_backend import (
     Embedded,
     ImageFeatureCache,
+    KvHeld,
     cache_vision_tower,
     with_deepstack,
 )
 from silica_engine.protocol import Delta, Detokenize, Generate, Sampling, Step, Tokenize
 from silica_engine.sampling import SamplerFactory, SamplingDefaults
+from silica_engine.thinking import Budget
 
 EOS = -1
 
@@ -48,15 +51,34 @@ class FakeRunner:
         self.closed = False
         self.processors: dict[int, list[Any]] = {}
         self.cached: dict[int, int] = {}
+        self.budgets: dict[int, Any] = {}
+        self.stats: dict[int, RowStats] = {}
+        # Prefill steps a row still needs before it decodes.
+        self.prefill_left: dict[int, int] = {}
+        # What the runner says its decoding rows hold; None: it cannot tell.
+        self.held: KvHeld | None = None
+
+    def kv_held(self) -> KvHeld | None:
+        return self.held
 
     def insert(
-        self, ids: list[int], *, max_tokens: int, kwargs: dict[str, Any], processors: list[Any]
+        self,
+        ids: list[int],
+        *,
+        max_tokens: int,
+        kwargs: dict[str, Any],
+        processors: list[Any],
+        budget: Any = None,
     ) -> int:
         uid = self.backend.next_uid
+        self.budgets[uid] = budget
         self.backend.next_uid += 1
         self.rows[uid] = list(range(1, max_tokens + 1))
         self.processors[uid] = processors
         return uid
+
+    def take_stats(self, uid: int) -> RowStats:
+        return self.stats.pop(uid, None) or RowStats()
 
     def remove(self, uid: int) -> bool:
         self.removed.append(uid)
@@ -65,6 +87,8 @@ class FakeRunner:
     def decode_step(self) -> list[Any]:
         out = []
         for uid, pending in list(self.rows.items()):
+            if self.prefill_left.get(uid):
+                continue
             token = pending.pop(0)
             last = not pending
             out.append(
@@ -75,6 +99,8 @@ class FakeRunner:
         return out
 
     def prefill_step(self) -> dict[int, int]:
+        for uid, left in self.prefill_left.items():
+            self.prefill_left[uid] = max(left - 1, 0)
         reported, self.cached = self.cached, {}
         return reported
 
@@ -93,8 +119,11 @@ class FakeBackend:
         self.wired_depth = 0
         self.max_wired_depth = 0
         self.prefix_budget = -1
+        self.working_bytes = 0
+        self.prefix_resident = 0
         self.drafting: list[bool] = []
         self.draft_stats: DraftStats | None = None
+        self.activation_bytes_per_token = 0
 
     def embed(self, prompt: str, images: list[Any]) -> Embedded:
         return Embedded(ids=list(range(10 + 5 * len(images))), kwargs={})
@@ -112,6 +141,12 @@ class FakeBackend:
 
     def configure_prefix_cache(self, budget_bytes: int, kv_bytes_per_token: int) -> None:
         self.prefix_budget = budget_bytes
+
+    def bind_working(self, working_bytes: int) -> None:
+        self.working_bytes = working_bytes
+
+    def prefix_resident_bytes(self) -> int:
+        return self.prefix_resident
 
     def detokenizer(self) -> FakeDetokenizer:
         return FakeDetokenizer()
@@ -138,7 +173,11 @@ def media(tmp_path: Path) -> MediaDir:
 
 
 def _handler(
-    media: MediaDir, backend: FakeBackend, concurrency: int = 3, kv: int = 100
+    media: MediaDir,
+    backend: FakeBackend,
+    concurrency: int = 3,
+    kv: int = 100,
+    options: ModalityOptions | None = None,
 ) -> VisionHandler:
     return VisionHandler(
         model=object(),
@@ -147,7 +186,7 @@ def _handler(
         stream_generate=lambda *a, **k: iter(()),
         samplers=SamplerFactory(SamplingDefaults(), 1000),
         media=media,
-        options=ModalityOptions(),
+        options=options or ModalityOptions(),
         model_bytes=1,
         max_model_len=4096,
         tokens_per_image=100,
@@ -275,9 +314,19 @@ def test_seeded_hot_requests_never_share_a_batch(media: MediaDir) -> None:
     _drain(handler)
 
 
-def test_seeded_hot_requests_are_not_drafted(media: MediaDir) -> None:
+def test_seeded_hot_requests_are_drafted_by_default(media: MediaDir) -> None:
     backend = FakeBackend()
     handler = _handler(media, backend)
+    _start(handler, _op("a", sampling=Sampling(temperature=0.7, seed=3)))
+    _start(handler, _op("b", sampling=Sampling(temperature=0.7)))
+    _start(handler, _op("c", sampling=Sampling(temperature=0.0, seed=3)))
+    assert backend.drafting == [True, True, True]
+    _drain(handler)
+
+
+def test_without_mtp_seeded_a_seed_switches_drafting_off(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _handler(media, backend, options=ModalityOptions(mtp_seeded=False))
     _start(handler, _op("a", sampling=Sampling(temperature=0.7, seed=3)))
     _start(handler, _op("b", sampling=Sampling(temperature=0.7)))
     _start(handler, _op("c", sampling=Sampling(temperature=0.0, seed=3)))
@@ -555,3 +604,213 @@ def test_only_generation_is_a_row(media: MediaDir) -> None:
     tokenize = handler.prepare(Tokenize(id="t", text="hello there"))
     assert not handler.is_row(tokenize)
     assert not handler.is_row(handler.prepare(Detokenize(id="d", tokens=[1, 2])))
+
+
+# --- per-request stats ------------------------------------------------------------------------
+
+
+def test_each_finished_request_logs_one_stats_line(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _handler(media, backend)
+    _start(handler, _op("a", 3, sampling=Sampling(temperature=0.6)))
+    _start(handler, _op("b", 2))
+    runner = backend.runners[0]
+    runner.stats[0] = RowStats(
+        plain_steps=1, passes=2, pass_tokens=2, drafted=6, accepted=3, long_passes=1
+    )
+    runner.cached = {0: 8}
+    runner.prefill_left = {0: 2}
+    with structlog.testing.capture_logs() as logs:
+        _drain(handler)
+    lines = {line["id"]: line for line in logs if line["event"] == "vision_request_stats"}
+    assert set(lines) == {"a", "b"}
+    first = lines["a"]
+    assert first["fin"] == "length"
+    assert first["prompt_tokens"] == 10
+    assert first["cached_tokens"] == 8
+    assert first["completion_tokens"] == 3
+    assert first["plain_steps"] == 1
+    assert first["mtp_passes"] == 2
+    assert first["mtp_tokens"] == 2
+    assert first["drafted_tokens"] == 6
+    assert first["accepted_tokens"] == 3
+    assert first["mean_draft_depth"] == 3.0
+    assert first["long_context_passes"] == 1
+    assert first["temperature"] == pytest.approx(0.6)
+    assert first["prefill_chunks"] == 2
+    assert first["prefill_s"] >= 0.0
+    assert first["decode_s"] >= 0.0
+    second = lines["b"]
+    assert (second["mtp_passes"], second["mean_draft_depth"], second["cached_tokens"]) == (
+        0,
+        0.0,
+        0,
+    )
+
+
+def test_a_cancelled_request_logs_its_stats_too(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _handler(media, backend)
+    _, client = _start(handler, _op("a", 5))
+    client.ctx.cancel.set()
+    with structlog.testing.capture_logs() as logs:
+        _drain(handler)
+    (line,) = [entry for entry in logs if entry["event"] == "vision_request_stats"]
+    assert line["fin"] == "cancelled"
+
+
+def test_reasoning_tokens_are_the_ones_generated_inside_the_block(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _handler(media, backend)
+    _start(handler, _op("a", 4))
+    with structlog.testing.capture_logs() as logs:
+        _drain(handler)
+    (line,) = [entry for entry in logs if entry["event"] == "vision_request_stats"]
+    assert line["reasoning_tokens"] == 0
+
+
+# --- thinking budget --------------------------------------------------------------------------
+
+
+class ThinkingText(FakeText):
+    """A tokenizer wrapper with a reasoning block: token 5 opens it, token 6 closes it."""
+
+    has_thinking = True
+    think_start = "<think>"
+    think_end = "</think>"
+    think_start_tokens = (5,)
+    think_end_tokens = (6,)
+    chat_template = None
+
+    def rfind_think_start(self, tokens: list[int]) -> int:
+        return -1
+
+    def rfind_think_end(self, tokens: list[int]) -> int:
+        return -1
+
+    def decode(self, tokens: list[int]) -> str:
+        return ""
+
+
+def _thinking_handler(media: MediaDir, backend: FakeBackend, **changes: Any) -> VisionHandler:
+    return VisionHandler(
+        model=object(),
+        processor=FakeProcessor(),
+        text=TextSide(tokenizer=ThinkingText(), guides=None, logits_width=1000),
+        stream_generate=lambda *a, **k: iter(()),
+        samplers=SamplerFactory(SamplingDefaults(), 1000),
+        media=media,
+        options=ModalityOptions(),
+        model_bytes=1,
+        max_model_len=4096,
+        tokens_per_image=100,
+        default_template_kwargs={},
+        batch=backend,
+        concurrency=3,
+        kv_bytes_per_token=100,
+        **changes,
+    )
+
+
+def _budget_of(backend: FakeBackend, uid: int = 0) -> Budget | None:
+    found = backend.runners[0].budgets[uid]
+    assert found is None or isinstance(found, Budget)
+    return found
+
+
+def test_a_request_budget_reaches_the_runner(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend)
+    _start(handler, _op("a", 3, thinking_budget=7))
+    budget = _budget_of(backend)
+    assert budget is not None
+    assert budget.limit == 7
+    assert budget.markers.forced == (6,)
+
+
+def test_the_server_default_applies_and_the_request_overrides_it(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend, thinking_budget=100)
+    _start(handler, _op("a", 3))
+    _start(handler, _op("b", 3, thinking_budget=0))
+    first, second = _budget_of(backend, 0), _budget_of(backend, 1)
+    assert first is not None
+    assert second is not None
+    assert (first.limit, second.limit) == (100, 0)
+
+
+def test_the_automatic_budget_is_half_of_the_request_and_says_so(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend, thinking_budget="auto")
+    _start(handler, _op("a", 40))
+    _start(handler, _op("b", 40, thinking_budget=7))
+    _start(handler, _op("c", 40, thinking_budget="off"))
+    first, second = _budget_of(backend, 0), _budget_of(backend, 1)
+    assert first is not None
+    assert second is not None
+    assert (first.limit, first.automatic) == (20, True)
+    assert (second.limit, second.automatic) == (7, False)
+    assert _budget_of(backend, 2) is None
+
+
+def test_a_request_can_ask_for_the_automatic_budget_over_a_server_number(
+    media: MediaDir,
+) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend, thinking_budget=100)
+    _start(handler, _op("a", 30, thinking_budget="auto"))
+    budget = _budget_of(backend)
+    assert budget is not None
+    assert (budget.limit, budget.automatic) == (15, True)
+
+
+def test_the_closing_usage_and_the_stats_line_name_the_budget_in_force(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend, thinking_budget="auto")
+    _, limited = _start(handler, _op("a", 4))
+    _, free = _start(handler, _op("b", 4, thinking_budget="off"))
+    with structlog.testing.capture_logs() as logs:
+        _drain(handler)
+    usage = limited.deltas()[-1].usage
+    assert (usage.thinking_budget, usage.thinking_budget_auto, usage.thinking_cut) == (
+        2,
+        True,
+        False,
+    )
+    assert usage.reasoning_tokens <= usage.completion_tokens
+    unlimited = free.deltas()[-1].usage
+    assert (unlimited.thinking_budget, unlimited.thinking_budget_auto) == (None, False)
+    lines = {entry["id"]: entry for entry in logs if entry["event"] == "vision_request_stats"}
+    assert (lines["a"]["thinking_budget"], lines["a"]["thinking_budget_auto"]) == (2, True)
+    assert lines["a"]["thinking_cut"] is False
+    assert lines["b"]["thinking_budget"] is None
+
+
+def test_a_forced_marker_is_reported_as_a_cut(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend, thinking_budget="auto")
+    _, client = _start(handler, _op("a", 4))
+    budget = _budget_of(backend)
+    assert budget is not None
+    # The runner feeds the budget every token it emits: the block opens, two tokens fill the
+    # budget and the marker that follows is the forced one.
+    for token in (5, 9, 9, 6):
+        budget.observe(token)
+    _drain(handler)
+    usage = client.deltas()[-1].usage
+    assert usage.thinking_cut is True
+    assert usage.thinking_budget == 2
+
+
+def test_no_budget_means_no_budget_object(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _thinking_handler(media, backend)
+    _start(handler, _op("a", 3))
+    assert _budget_of(backend) is None
+
+
+def test_a_model_without_reasoning_markers_ignores_the_budget(media: MediaDir) -> None:
+    backend = FakeBackend()
+    handler = _handler(media, backend)
+    _start(handler, _op("a", 3, thinking_budget=5))
+    assert _budget_of(backend) is None

@@ -17,6 +17,7 @@ from silica_engine.modalities.base import (
     Description,
     JobCancelled,
     JobContext,
+    MemoryInUse,
     Prepared,
     RowDone,
 )
@@ -54,6 +55,7 @@ from silica_engine.modalities.vision_batch import (
 )
 from silica_engine.prompt import (
     STATE_NORMAL,
+    THINKING_INSIDE,
     THINKING_NONE,
     generation_prompt,
     initial_state,
@@ -73,13 +75,19 @@ from silica_engine.protocol import (
     Tokenize,
     Usage,
 )
+from silica_engine.reasoning import apply_reasoning_effort
 from silica_engine.sampling import SamplerFactory
 from silica_engine.textstream import CHANNEL_CONTENT, TextPipeline
+from silica_engine.thinking import Budget, markers_of
+from silica_engine.thinking_policy import OFF, BudgetSetting
+from silica_engine.thinking_policy import resolve as resolve_budget
 
 if TYPE_CHECKING:
     from silica_engine.guided.factory import Compiled
     from silica_engine.guided.guard import Guard
     from silica_engine.guided.lazy import Guides
+    from silica_engine.offload import blocks as offload_blocks
+    from silica_engine.protocol import OffloadReport
 
 MIN_IMAGE_SIDE: Final = 32
 KIND_CHAT: Final = "chat"
@@ -106,6 +114,8 @@ class VisionJob:
     template_kwargs: dict[str, Any]
     add_generation_prompt: bool
     echo: bool
+    # The setting in force (the request's, else the server's); the plan turns it into tokens.
+    thinking_budget: BudgetSetting = OFF
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +166,18 @@ class VisionHandler:
         batch: BatchBackend | None = None,
         concurrency: int = 1,
         kv_bytes_per_token: int = 0,
+        kv_layers: int = 0,
+        thinking_budget: BudgetSetting = OFF,
+        offload: offload_blocks.Installed | None = None,
+        offload_report: OffloadReport | None = None,
     ) -> None:
+        self._thinking_budget = thinking_budget
+        # The expert store of a model whose experts stay on disk, and what the ready frame says
+        # of the experts either way.
+        self.offload = offload
+        self.offload_report = offload_report
+        self._markers = markers_of(text.tokenizer)
+        self._answer_markers = markers_of(text.tokenizer, with_suffix=False)
         self._model = model
         self._processor = processor
         self._tokenizer = getattr(processor, "tokenizer", processor)
@@ -174,6 +195,7 @@ class VisionHandler:
         self._template_kwargs = default_template_kwargs
         self._concurrency = concurrency if batch is not None else 1
         self._kv_bytes_per_token = kv_bytes_per_token
+        self._kv_layers = kv_layers
         # Plans of rows that did not fit the batch yet, by request id: the runtime offers such
         # a row again every turn, and rendering and tokenising it each time costs more than a
         # decode step. An entry ends when the row starts or is cancelled while it waits.
@@ -185,6 +207,7 @@ class VisionHandler:
                 capacity=concurrency,
                 kv_bytes_per_token=kv_bytes_per_token,
                 prefix_share=options.vision_prefix_cache_share,
+                seeded_draft=options.mtp_seeded,
             )
             if batch is not None
             else None
@@ -203,6 +226,7 @@ class VisionHandler:
             capabilities=vision_capabilities(options, structured, self._concurrency),
             max_concurrency=self._concurrency,
             kv_bytes_per_token=self._kv_bytes_per_token,
+            kv_layers=self._kv_layers,
         )
 
     # --- reader thread -------------------------------------------------------------------------
@@ -231,12 +255,24 @@ class VisionHandler:
         if op.max_tokens is not None and op.max_tokens <= 0:
             raise InvalidRequest("max_tokens must be > 0")
         self._samplers.validate(op.sampling)
-        template_kwargs = {**self._template_kwargs, **(op.chat_template_kwargs or {})}
+        template_kwargs = self._effective_kwargs(op)
         if op.kind == KIND_COMPLETION:
             data = self._prepare_completion(op, template_kwargs)
         else:
             data = self._prepare_chat(op, template_kwargs)
         return Prepared(id=op.id, priority=op.priority, data=data)
+
+    def _effective_kwargs(self, op: Generate | Tokenize) -> dict[str, Any]:
+        """Template arguments of a request: server defaults, the request's own, and what its
+        `reasoning_effort` means to this model's template."""
+        template = getattr(self._processor, "chat_template", None) or getattr(
+            self._tokenizer, "chat_template", None
+        )
+        return apply_reasoning_effort(
+            template,
+            {**self._template_kwargs, **(op.chat_template_kwargs or {})},
+            op.reasoning_effort,
+        )
 
     def _prepare_chat(self, op: Generate, template_kwargs: dict[str, Any]) -> VisionJob:
         if op.echo:
@@ -259,6 +295,7 @@ class VisionHandler:
             template_kwargs=template_kwargs,
             add_generation_prompt=op.add_generation_prompt,
             echo=False,
+            thinking_budget=self._budget_of(op),
         )
 
     def _prepare_completion(self, op: Generate, template_kwargs: dict[str, Any]) -> VisionJob:
@@ -278,7 +315,12 @@ class VisionHandler:
             template_kwargs=template_kwargs,
             add_generation_prompt=False,
             echo=op.echo,
+            thinking_budget=self._budget_of(op),
         )
+
+    def _budget_of(self, op: Generate) -> BudgetSetting:
+        """The request's thinking budget setting, or the server's."""
+        return op.thinking_budget if op.thinking_budget is not None else self._thinking_budget
 
     def _plan_guide(self, op: Generate) -> Compiled | None:
         """Compile the request's structured-output fields; this is where a bad schema is refused."""
@@ -359,7 +401,7 @@ class VisionHandler:
         if messages is not None:
             _, tokens, _ = self._encode_chat(
                 messages,
-                op.chat_template_kwargs or {},
+                self._effective_kwargs(op),
                 tools=op.tools or None,
                 add_generation_prompt=op.add_generation_prompt,
             )
@@ -485,6 +527,22 @@ class VisionHandler:
             )
         return Plan(prompt, tokens, state, thinking, echo_text, wanted, bound, from_tokens)
 
+    def _budget(self, job: VisionJob, plan: Plan) -> Budget | None:
+        """The reasoning budget of a request that can reason; a grammar takes no newline after
+        the closing marker, since the grammar decides what comes first."""
+        markers = self._markers if job.guide is None else self._answer_markers
+        if markers is None or plan.thinking == THINKING_NONE:
+            return None
+        resolved = resolve_budget(None, job.thinking_budget, plan.wanted)
+        if resolved.limit is None:
+            return None
+        return Budget(
+            resolved.limit,
+            markers,
+            inside=plan.thinking == THINKING_INSIDE,
+            automatic=resolved.automatic,
+        )
+
     def _run_of(self, job: VisionJob, plan: Plan) -> Run:
         return Run(
             pipeline=TextPipeline(
@@ -496,10 +554,12 @@ class VisionHandler:
             ),
             guard=self._guard(job, plan.thinking),
             echo_text=plan.echo_text,
+            budget=self._budget(job, plan),
         )
 
     def _generate(self, request_id: str, job: VisionJob, ctx: JobContext) -> None:
         plan = self._plan(job)
+        ctx.kv_reserved_bytes = (plan.bound + plan.wanted) * self._kv_bytes_per_token
         images = self._load_images(job.image_paths)
         run = self._run_of(job, plan)
         inputs: dict[str, Any] = {}
@@ -508,6 +568,8 @@ class VisionHandler:
         else:
             inputs["image"] = images or None
         processors = self._samplers.logits_processors(job.sampling)
+        if run.budget is not None:
+            processors = [*processors, run.budget.processor()]
         ctx.counters.images += len(images)
         ctx.counters.items += len(images)
         stream = self._stream_generate(
@@ -524,7 +586,8 @@ class VisionHandler:
                 else {}
             ),
         )
-        self._stream(Request(request_id, ctx, run, Tally()), stream)
+        tally = Tally(temperature=self._samplers.resolve(job.sampling).temperature)
+        self._stream(Request(request_id, ctx, run, tally), stream)
 
     def _completion_tokens(self, prompt: str | list[int] | None) -> tuple[list[int], str]:
         """The token ids of a completion prompt and its text."""
@@ -589,10 +652,13 @@ class VisionHandler:
     def continuous(self) -> bool:
         return self._engine is not None
 
-    def bind_memory(self, kv_budget_bytes: int) -> None:
+    def bind_memory(self, kv_budget_bytes: int, working_bytes: int = 0) -> None:
         """Tell the batch how much memory the gateway reserved for its rows."""
         if self._engine is not None:
-            self._engine.bind_budget(kv_budget_bytes)
+            self._engine.bind_budget(kv_budget_bytes, working_bytes)
+
+    def memory_in_use(self) -> MemoryInUse:
+        return self._engine.memory_in_use() if self._engine is not None else MemoryInUse()
 
     def is_row(self, job: Prepared[Any]) -> bool:
         return isinstance(job.data, VisionJob)

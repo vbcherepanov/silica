@@ -187,6 +187,48 @@ def test_tagged_union_selects_event_type(raw: bytes, expected_type: type) -> Non
     assert type(decode_event(raw)) is expected_type
 
 
+@pytest.mark.parametrize("budget", [0, 1, 32768])
+def test_thinking_budget_is_an_optional_count_of_tokens(budget: int) -> None:
+    raw = b'{"op":"generate","id":"1","kind":"chat","thinking_budget":%d}' % budget
+    op = decode_op(raw)
+    assert isinstance(op, Generate)
+    assert op.thinking_budget == budget
+    again = decode_op(msgspec.json.encode(op))
+    assert isinstance(again, Generate)
+    assert again.thinking_budget == budget
+
+
+@pytest.mark.parametrize("word", ["auto", "off"])
+def test_thinking_budget_takes_the_words_auto_and_off(word: str) -> None:
+    raw = b'{"op":"generate","id":"1","kind":"chat","thinking_budget":"%s"}' % word.encode()
+    op = decode_op(raw)
+    assert isinstance(op, Generate)
+    assert op.thinking_budget == word
+    again = decode_op(msgspec.json.encode(op))
+    assert isinstance(again, Generate)
+    assert again.thinking_budget == word
+
+
+def test_usage_carries_the_reasoning_numbers() -> None:
+    plain = msgspec.json.decode(
+        msgspec.json.encode(Usage(prompt_tokens=1, completion_tokens=2, cached_tokens=0))
+    )
+    assert plain["reasoning_tokens"] == 0
+    assert plain["thinking_budget"] is None
+    assert plain["thinking_budget_auto"] is False
+    assert plain["thinking_cut"] is False
+    cut = Usage(
+        prompt_tokens=1,
+        completion_tokens=9,
+        cached_tokens=0,
+        reasoning_tokens=5,
+        thinking_budget=4,
+        thinking_budget_auto=True,
+        thinking_cut=True,
+    )
+    assert msgspec.json.decode(msgspec.json.encode(cut), type=Usage) == cut
+
+
 def test_generate_defaults() -> None:
     op = decode_op(b'{"op":"generate","id":"1","kind":"chat"}')
     assert isinstance(op, Generate)
@@ -197,6 +239,7 @@ def test_generate_defaults() -> None:
     assert op.priority == 0
     assert op.messages is None
     assert op.sampling is None
+    assert op.thinking_budget is None
 
 
 @pytest.mark.parametrize(
@@ -210,6 +253,9 @@ def test_generate_defaults() -> None:
         b'{"op":"cancel"}',
         b'{"op":"cancel","id":5}',
         b'{"op":"generate","id":"1","kind":"chat","max_tokens":"ten"}',
+        b'{"op":"generate","id":"1","kind":"chat","thinking_budget":-1}',
+        b'{"op":"generate","id":"1","kind":"chat","thinking_budget":"long"}',
+        b'{"op":"generate","id":"1","kind":"chat","thinking_budget":1.5}',
         b'{"op":"generate","id":"1","kind":"chat","sampling":{"temperature":"hot"}}',
         b'{"op":"generate","id":"1","kind":"chat","prompt":{"a":1}}',
         b'{"op":"detokenize","id":"1","tokens":["a"]}',

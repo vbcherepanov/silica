@@ -14,6 +14,7 @@ import pytest
 from mlx_lm.models.cache import KVCache
 
 from silica_engine import prefix_cache
+from silica_engine.disk_budget import DiskGuard, DiskUsage
 from silica_engine.prefix_cache import (
     BLOCK_TOKENS,
     PrefixCache,
@@ -68,7 +69,11 @@ def _make(
     prefill_rate: float = SLOW_PREFILL_TOKENS_PER_S,
 ) -> PrefixCache:
     cache = PrefixCache(
-        ram_cap_bytes=ram, min_tokens=min_tokens, disk_dir=disk, disk_cap_bytes=disk_cap
+        ram_cap_bytes=ram,
+        min_tokens=min_tokens,
+        disk_dir=disk,
+        disk_cap_bytes=disk_cap,
+        spill_backlog_bytes=BIG,
     )
     cache.set_prefill_rate(prefill_rate)
     return cache
@@ -800,7 +805,67 @@ def test_a_burst_of_entries_waits_for_the_disk_instead_of_being_dropped(
         assert cache.lookup([*_tokens(index * 1000, 64), 1]) is not None
 
 
-def test_entries_beyond_the_spill_backlog_are_dropped_not_held_in_ram(
+def _burst_cache(
+    caches: list[PrefixCache], tmp_path: Path, *, backlog: int, defer: int
+) -> PrefixCache:
+    cache = PrefixCache(
+        ram_cap_bytes=_state_bytes(),
+        min_tokens=BLOCK_TOKENS,
+        disk_dir=tmp_path,
+        disk_cap_bytes=BIG,
+        spill_backlog_bytes=backlog,
+        defer_bytes=defer,
+    )
+    cache.set_prefill_rate(SLOW_PREFILL_TOKENS_PER_S)
+    caches.append(cache)
+    return cache
+
+
+def test_a_burst_beyond_the_write_queue_is_deferred_not_dropped_when_memory_allows(
+    caches: list[PrefixCache], tmp_path: Path, clock: None
+) -> None:
+    unit = _state_bytes()
+    count = 10
+    cache = _burst_cache(caches, tmp_path, backlog=unit, defer=unit * count)
+    for index in range(count):
+        cache.insert(_tokens(index * 1000, 64), _state(64))
+        assert cache.spilling_bytes <= unit
+        assert cache.deferred_bytes <= unit * count
+    assert cache.counters.deferred > 0
+    _wait_idle(cache)
+    assert cache.counters.dropped == 0
+    assert cache.deferred_bytes == 0
+    for index in range(count):
+        assert cache.lookup([*_tokens(index * 1000, 64), 1]) is not None
+
+
+def test_the_deferred_entries_are_bounded_by_their_budget(
+    caches: list[PrefixCache], tmp_path: Path, clock: None
+) -> None:
+    unit = _state_bytes()
+    cache = _burst_cache(caches, tmp_path, backlog=unit, defer=2 * unit)
+    for index in range(10):
+        cache.insert(_tokens(index * 1000, 64), _state(64))
+        assert cache.deferred_bytes <= 2 * unit
+    assert cache.counters.deferred > 0
+    assert cache.counters.dropped > 0
+
+
+def test_memory_pressure_drops_the_deferred_entries(
+    caches: list[PrefixCache], tmp_path: Path, clock: None
+) -> None:
+    unit = _state_bytes()
+    cache = _burst_cache(caches, tmp_path, backlog=unit, defer=unit * 10)
+    for index in range(6):
+        cache.insert(_tokens(index * 1000, 64), _state(64))
+    assert cache.deferred_bytes > 0
+    before = cache.counters.dropped
+    cache.set_ram_cap(0)
+    assert cache.deferred_bytes == 0
+    assert cache.counters.dropped > before
+
+
+def test_entries_beyond_the_spill_backlog_are_dropped_when_nothing_may_wait(
     caches: list[PrefixCache], tmp_path: Path, clock: None
 ) -> None:
     unit = _state_bytes()
@@ -810,6 +875,7 @@ def test_entries_beyond_the_spill_backlog_are_dropped_not_held_in_ram(
         disk_dir=tmp_path,
         disk_cap_bytes=BIG,
         spill_backlog_bytes=unit,
+        defer_bytes=0,
     )
     cache.set_prefill_rate(SLOW_PREFILL_TOKENS_PER_S)
     caches.append(cache)
@@ -974,3 +1040,31 @@ def test_forgetting_an_entry_drops_its_read_ahead_mark(
     assert entry_id in cache._read_ahead_ids
     cache._forget(cache._entries[entry_id])
     assert cache._read_ahead_ids == set()
+
+
+def test_full_volume_skips_writes_and_counts_them(
+    caches: list[PrefixCache], tmp_path: Path, clock: None
+) -> None:
+    usage = {"free": 10}
+    guard = DiskGuard(
+        tmp_path,
+        reader=lambda _p: DiskUsage(total=1000, free=usage["free"]),
+        ttl_s=0.0,
+    )
+    cache = PrefixCache(
+        ram_cap_bytes=BIG,
+        min_tokens=BLOCK_TOKENS,
+        disk_dir=tmp_path,
+        disk_cap_bytes=BIG,
+        disk_guard=guard,
+    )
+    cache.set_prefill_rate(SLOW_PREFILL_TOKENS_PER_S)
+    caches.append(cache)
+    cache.insert(_tokens(0, 64), _state(64), persist_now=True)
+    assert cache.counters.disk_full == 1
+    assert cache.disk_entries == 0
+    assert cache.can_take(64, BIG + 1) is False
+    usage["free"] = 900
+    cache.insert(_tokens(1000, 64), _state(64), persist_now=True)
+    _wait(cache, lambda: cache.disk_entries == 1)
+    assert cache.counters.disk_full == 1

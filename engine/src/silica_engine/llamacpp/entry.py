@@ -8,11 +8,12 @@ import socket
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
 
-from silica_engine import __version__, jail, log
+from silica_engine import __version__, jail, log, sizing
 from silica_engine.config import DEFAULT_MEMORY_FRACTION, PROCESS_OVERHEAD_BYTES, EngineConfig
 from silica_engine.exitcodes import EXIT_FATAL, EXIT_OK
 from silica_engine.llamacpp.binary import (
@@ -39,6 +40,7 @@ from silica_engine.protocol import (
     ConnectionClosed,
     Fatal,
     Limits,
+    MemoryReport,
     ModelInfo,
     ProtocolError,
     Ready,
@@ -85,6 +87,137 @@ class Plan:
     max_model_len: int
 
 
+def _derived_budget(info: GgufInfo, cfg: EngineConfig, memory_limit: int, wanted: int) -> int:
+    """The KV budget when none is requested: the slots at their context, within a share of the
+    memory limit. Fixed sizing also caps it at a byte amount and floors it at another."""
+    if cfg.sizes_automatically:
+        floor = sizing.kv_floor(info.kv_bytes_per_token, info.state_bytes_per_seq)
+        return max(floor, min(wanted, sizing.KV_BUDGET_LIMIT.of(memory_limit)))
+    ceiling = min(MAX_KV_BUDGET, int(memory_limit * KV_BUDGET_MEMORY_SHARE))
+    return max(MIN_KV_BUDGET, min(wanted, ceiling))
+
+
+@dataclass(frozen=True, slots=True)
+class ChildLimits:
+    """`memory_limit` is what the model may plan with, `child_limit` the ceiling installed on
+    llama-server: the engine's hard limit less what this wrapper process itself takes."""
+
+    memory_limit: int
+    child_limit: int
+
+
+def child_limits(cfg: EngineConfig, wrapper_bytes: int | None = None) -> ChildLimits:
+    """The limits of the llama-server child. Automatic sizing leaves the wrapper a multiple of
+    its measured footprint; without a measurement, and with fixed sizing, a byte amount."""
+    hard = cfg.hard_limit_bytes
+    if hard is None:
+        memory = cfg.memory_limit_bytes or int(
+            jail.physical_memory_bytes() * DEFAULT_MEMORY_FRACTION
+        )
+        hard = memory + PROCESS_OVERHEAD_BYTES
+    overhead = LLAMA_OVERHEAD_BYTES
+    if cfg.sizes_automatically:
+        measured = _wrapper_bytes() if wrapper_bytes is None else wrapper_bytes
+        if measured > 0:
+            overhead = sizing.RUNTIME_GROWTH_FACTOR * measured
+    child = max(hard - overhead, MIB)
+    if cfg.memory_limit_bytes is not None:
+        return ChildLimits(cfg.memory_limit_bytes, child)
+    if cfg.sizes_automatically:
+        return ChildLimits(child, child)
+    return ChildLimits(int(jail.physical_memory_bytes() * DEFAULT_MEMORY_FRACTION), child)
+
+
+def _wrapper_bytes() -> int:
+    try:
+        return jail.ProcessMemory().footprint_bytes()
+    except jail.JailError as exc:
+        log.get("llamacpp").warning(
+            "sizing_fallback", reason=f"wrapper footprint unreadable: {exc}"
+        )
+        return 0
+
+
+@dataclass(slots=True)
+class Peaks:
+    """Highest readings since the engine started. Kept here, not taken from `memory`: that
+    module loads MLX, which this wrapper must stay free of."""
+
+    footprint_bytes: int = 0
+    working_bytes: int = 0
+    kv_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Measured:
+    """What the engine measured around the load, for the gateway's calibration.
+
+    `runtime_bytes` is this wrapper before llama-server started, `baseline_bytes` the wrapper
+    and the loaded, idle server together. llama-server allocates its whole context at start,
+    so the baseline already holds the KV budget. 0: the reading failed.
+    """
+
+    runtime_bytes: int = 0
+    baseline_bytes: int = 0
+
+
+def measured_baseline(server: LlamaServer) -> int:
+    """The footprint of the wrapper and the loaded server; 0 when either cannot be read."""
+    wrapper = _wrapper_bytes()
+    child = server.footprint_bytes()
+    return wrapper + child if wrapper > 0 and child > 0 else 0
+
+
+def memory_report(
+    cfg: EngineConfig, plan: Plan, measured: Measured, hard_limit: int, child_limit: int
+) -> MemoryReport:
+    """The `memory` object of `ready`. The context is allocated as planned, so the planned
+    budget is the granted one; `reserve_bytes` is what the ceiling keeps for the wrapper."""
+    return MemoryReport(
+        sizing=cfg.sizing,
+        runtime_bytes=measured.runtime_bytes,
+        baseline_bytes=measured.baseline_bytes,
+        kv_requested_bytes=cfg.kv_budget_bytes or 0,
+        kv_planned_bytes=plan.kv_budget_bytes,
+        reserve_bytes=max(0, hard_limit - child_limit) if hard_limit else 0,
+    )
+
+
+def log_sizing_plan(
+    cfg: EngineConfig, plan: Plan, measured: Measured, hard_limit: int, limits: ChildLimits
+) -> None:
+    log.get("llamacpp").info(
+        "sizing_plan",
+        sizing=cfg.sizing,
+        kind=cfg.modality.kind,
+        hard=hard_limit,
+        memory_limit=limits.memory_limit,
+        child_limit=limits.child_limit,
+        runtime=measured.runtime_bytes,
+        baseline=measured.baseline_bytes,
+        working_floor=cfg.working_reserve_bytes or 0,
+        kv_requested=cfg.kv_budget_bytes or 0,
+        kv_planned=plan.kv_budget_bytes,
+        kv_granted=plan.kv_budget_bytes,
+    )
+
+
+def log_sizing_summary(
+    cfg: EngineConfig, plan: Plan, measured: Measured, hard_limit: int, peaks: Peaks
+) -> None:
+    log.get("llamacpp").info(
+        "sizing_summary",
+        sizing=cfg.sizing,
+        kind=cfg.modality.kind,
+        hard=hard_limit,
+        baseline=measured.baseline_bytes,
+        kv_granted=plan.kv_budget_bytes,
+        footprint_peak=peaks.footprint_bytes,
+        working_peak=peaks.working_bytes,
+        kv_peak=peaks.kv_bytes,
+    )
+
+
 def plan_context(info: GgufInfo, cfg: EngineConfig, memory_limit: int) -> Plan:
     """Slots, KV budget and context size, by the formulas of the wire contract."""
     slots = max(1, min(cfg.max_num_seqs, MAX_SLOTS))
@@ -95,8 +228,7 @@ def plan_context(info: GgufInfo, cfg: EngineConfig, memory_limit: int) -> Plan:
             min(wanted_len, DEFAULT_SEQUENCE_TOKENS) * info.kv_bytes_per_token
             + info.state_bytes_per_seq
         )
-        ceiling = min(MAX_KV_BUDGET, int(memory_limit * KV_BUDGET_MEMORY_SHARE))
-        budget = max(MIN_KV_BUDGET, min(slots * per_sequence, ceiling))
+        budget = _derived_budget(info, cfg, memory_limit, slots * per_sequence)
     tokens = (budget - slots * info.state_bytes_per_seq) // info.kv_bytes_per_token
     tokens = min(tokens, slots * wanted_len) // CONTEXT_STEP * CONTEXT_STEP
     if tokens < MIN_CONTEXT:
@@ -163,6 +295,8 @@ class Watcher:
         plan: Plan,
         cfg: EngineConfig,
         kv_bytes_per_token: int,
+        baseline_bytes: int = 0,
+        child_peak: Callable[[], int] | None = None,
     ) -> None:
         self._service = service
         self._server = server
@@ -171,22 +305,47 @@ class Watcher:
         self._cfg = cfg
         self._kv_bytes_per_token = kv_bytes_per_token
         self._process = jail.ProcessMemory()
+        # The loaded, idle wrapper and server; 0 leaves the working memory unmeasured.
+        self._baseline_bytes = baseline_bytes
+        # The highest footprint the kernel recorded for the server, between the readings too.
+        self._child_peak = child_peak
+        self.peaks = Peaks()
         self.failure: str | None = None
 
     def stats(self) -> Stats:
         running, prompt, generated = self._service.counters.snapshot()
         plan = self._plan
         per_sequence = self._kv_bytes_per_token * plan.context_tokens // plan.slots
+        kv_used = per_sequence if running else 0
+        wrapper = self._process.footprint_bytes()
+        footprint = wrapper + self._server.footprint_bytes()
+        self._note_peaks(wrapper, footprint, kv_used)
         return Stats(
             running=min(running, plan.slots),
             waiting=max(running - plan.slots, 0),
             lanes=1,
             kv_budget_bytes=plan.kv_budget_bytes,
-            kv_used_bytes=per_sequence if running else 0,
-            footprint_bytes=self._process.footprint_bytes() + self._server.footprint_bytes(),
+            kv_used_bytes=kv_used,
+            footprint_bytes=footprint,
+            footprint_peak_bytes=self.peaks.footprint_bytes,
+            working_peak_bytes=self.peaks.working_bytes,
+            kv_peak_bytes=self.peaks.kv_bytes,
             prompt_tokens_total=prompt,
             generation_tokens_total=generated,
         )
+
+    def _note_peaks(self, wrapper: int, footprint: int, kv_used: int) -> None:
+        """Lifetime maxima. The server's own peak comes from the kernel, so a spike between
+        two readings counts; the baseline already holds the context, so the working memory is
+        the footprint above it."""
+        peaks = self.peaks
+        child_peak = self._child_peak() if self._child_peak is not None else 0
+        peaks.footprint_bytes = max(peaks.footprint_bytes, footprint, wrapper + child_peak)
+        peaks.kv_bytes = max(peaks.kv_bytes, kv_used)
+        if self._baseline_bytes > 0:
+            peaks.working_bytes = max(
+                peaks.working_bytes, peaks.footprint_bytes - self._baseline_bytes
+            )
 
     def run(self, done: threading.Event, wake: ReadLoopStop) -> None:
         swap = jail.SwapGrowth()
@@ -228,13 +387,16 @@ def serve(cfg: EngineConfig, conn: socket.socket, ctx: _Context) -> int:
         max_waiting=cfg.max_waiting,
         slots=ctx.plan.slots,
         template_kwargs=cfg.chat_template_kwargs,
+        chat_template=ctx.info.chat_template,
+        thinking_budget=cfg.thinking_budget,
     )
     done = threading.Event()
     wake = ReadLoopStop(conn, done)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: wake.stop())
     outbox.start()
-    outbox.send(ctx.ready())
+    outbox.send(ctx.ready(cfg))
+    log_sizing_plan(cfg, ctx.plan, ctx.measured, ctx.hard_limit, ctx.limits)
     logger.info(
         "ready",
         model=str(cfg.model),
@@ -251,6 +413,8 @@ def serve(cfg: EngineConfig, conn: socket.socket, ctx: _Context) -> int:
         plan=ctx.plan,
         cfg=cfg,
         kv_bytes_per_token=ctx.info.kv_bytes_per_token,
+        baseline_bytes=ctx.measured.baseline_bytes,
+        child_peak=ctx.server.peak_footprint_bytes,
     )
     threading.Thread(target=watcher.run, args=(done, wake), name="llama-stats", daemon=True).start()
     code = EXIT_OK
@@ -271,6 +435,7 @@ def serve(cfg: EngineConfig, conn: socket.socket, ctx: _Context) -> int:
         code = EXIT_FATAL
     else:
         outbox.send(Bye())
+    log_sizing_summary(cfg, ctx.plan, ctx.measured, ctx.hard_limit, watcher.peaks)
     outbox.close(OUTBOX_DRAIN_S)
     return code
 
@@ -318,12 +483,13 @@ class _Context:
     weights_bytes: int
     load_ms: float
     version: str
-    memory_limit: int
+    limits: ChildLimits
     hard_limit: int
     swap_limit: int
     model_path: str
+    measured: Measured
 
-    def ready(self) -> Ready:
+    def ready(self, cfg: EngineConfig) -> Ready:
         return Ready(
             engine_version=__version__,
             mlx_version="",
@@ -341,7 +507,7 @@ class _Context:
                 capabilities=chat_capabilities(self.version),
             ),
             limits=Limits(
-                memory_limit_bytes=self.memory_limit,
+                memory_limit_bytes=self.limits.memory_limit,
                 kv_budget_bytes=self.plan.kv_budget_bytes,
                 max_num_seqs=self.plan.slots,
                 max_lanes=1,
@@ -350,6 +516,9 @@ class _Context:
             ),
             load_ms=self.load_ms,
             load_breakdown_ms={"llama_server": round(self.load_ms, 1)},
+            memory=memory_report(
+                cfg, self.plan, self.measured, self.hard_limit, self.limits.child_limit
+            ),
         )
 
 
@@ -368,10 +537,9 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
         logger.error("llama_server_missing", hint=INSTALL_HINT)
         endpoint.refuse(f"llama-server is not installed. {INSTALL_HINT}")
         return EXIT_FATAL
-    memory_limit = cfg.memory_limit_bytes or int(
-        jail.physical_memory_bytes() * DEFAULT_MEMORY_FRACTION
-    )
-    hard_limit = cfg.hard_limit_bytes or memory_limit + PROCESS_OVERHEAD_BYTES
+    runtime_bytes = _wrapper_bytes()
+    limits = child_limits(cfg, runtime_bytes)
+    memory_limit = limits.memory_limit
     try:
         weights = gguf_weights(cfg.model)
         info = read_info(weights)
@@ -383,9 +551,8 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
     weights_bytes = sum(p.stat().st_size for p in cfg.model.glob(f"*{GGUF_SUFFIX}"))
     run_dir = Path(tempfile.mkdtemp(prefix="silica-llama-"))
     socket_path = run_dir / SERVER_SOCKET
-    limit = max(hard_limit - LLAMA_OVERHEAD_BYTES, MIB)
     server = LlamaServer(
-        server_arguments(binary, weights, socket_path, plan, cfg), socket_path, limit
+        server_arguments(binary, weights, socket_path, plan, cfg), socket_path, limits.child_limit
     )
     started = time.perf_counter()
     try:
@@ -404,10 +571,11 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
         weights_bytes=weights_bytes,
         load_ms=load_ms,
         version=server_version(binary),
-        memory_limit=memory_limit,
+        limits=limits,
         hard_limit=jail.installed_limit_bytes(),
         swap_limit=cfg.swap_limit_bytes,
         model_path=str(cfg.model),
+        measured=Measured(runtime_bytes, measured_baseline(server)),
     )
     try:
         conn = endpoint.accept(cfg.parent_pid)

@@ -12,14 +12,16 @@ import ctypes
 import ctypes.util
 import enum
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
+from silica_engine import sizing as sizes
 from silica_engine.jail import ProcessMemory, SwapGrowth
+from silica_engine.sizing import Sizing
 
 MIB: Final = 1024 * 1024
 KV_ALLOC_STEP_TOKENS: Final = 256  # mlx-lm KV caches grow in steps of this many tokens
@@ -130,8 +132,13 @@ class KvShape:
     max_model_len: int
 
 
-def derive_kv_budget(shape: KvShape, memory_limit_bytes: int) -> int:
-    """The KV budget used when none is requested: all sequence slots at a typical context."""
+def derive_kv_budget(shape: KvShape, memory_limit_bytes: int, sizing: Sizing = Sizing.FIXED) -> int:
+    """The KV budget used when none is requested. Fixed sizing: all sequence slots at a typical
+    context, within a floor and a cap. Automatic sizing: a share of the limit, never less than
+    one short sequence costs; admission bounds the sequences, not a count times a context."""
+    if sizing is Sizing.AUTO:
+        floor = sizes.kv_floor(shape.kv_bytes_per_token, shape.state_bytes_per_seq)
+        return max(sizes.KV_BUDGET_LIMIT.of(memory_limit_bytes), floor)
     tokens = min(shape.max_model_len, KV_TYPICAL_CONTEXT_TOKENS)
     wanted = shape.max_num_seqs * (tokens * shape.kv_bytes_per_token + shape.state_bytes_per_seq)
     cap = min(KV_BUDGET_CAP_BYTES, int(memory_limit_bytes * KV_BUDGET_LIMIT_FRACTION))
@@ -158,8 +165,28 @@ def split_cache_bytes(cache: list[Any], tokens: int) -> tuple[int, int]:
     return per_token, per_sequence
 
 
-def scratch_bytes(limit: int) -> int:
+# The recurrent cache of mlx-lm and of mlx-vlm are two classes of one name.
+RECURRENT_CACHE_NAME: Final = "ArraysCache"
+
+
+def kv_layer_count(cache: Iterable[Any]) -> int:
+    """How many entries of a prompt cache hold keys and values, which grow with the context.
+
+    A lane is rebuilt layer by layer, and its bytes sit in these layers alone: the recurrent
+    layers of a hybrid model keep one small state each, so counting them would make a layer's
+    share of the lane, and with it the transient of rebuilding one, look smaller than it is.
+    """
+    return sum(
+        1
+        for entry in cache
+        if all(base.__name__ != RECURRENT_CACHE_NAME for base in type(entry).__mro__)
+    )
+
+
+def scratch_bytes(limit: int, sizing: Sizing = Sizing.FIXED) -> int:
     """Working memory kept free of weights and KV in an engine with `limit` bytes."""
+    if sizing is Sizing.AUTO:
+        return sizes.SCRATCH_RESERVE.of(limit)
     return max(SCRATCH_RESERVE_MIN_BYTES, int(limit * SCRATCH_RESERVE_FRACTION))
 
 
@@ -173,6 +200,7 @@ def plan_memory(
     requested_cache_ram: int | None,
     cache_ram_fraction: float,
     default_kv_shape: KvShape | None = None,
+    sizing: Sizing = Sizing.FIXED,
 ) -> MemoryPlan:
     """Split the memory limit into weights, KV budget and scratch space."""
     ceiling = device.recommended_working_set_bytes
@@ -180,7 +208,7 @@ def plan_memory(
     clamped = limit > ceiling
     limit = min(limit, ceiling)
 
-    scratch = scratch_bytes(limit)
+    scratch = scratch_bytes(limit, sizing)
     available = limit - model_bytes - scratch
     if available <= 0:
         raise MemoryConfigError(
@@ -189,14 +217,18 @@ def plan_memory(
         )
     wanted = requested_kv_budget
     if wanted is None and default_kv_shape is not None:
-        wanted = derive_kv_budget(default_kv_shape, limit)
+        wanted = derive_kv_budget(default_kv_shape, limit, sizing)
     kv_budget = available if wanted is None else min(wanted, available)
     cache_ram = (
         int(kv_budget * cache_ram_fraction)
         if requested_cache_ram is None
         else min(requested_cache_ram, kv_budget)
     )
-    buffer_cache = max(BUFFER_CACHE_MIN_BYTES, int(limit * BUFFER_CACHE_FRACTION))
+    buffer_cache = (
+        sizes.BUFFER_CACHE.of(limit)
+        if sizing is Sizing.AUTO
+        else max(BUFFER_CACHE_MIN_BYTES, int(limit * BUFFER_CACHE_FRACTION))
+    )
     return MemoryPlan(
         memory_limit_bytes=limit,
         model_bytes=model_bytes,
@@ -286,11 +318,42 @@ class ProcessCosts:
     buffer cache); `kv_layers` the number of cache layers a sequence has;
     `activation_bytes_per_token` the working memory one token of a prompt-processing pass
     needs. With a baseline the governor keeps the KV budget inside what the hard limit leaves.
+    `runtime_bytes` is the footprint before the weights were read, `working_floor_bytes` the
+    working memory earlier runs of this model were measured to need (0: not measured).
     """
 
     baseline_bytes: int = 0
     kv_layers: int = 0
     activation_bytes_per_token: int = 0
+    runtime_bytes: int = 0
+    working_floor_bytes: int = 0
+
+
+@dataclass(slots=True)
+class Peaks:
+    """Highest readings over some stretch of the engine's life.
+
+    `working_bytes` is the footprint besides the loaded engine and the KV it accounts for:
+    activations, copies in flight, buffers. It needs a baseline to be measured at all.
+    """
+
+    footprint_bytes: int = 0
+    working_bytes: int = 0
+    kv_bytes: int = 0
+
+    def note(self, reading: Reading, baseline_bytes: int) -> None:
+        self.footprint_bytes = max(self.footprint_bytes, reading.footprint_bytes)
+        self.kv_bytes = max(self.kv_bytes, reading.kv_used_bytes)
+        if baseline_bytes > 0 and reading.footprint_bytes > 0:
+            working = reading.footprint_bytes - baseline_bytes - reading.kv_used_bytes
+            self.working_bytes = max(self.working_bytes, working)
+
+
+@dataclass(slots=True, eq=False)
+class PeakWindow:
+    """Peaks since the window was opened; the governor feeds it until it is closed."""
+
+    peaks: Peaks = field(default_factory=Peaks)
 
 
 class MemoryGovernor:
@@ -309,8 +372,12 @@ class MemoryGovernor:
         swap: SwapGrowth | None = None,
         swap_sample_interval_s: float = SWAP_SAMPLE_INTERVAL_S,
         clock: Callable[[], float] = time.monotonic,
+        sizing: Sizing = Sizing.FIXED,
     ) -> None:
         self._plan = plan
+        self._sizing = sizing
+        self._peaks = Peaks()
+        self._windows: set[PeakWindow] = set()
         self._pressure = pressure
         self._ceilings = ceilings if ceilings is not None else Ceilings()
         self._process = process
@@ -335,9 +402,61 @@ class MemoryGovernor:
         return self._kv_budget
 
     @property
+    def sizing(self) -> Sizing:
+        return self._sizing
+
+    @property
+    def costs(self) -> ProcessCosts:
+        return self._costs
+
+    @property
+    def peaks(self) -> Peaks:
+        """Highest readings since the engine started."""
+        return self._peaks
+
+    def open_window(self) -> PeakWindow:
+        window = PeakWindow()
+        self._windows.add(window)
+        return window
+
+    def close_window(self, window: PeakWindow) -> Peaks:
+        self._windows.discard(window)
+        return window.peaks
+
+    @property
+    def idle_slack_bytes(self) -> int:
+        """Footprint growth below which an engine without work still counts as idle."""
+        hard = self._ceilings.hard_limit_bytes
+        if self._sizing is Sizing.AUTO and hard > 0:
+            return sizes.idle_slack(hard)
+        return IDLE_FOOTPRINT_SLACK_BYTES
+
+    @property
+    def reserve_bytes(self) -> int:
+        """What the fitted KV budget leaves free under the hard limit besides the loaded
+        engine: margin, activations and buffer cache, or the calibrated working memory."""
+        hard = self._ceilings.hard_limit_bytes
+        if hard <= 0:
+            return 0
+        if self._sizing is Sizing.AUTO:
+            return sizes.reserve_bytes(
+                hard, self._plan.memory_limit_bytes, self._costs.working_floor_bytes
+            )
+        return (
+            self._plan.buffer_cache_bytes
+            + int(hard * FOOTPRINT_MARGIN_FRACTION)
+            + self.activation_reserve_bytes
+        )
+
+    @property
     def activation_reserve_bytes(self) -> int:
         hard = self._ceilings.hard_limit_bytes
         return int(hard * ACTIVATION_RESERVE_FRACTION) if hard > 0 else 0
+
+    @property
+    def pass_reserve_bytes(self) -> int:
+        """The part of the activation reserve one prompt pass may always count on."""
+        return self._pass_reserve_bytes
 
     @property
     def _pass_reserve_bytes(self) -> int:
@@ -433,6 +552,8 @@ class MemoryGovernor:
         planned = self._plan.kv_budget_bytes
         if hard <= 0 or self._costs.baseline_bytes <= 0:
             return planned
+        if self._sizing is Sizing.AUTO:
+            return self._fit_kv_budget_automatically(hard, planned)
         fixed = (
             self._costs.baseline_bytes
             + self._plan.buffer_cache_bytes
@@ -453,7 +574,31 @@ class MemoryGovernor:
             )
         return fitted
 
+    def _fit_kv_budget_automatically(self, hard: int, planned: int) -> int:
+        """The same fit in the integer arithmetic shared with the gateway (`sizing.granted_kv`),
+        with the calibrated working memory as a floor of the reserve."""
+        reserve = self.reserve_bytes
+        fitted = min(
+            planned,
+            sizes.kv_under_hard(hard, self._costs.baseline_bytes, reserve, self._costs.kv_layers),
+        )
+        if fitted <= 0:
+            raise MemoryConfigError(
+                f"hard limit {hard // MIB} MiB leaves no room for KV: the loaded engine takes "
+                f"{self._costs.baseline_bytes // MIB} MiB, and {reserve // MIB} MiB more are "
+                "kept for buffers, transients and margin"
+            )
+        return fitted
+
     def read(self, *, lanes_bytes: int, prefix_ram_bytes: int) -> Reading:
+        reading = self._read(lanes_bytes=lanes_bytes, prefix_ram_bytes=prefix_ram_bytes)
+        baseline = self._costs.baseline_bytes
+        self._peaks.note(reading, baseline)
+        for window in self._windows:
+            window.peaks.note(reading, baseline)
+        return reading
+
+    def _read(self, *, lanes_bytes: int, prefix_ram_bytes: int) -> Reading:
         return Reading(
             lanes_bytes=lanes_bytes,
             prefix_ram_bytes=prefix_ram_bytes,

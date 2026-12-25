@@ -16,7 +16,7 @@ from typing import Final
 import msgspec
 
 from silica_engine import __version__, jail, log
-from silica_engine.config import DEFAULT_MEMORY_FRACTION, PROCESS_OVERHEAD_BYTES, EngineConfig
+from silica_engine.config import EngineConfig
 from silica_engine.exitcodes import EXIT_FATAL, EXIT_OK
 from silica_engine.llamacpp.binary import (
     INSTALL_HINT,
@@ -33,15 +33,21 @@ from silica_engine.llamacpp.embedding import (
 )
 from silica_engine.llamacpp.entry import (
     KIND_EMBEDDING,
-    LLAMA_OVERHEAD_BYTES,
     LOAD_TIMEOUT_S,
-    MIB,
     OUTBOX_DRAIN_S,
     SERVER_SOCKET,
+    ChildLimits,
+    Measured,
     Plan,
     ReadLoopStop,
     Watcher,
+    _wrapper_bytes,
+    child_limits,
     drain,
+    log_sizing_plan,
+    log_sizing_summary,
+    measured_baseline,
+    memory_report,
 )
 from silica_engine.llamacpp.gguf import GgufError, GgufFolderError
 from silica_engine.llamacpp.process import LlamaServer, ServerFailed
@@ -142,6 +148,7 @@ class EmbeddingWatcher(Watcher):
         plan: Plan,
         cfg: EngineConfig,
         kv_bytes_per_token: int,
+        baseline_bytes: int = 0,
     ) -> None:
         super().__init__(
             service=service,
@@ -150,6 +157,8 @@ class EmbeddingWatcher(Watcher):
             plan=plan,
             cfg=cfg,
             kv_bytes_per_token=kv_bytes_per_token,
+            baseline_bytes=baseline_bytes,
+            child_peak=server.peak_footprint_bytes,
         )
         self._embedding = service
 
@@ -166,10 +175,11 @@ class _Context:
     weights_bytes: int
     load_ms: float
     version: str
-    memory_limit: int
+    limits: ChildLimits
     hard_limit: int
     swap_limit: int
     model_path: str
+    measured: Measured
 
     def ready(self, cfg: EngineConfig) -> Ready:
         return Ready(
@@ -189,7 +199,7 @@ class _Context:
                 capabilities=capabilities_of(self.model, cfg.modality, self.version, IMAGE_FORMATS),
             ),
             limits=Limits(
-                memory_limit_bytes=self.memory_limit,
+                memory_limit_bytes=self.limits.memory_limit,
                 kv_budget_bytes=self.plan.kv_budget_bytes,
                 max_num_seqs=self.plan.slots,
                 max_lanes=1,
@@ -198,6 +208,9 @@ class _Context:
             ),
             load_ms=self.load_ms,
             load_breakdown_ms={"llama_server": round(self.load_ms, 1)},
+            memory=memory_report(
+                cfg, self.plan, self.measured, self.hard_limit, self.limits.child_limit
+            ),
         )
 
 
@@ -218,6 +231,7 @@ def serve(cfg: EngineConfig, conn: socket.socket, ctx: _Context) -> int:
         signal.signal(signum, lambda *_: wake.stop())
     outbox.start()
     outbox.send(ctx.ready(cfg))
+    log_sizing_plan(cfg, ctx.plan, ctx.measured, ctx.hard_limit, ctx.limits)
     logger.info(
         "ready",
         kind=KIND_EMBEDDING,
@@ -235,6 +249,7 @@ def serve(cfg: EngineConfig, conn: socket.socket, ctx: _Context) -> int:
         plan=ctx.plan,
         cfg=cfg,
         kv_bytes_per_token=ctx.model.info.kv_bytes_per_token,
+        baseline_bytes=ctx.measured.baseline_bytes,
     )
     threading.Thread(target=watcher.run, args=(done, wake), name="llama-stats", daemon=True).start()
     code = EXIT_OK
@@ -255,6 +270,7 @@ def serve(cfg: EngineConfig, conn: socket.socket, ctx: _Context) -> int:
         code = EXIT_FATAL
     else:
         outbox.send(Bye())
+    log_sizing_summary(cfg, ctx.plan, ctx.measured, ctx.hard_limit, watcher.peaks)
     outbox.close(OUTBOX_DRAIN_S)
     return code
 
@@ -299,10 +315,8 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
         logger.error("llama_server_missing", hint=INSTALL_HINT)
         endpoint.refuse(f"llama-server is not installed. {INSTALL_HINT}")
         return EXIT_FATAL
-    memory_limit = cfg.memory_limit_bytes or int(
-        jail.physical_memory_bytes() * DEFAULT_MEMORY_FRACTION
-    )
-    hard_limit = cfg.hard_limit_bytes or memory_limit + PROCESS_OVERHEAD_BYTES
+    runtime_bytes = _wrapper_bytes()
+    limits = child_limits(cfg, runtime_bytes)
     try:
         model = read_embedding_model(cfg.model)
         reason = _refuse_reason(model, cfg)
@@ -316,8 +330,9 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
     weights_bytes = sum(p.stat().st_size for p in cfg.model.glob("*.gguf"))
     run_dir = Path(tempfile.mkdtemp(prefix="silica-llama-"))
     socket_path = run_dir / SERVER_SOCKET
-    limit = max(hard_limit - LLAMA_OVERHEAD_BYTES, MIB)
-    server = LlamaServer(server_arguments(binary, model, socket_path, plan), socket_path, limit)
+    server = LlamaServer(
+        server_arguments(binary, model, socket_path, plan), socket_path, limits.child_limit
+    )
     started = time.perf_counter()
     try:
         server.start(LOAD_TIMEOUT_S)
@@ -337,10 +352,11 @@ def run(cfg: EngineConfig, endpoint: Endpoint | None = None) -> int:
         weights_bytes=weights_bytes,
         load_ms=load_ms,
         version=server_version(binary),
-        memory_limit=memory_limit,
+        limits=limits,
         hard_limit=jail.installed_limit_bytes(),
         swap_limit=cfg.swap_limit_bytes,
         model_path=str(cfg.model),
+        measured=Measured(runtime_bytes, measured_baseline(server)),
     )
     try:
         conn = endpoint.accept(cfg.parent_pid)

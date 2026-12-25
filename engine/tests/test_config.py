@@ -38,7 +38,7 @@ def test_defaults(model_dir: Path, tmp_path: Path) -> None:
     assert cfg.decode_reserve_tokens == config.DEFAULT_DECODE_RESERVE_TOKENS
     assert cfg.lane_waste_fraction == config.DEFAULT_LANE_WASTE_FRACTION
     assert cfg.cache_dir is None
-    assert cfg.cache_disk_bytes == config.DEFAULT_CACHE_DISK_BYTES
+    assert cfg.cache_disk_bytes is None
     assert cfg.cache_ram_bytes is None
     assert cfg.cache_min_tokens == config.DEFAULT_CACHE_MIN_TOKENS
     assert cfg.max_waiting == config.DEFAULT_MAX_WAITING
@@ -230,6 +230,7 @@ def test_engine_config_rejects_non_positive_stats_interval(model_dir: Path, tmp_
 
 GIB = 1024**3
 PHYSICAL = 64 * GIB
+FIXED = ("--sizing", "fixed")
 
 
 def test_ceiling_flags(model_dir: Path, tmp_path: Path) -> None:
@@ -241,7 +242,7 @@ def test_ceiling_flags(model_dir: Path, tmp_path: Path) -> None:
 
 
 def test_without_limits_the_engine_takes_a_fixed_share(model_dir: Path, tmp_path: Path) -> None:
-    cfg = parse_args(_argv(model_dir, tmp_path)).with_memory_ceilings(PHYSICAL)
+    cfg = parse_args(_argv(model_dir, tmp_path, *FIXED)).with_memory_ceilings(PHYSICAL)
     assert cfg.memory_limit_bytes == int(PHYSICAL * config.DEFAULT_MEMORY_FRACTION)
     assert cfg.hard_limit_bytes == cfg.memory_limit_bytes + config.PROCESS_OVERHEAD_BYTES
 
@@ -256,7 +257,7 @@ def test_hard_limit_is_derived_from_the_memory_limit(model_dir: Path, tmp_path: 
 
 def test_memory_limit_is_derived_from_the_hard_limit(model_dir: Path, tmp_path: Path) -> None:
     cfg = parse_args(
-        _argv(model_dir, tmp_path, "--hard-limit-bytes", str(6 * GIB))
+        _argv(model_dir, tmp_path, "--hard-limit-bytes", str(6 * GIB), *FIXED)
     ).with_memory_ceilings(PHYSICAL)
     assert cfg.hard_limit_bytes == 6 * GIB
     assert cfg.memory_limit_bytes == 6 * GIB - config.PROCESS_OVERHEAD_BYTES
@@ -277,7 +278,7 @@ def test_both_limits_given_are_kept(model_dir: Path, tmp_path: Path) -> None:
 
 
 def test_hard_limit_too_small_for_the_process_itself(model_dir: Path, tmp_path: Path) -> None:
-    cfg = parse_args(_argv(model_dir, tmp_path, "--hard-limit-bytes", str(GIB // 2)))
+    cfg = parse_args(_argv(model_dir, tmp_path, "--hard-limit-bytes", str(GIB // 2), *FIXED))
     with pytest.raises(ConfigError, match="hard_limit_bytes must be above"):
         cfg.with_memory_ceilings(PHYSICAL)
 
@@ -351,3 +352,122 @@ def test_draft_modes_and_seeded_opt_in(model_dir: Path, tmp_path: Path) -> None:
         parse_args(_argv(model_dir, tmp_path, "--draft", "magic"))
     with pytest.raises(ConfigError, match="draft"):
         EngineConfig(model=model_dir, socket=tmp_path / "e.sock", draft="magic")
+
+
+@pytest.mark.parametrize(("sent", "kept"), [("auto", "auto"), ("off", "off"), (512, 512), (0, 0)])
+def test_a_load_frame_carries_the_thinking_budget_as_a_word_or_a_number(
+    model_dir: Path, sent: object, kept: object
+) -> None:
+    assert _load(model_dir, thinking_budget=sent).thinking_budget == kept
+
+
+def test_a_load_frame_with_a_bad_thinking_budget_is_refused(model_dir: Path) -> None:
+    for bad in ("forever", -1):
+        with pytest.raises(ConfigError, match="thinking"):
+            _load(model_dir, thinking_budget=bad)
+
+
+def test_thinking_budget_is_automatic_by_default_and_never_negative(
+    model_dir: Path, tmp_path: Path
+) -> None:
+    assert parse_args(_argv(model_dir, tmp_path)).thinking_budget == "auto"
+    assert EngineConfig(model=model_dir, socket=tmp_path / "e.sock").thinking_budget == "auto"
+    assert parse_args(_argv(model_dir, tmp_path, "--thinking-budget", "auto")).thinking_budget == (
+        "auto"
+    )
+    assert parse_args(_argv(model_dir, tmp_path, "--thinking-budget", "off")).thinking_budget == (
+        "off"
+    )
+    with pytest.raises(SystemExit):
+        parse_args(_argv(model_dir, tmp_path, "--thinking-budget", "forever"))
+    with pytest.raises(ConfigError, match="thinking_budget"):
+        EngineConfig(model=model_dir, socket=tmp_path / "e.sock", thinking_budget=-1)
+    assert parse_args(_argv(model_dir, tmp_path, "--thinking-budget", "0")).thinking_budget == 0
+    assert (
+        parse_args(_argv(model_dir, tmp_path, "--thinking-budget", "2048")).thinking_budget == 2048
+    )
+    with pytest.raises(ConfigError, match="thinking_budget"):
+        parse_args(_argv(model_dir, tmp_path, "--thinking-budget", "-1"))
+
+
+# --- automatic sizing ------------------------------------------------------------------------
+
+
+def _load(model_dir: Path, **values: object) -> EngineConfig:
+    return config.config_from_load(
+        {"model": str(model_dir), **values},
+        socket=Path("s.sock"),
+        parent_pid=None,
+        log_level="info",
+    )
+
+
+def test_sizing_is_automatic_by_default(model_dir: Path, tmp_path: Path) -> None:
+    assert parse_args(_argv(model_dir, tmp_path)).sizing == "auto"
+
+
+def test_an_unknown_sizing_mode_is_a_config_error(model_dir: Path) -> None:
+    with pytest.raises(ConfigError, match="sizing"):
+        _load(model_dir, sizing="bogus")
+
+
+def test_a_load_without_a_memory_limit_is_accepted_in_auto(model_dir: Path) -> None:
+    cfg = _load(model_dir, hard_limit_bytes=9 * GIB).with_memory_ceilings(PHYSICAL)
+    assert cfg.hard_limit_bytes == 9 * GIB
+    assert cfg.memory_limit_bytes is None
+
+
+def test_the_memory_limit_follows_the_measured_runtime(model_dir: Path) -> None:
+    cfg = _load(model_dir, hard_limit_bytes=9 * GIB).with_memory_ceilings(PHYSICAL)
+    runtime = 500 * 1024 * 1024
+    assert cfg.with_runtime(runtime).memory_limit_bytes == 9 * GIB - 2 * runtime
+
+
+def test_the_limit_in_force_replaces_the_requested_one(model_dir: Path) -> None:
+    cfg = _load(model_dir, hard_limit_bytes=9 * GIB).with_memory_ceilings(PHYSICAL)
+    assert cfg.with_runtime(GIB // 2, 8 * GIB).memory_limit_bytes == 7 * GIB
+
+
+def test_an_unmeasured_runtime_falls_back_to_the_fixed_overhead(model_dir: Path) -> None:
+    cfg = _load(model_dir, hard_limit_bytes=9 * GIB).with_memory_ceilings(PHYSICAL)
+    assert cfg.with_runtime(0).memory_limit_bytes == 9 * GIB - config.PROCESS_OVERHEAD_BYTES
+
+
+def test_a_runtime_above_the_hard_limit_is_refused(model_dir: Path) -> None:
+    cfg = _load(model_dir, hard_limit_bytes=GIB).with_memory_ceilings(PHYSICAL)
+    with pytest.raises(ConfigError, match="leaves no memory for a model"):
+        cfg.with_runtime(GIB)
+
+
+def test_an_explicit_memory_limit_wins_in_auto(model_dir: Path) -> None:
+    cfg = _load(model_dir, memory_limit_bytes=4 * GIB, hard_limit_bytes=9 * GIB)
+    cfg = cfg.with_memory_ceilings(PHYSICAL).with_runtime(GIB // 2)
+    assert (cfg.memory_limit_bytes, cfg.hard_limit_bytes) == (4 * GIB, 9 * GIB)
+
+
+def test_auto_without_limits_takes_a_share_of_the_machine(model_dir: Path) -> None:
+    cfg = _load(model_dir).with_memory_ceilings(PHYSICAL)
+    assert cfg.hard_limit_bytes == int(PHYSICAL * config.DEFAULT_MEMORY_FRACTION)
+    assert cfg.memory_limit_bytes is None
+
+
+def test_fixed_sizing_with_only_a_hard_limit_keeps_the_old_arithmetic(model_dir: Path) -> None:
+    cfg = _load(model_dir, sizing="fixed", hard_limit_bytes=9 * GIB).with_memory_ceilings(PHYSICAL)
+    assert cfg.memory_limit_bytes == 9 * GIB - config.PROCESS_OVERHEAD_BYTES
+    assert cfg.with_runtime(GIB // 2) is cfg
+    assert cfg.swap_limit_bytes == config.DEFAULT_SWAP_LIMIT_BYTES
+
+
+def test_the_swap_limit_is_a_share_of_physical_memory_in_auto(
+    model_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config.jail, "physical_memory_bytes", lambda: 16 * GIB)
+    assert _load(model_dir).swap_limit_bytes == 16 * GIB // 64
+    assert _load(model_dir, swap_limit_bytes=0).swap_limit_bytes == 0
+    assert _load(model_dir, swap_limit_bytes=123).swap_limit_bytes == 123
+
+
+def test_the_working_reserve_is_carried_and_checked(model_dir: Path) -> None:
+    assert _load(model_dir, working_reserve_bytes=3 * GIB).working_reserve_bytes == 3 * GIB
+    with pytest.raises(ConfigError, match="working_reserve_bytes"):
+        _load(model_dir, working_reserve_bytes=-1)

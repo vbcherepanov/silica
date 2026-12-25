@@ -10,12 +10,14 @@ import numpy as np
 import pytest
 from tiny_generic import HIDDEN, VOCAB, build_model
 
-from silica_engine.modalities.base import Counters, JobCancelled, JobContext
+from silica_engine.modalities.base import BoundsPass, Counters, JobCancelled, JobContext
 from silica_engine.modalities.embedding import QUERY_TEMPLATE, EmbeddingHandler
 from silica_engine.modalities.errors import InputTooLong, InvalidRequest, TooManyItems
 from silica_engine.modalities.frames import Embed, Embeddings, Rerank, Scores
 from silica_engine.modalities.lm_pool import (
+    PASS_SAMPLE_DIVISOR,
     Bodies,
+    PassBudget,
     body_of,
     last_hidden,
     live_batches,
@@ -432,3 +434,55 @@ def test_the_handlers_count_the_twin_in_their_memory_and_serve_through_it(
     scores = _run_rerank(ranker, Rerank(id="r", query="q", documents=["a", "bb"])).scores
     assert all(0.0 <= score <= 1.0 for score in scores)
     ranker.warm_up()
+
+
+def test_pass_budget_follows_the_cost_of_a_token() -> None:
+    budget = PassBudget(16384, max_rows=128, max_width=8192)
+    seen: list[list[list[int]]] = []
+
+    def run(batch: list[list[int]]) -> None:
+        seen.append(batch)
+        mx.eval(mx.zeros((len(batch) * len(batch[0]), 256), dtype=mx.float32) + 1)
+
+    full = budget.measure(run, token_id=3)
+    (batch,) = seen
+    assert len(batch) * len(batch[0]) == 16384 // PASS_SAMPLE_DIVISOR
+    assert budget.bytes_per_token >= 256 * 4
+    assert full == budget.bytes_per_token * 16384
+    assert budget.tokens == 16384
+    budget.bind(full // 4)
+    assert budget.tokens == 4096
+    budget.bind(0)
+    assert budget.tokens == 4096
+    budget.bind(1)
+    assert budget.tokens == 1
+
+
+def test_pass_budget_does_not_bind_before_it_is_measured() -> None:
+    budget = PassBudget(16384, max_rows=4, max_width=8192)
+    budget.bind(1 << 20)
+    assert budget.tokens == 16384
+
+
+def test_a_rerank_pass_is_measured_and_held_to_its_memory(model: Any) -> None:
+    handler = _reranker(model)
+    assert isinstance(handler, BoundsPass)
+    pass_bytes = handler.measure_pass()
+    assert pass_bytes > 0
+    handler.bind_pass_memory(pass_bytes // 64)
+    pairs = [[10 + i % 5] * 40 for i in range(32)]
+    lengths = [len(p) for p in pairs]
+    batches = plan_batches(lengths, 128, handler._pass.tokens)
+    assert len(batches) > 1
+    assert all(len(b) * 40 <= max(handler._pass.tokens, 40) for b in batches)
+
+
+def test_an_embedding_pass_is_measured_and_scores_stay_equal_when_held(model: Any) -> None:
+    handler = _embedder(model, CharTokenizer())
+    texts = [f"text number {i} " * 3 for i in range(24)]
+    free = _vectors(_run_embed(handler, Embed(id="e", input=texts))[0])
+    pass_bytes = handler.measure_pass()
+    assert pass_bytes > 0
+    handler.bind_pass_memory(pass_bytes // 128)
+    held = _vectors(_run_embed(handler, Embed(id="e", input=texts))[0])
+    assert np.allclose(free, held, atol=1e-4)

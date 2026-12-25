@@ -44,6 +44,8 @@ from silica_engine.protocol import (
 )
 from silica_engine.sampling import SamplerFactory
 from silica_engine.scheduler import Scheduler, Submission
+from silica_engine.thinking_policy import OFF, BudgetSetting
+from silica_engine.thinking_policy import resolve as resolve_budget
 
 if TYPE_CHECKING:
     from silica_engine.guided.factory import Compiled
@@ -136,8 +138,10 @@ class RequestReader(threading.Thread):
         max_waiting: int,
         max_tokens_alone: int,
         guides: Guides | None = None,
+        thinking_budget: BudgetSetting = OFF,
     ) -> None:
         super().__init__(name="silica-reader", daemon=True)
+        self._thinking_budget = thinking_budget
         self._conn = conn
         self._outbox = outbox
         self._scheduler = scheduler
@@ -247,12 +251,14 @@ class RequestReader(threading.Thread):
             )
         if self._scheduler.backlog >= self._max_waiting:
             raise Overloaded(f"{self._max_waiting} sequences are already waiting")
+        allowed = min(max_tokens, memory_left)
+        budget = resolve_budget(op.thinking_budget, self._thinking_budget, allowed)
         self._outbox.send(Accepted(id=op.id, prompt_tokens=prompt_len))
         self._scheduler.submit(
             Submission(
                 id=op.id,
                 tokens=built.tokens,
-                max_tokens=min(max_tokens, memory_left),
+                max_tokens=allowed,
                 initial_state=built.initial_state,
                 parse_markers=built.parse_markers,
                 echo_text=built.echo_text,
@@ -266,6 +272,8 @@ class RequestReader(threading.Thread):
                 guide=guide,
                 thinking=built.thinking,
                 stable_prefix=built.stable_prefix,
+                thinking_budget=budget.limit,
+                budget_automatic=budget.automatic,
             )
         )
 

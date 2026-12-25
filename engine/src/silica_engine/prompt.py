@@ -12,6 +12,7 @@ import jinja2
 from silica_engine.control_tokens import ControlTokens
 from silica_engine.errors import ContextLengthExceeded, InvalidRequest, TemplateError
 from silica_engine.protocol import Generate, Tokenize
+from silica_engine.reasoning import apply_reasoning_effort
 
 STATE_NORMAL: Final = "normal"
 STATE_REASONING: Final = "reasoning"
@@ -177,6 +178,7 @@ class PromptBuilder:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         template_kwargs: dict[str, Any] | None,
+        effort: str | None,
         *,
         add_generation_prompt: bool,
         continue_final_message: bool,
@@ -184,7 +186,11 @@ class PromptBuilder:
     ) -> Any:
         if not self._tokenizer.has_chat_template:
             raise InvalidRequest("this model has no chat template; use /v1/completions")
-        kwargs: dict[str, Any] = {**self._default_kwargs, **(template_kwargs or {})}
+        kwargs = apply_reasoning_effort(
+            getattr(self._tokenizer, "chat_template", None),
+            {**self._default_kwargs, **(template_kwargs or {})},
+            effort,
+        )
         if continue_final_message:
             kwargs["continue_final_message"] = True
             add_generation_prompt = False
@@ -204,6 +210,7 @@ class PromptBuilder:
         messages: list[dict[str, Any]] | None,
         tools: list[dict[str, Any]] | None,
         template_kwargs: dict[str, Any] | None,
+        effort: str | None,
         *,
         add_generation_prompt: bool,
         continue_final_message: bool,
@@ -213,6 +220,7 @@ class PromptBuilder:
             shielded,
             tools,
             template_kwargs,
+            effort,
             add_generation_prompt=add_generation_prompt,
             continue_final_message=continue_final_message,
             tokenize=not found,
@@ -237,6 +245,7 @@ class PromptBuilder:
                         messages,
                         op.tools,
                         op.chat_template_kwargs,
+                        op.reasoning_effort,
                         add_generation_prompt=add,
                         continue_final_message=False,
                         tokenize=False,
@@ -253,6 +262,7 @@ class PromptBuilder:
                 op.messages,
                 op.tools,
                 op.chat_template_kwargs,
+                op.reasoning_effort,
                 add_generation_prompt=op.add_generation_prompt,
                 continue_final_message=op.continue_final_message,
             )
@@ -292,6 +302,7 @@ class PromptBuilder:
                 probe,
                 op.tools,
                 op.chat_template_kwargs,
+                op.reasoning_effort,
                 add_generation_prompt=op.add_generation_prompt,
                 continue_final_message=False,
             )
@@ -320,6 +331,7 @@ class PromptBuilder:
                 op.messages,
                 op.tools,
                 op.chat_template_kwargs,
+                op.reasoning_effort,
                 add_generation_prompt=op.add_generation_prompt,
                 continue_final_message=False,
             )

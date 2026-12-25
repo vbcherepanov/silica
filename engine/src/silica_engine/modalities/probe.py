@@ -29,7 +29,7 @@ from silica_engine.guided.lazy import available as guides_available
 from silica_engine.llamacpp.binary import INSTALL_HINT, find_llama_server, server_version
 from silica_engine.llamacpp.embedding import EMBEDDING_SLOTS, capabilities_of, read_embedding_model
 from silica_engine.llamacpp.gguf import GgufError, GgufFolderError, gguf_weights, read_info
-from silica_engine.modalities import ngram_table
+from silica_engine.modalities import mtp_head, ngram_table
 from silica_engine.modalities import options as modality_options
 from silica_engine.modalities.asr import AsrFeatures
 from silica_engine.modalities.asr_backends import (
@@ -90,6 +90,8 @@ from silica_engine.modalities.tts_backends import (
     kokoro_voices_by_language,
     qwen3_default_voice,
 )
+from silica_engine.offload.layout import ExpertLayout
+from silica_engine.offload.layout import find as find_expert_layout
 
 EXIT_PROBE_FAILED: Final = 1
 WEIGHT_SUFFIXES: Final = (".safetensors", ".gguf", ".bin")
@@ -120,6 +122,10 @@ DEFAULT_ENCODER_HIDDEN: Final = 1024
 # prompt, HYPER_WIDTHS tensors at once; calibrated on Qwen4-35B-A3B (tests/test_modal_peaks.py).
 HYPER_CHUNK_TOKENS: Final = 2048
 HYPER_WIDTHS: Final = 48
+# Any other text model holds about this many hidden-sized tensors per layer while it reads a
+# prompt: the chat engine's load-time probe measured 1.52 MB per token on Qwen3-8B-4bit
+# (36 layers of 4096).
+PREFILL_LAYER_WIDTHS: Final = 5
 
 # ASR: the decoded float32 audio of max_audio_seconds, plus the encoder working set of one
 # chunk, calibrated on Parakeet-TDT 0.6B (1.5 GiB for a 120 s chunk), plus the slack.
@@ -150,6 +156,18 @@ REQUIRED_MODULES: Final = {
     Kind.IMAGE: ("image", ("mflux",)),
 }
 INSTALL_ALL: Final = "uv sync --extra media"  # also what a plain `uv sync` (dev group) installs
+# What this engine understands beyond the first protocol, for a gateway that must not send an
+# option an older engine would refuse. `sizing`: every kind's entry point parses `sizing` and
+# `working_reserve_bytes`; `activation`: and `activation_bytes_per_token` (all three are part of
+# the configuration all kinds share).
+FEATURE_SIZING: Final = "sizing"
+FEATURE_ACTIVATION: Final = "activation"
+# `offload`: the engine takes `offload` and `offload_cache_bytes`, describes the experts of a
+# mixture-of-experts model in the probe and reports the offload objects in ready and stats.
+FEATURE_OFFLOAD: Final = "offload"
+FEATURES: Final = (FEATURE_SIZING, FEATURE_ACTIVATION, FEATURE_OFFLOAD)
+# Kinds whose models may keep their experts on disk.
+OFFLOAD_KINDS: Final = frozenset({Kind.CHAT, Kind.VISION})
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,8 +179,25 @@ class Probe:
     scratch_bytes: int
     supported: bool
     reason: str
+    # Scales and biases of the n-gram table, already inside `weights_bytes` (counted resident);
+    # whoever resolves `ngram_resident_scales` to false subtracts them. Left out of the JSON when 0.
+    ngram_scales_bytes: int = 0
+    # The experts of a mixture-of-experts model that can stay on disk, read from the file headers
+    # and already inside `weights_bytes`. Left out of the JSON when the model has none.
+    offload: ExpertLayout | None = None
 
     def to_json(self) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        if self.ngram_scales_bytes:
+            found["ngram_scales_bytes"] = self.ngram_scales_bytes
+        if self.offload is not None:
+            found["offload"] = {
+                "experts_bytes": self.offload.experts_bytes,
+                "expert_bytes": self.offload.expert_bytes,
+                "layers": self.offload.layers,
+                "experts": self.offload.experts,
+                "experts_per_token": self.offload.experts_per_token,
+            }
         return {
             "kind": self.kind.value,
             "kind_source": self.kind_source,
@@ -171,6 +206,8 @@ class Probe:
             "scratch_bytes": self.scratch_bytes,
             "supported": self.supported,
             "reason": self.reason,
+            "features": list(FEATURES),
+            **found,
         }
 
 
@@ -200,9 +237,17 @@ def probe_model(model_dir: Path, options: ModalityOptions) -> Probe:
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         reason = f"{model_dir.name}/config.json does not describe a {kind.value} model: {exc!r}"
         return Probe(kind, source, None, weights, 0, False, reason)
+    scales = 0
     if kind is Kind.VISION:
-        weights -= _mapped_bytes(model_dir, config)
-    return Probe(kind, source, capabilities, weights, scratch, True, "")
+        table = _ngram_table(model_dir, config)
+        if table is not None:
+            weights -= table.mapped_nbytes
+            scales = table.resident_nbytes
+        weights -= mtp_head.unused_head_bytes(model_dir, str(config.get("model_type", "")))
+    experts = find_expert_layout(model_dir, config) if kind in OFFLOAD_KINDS else None
+    if experts is not None and experts.experts_bytes > weights:
+        experts = None
+    return Probe(kind, source, capabilities, weights, scratch, True, "", scales, experts)
 
 
 def missing_extra(kind: Kind, family: AsrFamily | None = None) -> str:
@@ -377,13 +422,26 @@ def kv_bytes_per_token(text: dict[str, Any]) -> int:
     return _attention_layers(text) * width * BYTES_PER_ELEMENT
 
 
-def _hyper_connection_bytes(text: dict[str, Any]) -> int:
+def _hyper_connection_bytes(text: dict[str, Any], chunk_tokens: int = HYPER_CHUNK_TOKENS) -> int:
+    """The working memory of reading `chunk_tokens` tokens of a prompt through the streams."""
     streams = int(text.get("hc_count", 1))
     if streams <= 1:
         return 0
-    return (
-        streams * int(text["hidden_size"]) * HYPER_CHUNK_TOKENS * HYPER_WIDTHS * BYTES_PER_ELEMENT
-    )
+    return streams * int(text["hidden_size"]) * chunk_tokens * HYPER_WIDTHS * BYTES_PER_ELEMENT
+
+
+def prefill_activation_bytes_per_token(text: dict[str, Any]) -> int:
+    """Working memory one prompt token costs while it is read, from the model's shape alone;
+    0 when the configuration does not give the shape.
+
+    A prior: the engine replaces it with what its own prompt passes measure. The estimate of a
+    hyper-connection model was calibrated on a whole pass, so it stands for the layers too.
+    """
+    streams = _hyper_connection_bytes(text, 1)
+    if streams:
+        return streams
+    layers = int(text.get("num_hidden_layers", 0)) * int(text["hidden_size"])
+    return layers * PREFILL_LAYER_WIDTHS * BYTES_PER_ELEMENT
 
 
 def _attention_layers(text: dict[str, Any]) -> int:
@@ -395,18 +453,16 @@ def _attention_layers(text: dict[str, Any]) -> int:
     return layers - types.count(LINEAR_ATTENTION)
 
 
-def _mapped_bytes(model_dir: Path, config: dict[str, Any]) -> int:
-    """Weights the engine reads from the files on demand instead of holding them."""
+def _ngram_table(model_dir: Path, config: dict[str, Any]) -> ngram_table.TableInfo | None:
     try:
-        table = ngram_table.find(model_dir, config)
+        return ngram_table.find(model_dir, config)
     except ngram_table.NgramTableError as exc:
         raise UnsupportedModel(f"{model_dir.name}: {exc}") from exc
-    return table.nbytes if table is not None else 0
 
 
 def _vision(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -> Built:
     _need_safetensors(model_dir, config)
-    _mapped_bytes(model_dir, config)
+    _ngram_table(model_dir, config)
     vision_config = config.get("vision_config")
     if not isinstance(vision_config, dict):
         raise UnsupportedModel(f"{model_dir.name} has no vision_config; it is not a vision model")
@@ -423,7 +479,10 @@ def _vision(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -
     row = (per_image + VISION_ROW_PROMPT_TOKENS + VISION_ROW_NEW_TOKENS) * kv
     row += patches * hidden * ENCODER_WIDTHS * BYTES_PER_ELEMENT
     concurrency = vision_concurrency(options, str(config.get("model_type", "")))
-    scratch += (concurrency - 1) * row + _hyper_connection_bytes(_text_config(config))
+    scratch += (concurrency - 1) * row + _hyper_connection_bytes(
+        _text_config(config),
+        options.vision_prefill_tokens or modality_options.DEFAULT_VISION_PREFILL_TOKENS,
+    )
     structured = STRUCTURED_OUTPUT if guides_available(model_dir) else ()
     return vision_capabilities(options, structured, concurrency), int(
         scratch * VISION_SAFETY_FACTOR

@@ -18,21 +18,40 @@ from silica_engine.memory import (
     DeviceMemory,
     MemoryConfigError,
     MemoryGovernor,
+    MemoryPlan,
+    ProcessCosts,
     SystemPressure,
     apply_limits,
     plan_memory,
 )
-from silica_engine.modalities.base import ContinuousHandler, Handler
+from silica_engine.modalities import auto_sizing
+from silica_engine.modalities.base import BoundsPass, ContinuousHandler, Handler, ReportsMemory
 from silica_engine.modalities.kinds import Kind, UnsupportedModel
-from silica_engine.modalities.loaders import LOAD_STAGES, MissingExtra, build_handler
+from silica_engine.modalities.loaders import (
+    LOAD_STAGES,
+    MissingExtra,
+    build_handler,
+    decide_offload,
+)
 from silica_engine.modalities.runtime import ModalityReader, ModalityRuntime, error_frame
-from silica_engine.protocol import Bye, Fatal, Limits, ModelInfo, Ready, encode_frame, read_frame
+from silica_engine.offload.setup import HoldsOffload
+from silica_engine.protocol import (
+    Bye,
+    Fatal,
+    Limits,
+    MemoryReport,
+    ModelInfo,
+    Ready,
+    encode_frame,
+    read_frame,
+)
 from silica_engine.scheduler import FatalEngineError
 from silica_engine.server import Endpoint, Outbox
+from silica_engine.sizing import Sizing
 
 OUTBOX_DRAIN_S: Final = 5.0
 KV_BYTES_PER_TOKEN_UNUSED: Final = 1
-MODALITY_CACHE_BYTES: Final = 256 * 1024 * 1024
+MODALITY_CACHE_BYTES: Final = auto_sizing.FIXED_CACHE_BYTES
 
 
 def modality_ceilings(cfg: EngineConfig) -> Ceilings:
@@ -44,14 +63,101 @@ def modality_ceilings(cfg: EngineConfig) -> Ceilings:
     )
 
 
+def holds_kv(handler: Handler) -> bool:
+    """Whether the handler keeps a KV cache the plan's budget is meant for."""
+    return isinstance(handler, ContinuousHandler) and handler.continuous
+
+
+def activation_bytes_per_token(handler: Handler) -> int:
+    """What the handler plans a prompt token's working memory with; 0 when it has no estimate."""
+    if not isinstance(handler, ReportsMemory):
+        return 0
+    return handler.memory_in_use().activation_bytes_per_token
+
+
+def measured_baseline_bytes(process: jail.ProcessMemory) -> int:
+    """The footprint of the loaded, idle engine without its buffer cache; 0 when it cannot be
+    read, which leaves the budget unfitted and the working memory unmeasured."""
+    mx.clear_cache()
+    try:
+        return process.footprint_bytes()
+    except jail.JailError as exc:
+        log.get("modalities").warning(
+            "sizing_fallback", reason=f"baseline footprint unreadable: {exc}"
+        )
+        return 0
+
+
+def measured_pass_bytes(handler: Handler, plan: MemoryPlan) -> int:
+    """What the largest pass of a handler that runs passes of a token budget raises memory by, and
+    the passes held to the memory the plan grants them; 0 for any other handler. The cache the
+    measuring pass leaves is returned, so that the idle footprint read before it stays true."""
+    if not isinstance(handler, BoundsPass):
+        return 0
+    pass_bytes = handler.measure_pass()
+    mx.clear_cache()
+    handler.bind_pass_memory(plan.kv_budget_bytes)
+    return pass_bytes
+
+
+def peak_footprint_bytes(process: jail.ProcessMemory) -> int:
+    """The highest footprint of the process so far; 0 when it cannot be read."""
+    try:
+        return process.peak_footprint_bytes()
+    except jail.JailError as exc:
+        log.get("modalities").warning("sizing_fallback", reason=f"peak footprint unreadable: {exc}")
+        return 0
+
+
+def build_governor(
+    cfg: EngineConfig,
+    plan: MemoryPlan,
+    handler: Handler,
+    *,
+    mode: Sizing,
+    ceilings: Ceilings,
+    process: jail.ProcessMemory,
+    swap: jail.SwapGrowth,
+    baseline_bytes: int,
+    runtime_bytes: int,
+    kv_layers: int = 0,
+) -> MemoryGovernor:
+    """The governor of a non-chat engine. Automatic sizing fits the KV budget of a handler
+    that holds one under the hard limit, as the chat engine does; a handler without a KV cache
+    has no budget to fit, and fixed sizing keeps the planned one."""
+    costs = (
+        ProcessCosts(
+            baseline_bytes=baseline_bytes,
+            kv_layers=kv_layers,
+            runtime_bytes=runtime_bytes,
+            working_floor_bytes=cfg.working_reserve_bytes or 0,
+        )
+        if mode is Sizing.AUTO and holds_kv(handler)
+        else None
+    )
+    return MemoryGovernor(
+        plan,
+        SystemPressure(),
+        KV_BYTES_PER_TOKEN_UNUSED,
+        costs=costs,
+        ceilings=ceilings,
+        process=process,
+        swap=swap,
+        sizing=mode,
+    )
+
+
 def serve(
     cfg: EngineConfig,
     conn: socket.socket,
     handler: Handler,
     load_ms: float,
     swap: jail.SwapGrowth,
+    *,
+    runtime_bytes: int = 0,
 ) -> int:
     logger = log.get("modalities")
+    mode = Sizing(cfg.sizing)
     description = handler.describe()
     device = DeviceMemory.detect()
     plan = plan_memory(
@@ -62,34 +168,47 @@ def serve(
         requested_kv_budget=cfg.kv_budget_bytes,
         requested_cache_ram=None,
         cache_ram_fraction=DEFAULT_CACHE_RAM_FRACTION,
+        sizing=mode,
     )
     if plan.clamped:
         logger.warning("memory_limit_clamped", limit=plan.memory_limit_bytes)
     apply_limits(plan, device)
-    if isinstance(handler, ContinuousHandler):
-        handler.bind_memory(plan.kv_budget_bytes)
-    # One job at a time and the cache is cleared between jobs: a large cache only hoards freed
-    # buffers (a long text-to-speech request peaked at several GiB above its working set).
-    mx.set_cache_limit(MODALITY_CACHE_BYTES)
+    mx.set_cache_limit(auto_sizing.cache_bytes(plan.memory_limit_bytes, mode))
     kernel_ceiling = jail.installed_limit_bytes()
     ceilings = modality_ceilings(cfg)
-    governor = MemoryGovernor(
+    process = jail.ProcessMemory()
+    baseline_bytes = measured_baseline_bytes(process) if mode is Sizing.AUTO else 0
+    load_peak_bytes = peak_footprint_bytes(process) if mode is Sizing.AUTO else 0
+    pass_bytes = measured_pass_bytes(handler, plan) if mode is Sizing.AUTO else 0
+    governor = build_governor(
+        cfg,
         plan,
-        SystemPressure(),
-        KV_BYTES_PER_TOKEN_UNUSED,
+        handler,
+        mode=mode,
         ceilings=ceilings,
-        process=jail.ProcessMemory(),
+        process=process,
         swap=swap,
+        baseline_bytes=baseline_bytes,
+        runtime_bytes=runtime_bytes,
+        kv_layers=description.kv_layers,
     )
+    if isinstance(handler, ContinuousHandler):
+        if mode is Sizing.AUTO:
+            handler.bind_memory(governor.kv_budget_bytes, auto_sizing.working_bytes(plan))
+        else:
+            handler.bind_memory(plan.kv_budget_bytes)
     outbox = Outbox(conn)
+    store = handler.offload.store if isinstance(handler, HoldsOffload) and handler.offload else None
     runtime = ModalityRuntime(
         handler=handler,
+        offload=store,
         emit=outbox.send,
         max_waiting=cfg.max_waiting,
         stats_interval_s=cfg.stats_interval_s,
         governor=governor,
         parent_pid=cfg.parent_pid,
         priority_aging_s=cfg.priority_aging_s,
+        baseline_bytes=baseline_bytes,
     )
     reader = ModalityReader(
         read=lambda: read_frame(conn),
@@ -119,7 +238,7 @@ def serve(
             ),
             limits=Limits(
                 memory_limit_bytes=plan.memory_limit_bytes,
-                kv_budget_bytes=plan.kv_budget_bytes,
+                kv_budget_bytes=governor.kv_budget_bytes,
                 max_num_seqs=description.max_concurrency,
                 max_lanes=1,
                 hard_limit_bytes=ceilings.hard_limit_bytes,
@@ -128,7 +247,38 @@ def serve(
             ),
             load_ms=load_ms,
             load_breakdown_ms=dict(LOAD_STAGES),
+            memory=MemoryReport(
+                sizing=mode.value,
+                runtime_bytes=runtime_bytes,
+                baseline_bytes=baseline_bytes,
+                kv_layers=description.kv_layers,
+                activation_bytes_per_token=activation_bytes_per_token(handler),
+                load_peak_bytes=load_peak_bytes,
+                pass_bytes=pass_bytes,
+                kv_requested_bytes=cfg.kv_budget_bytes or 0,
+                kv_planned_bytes=plan.kv_budget_bytes,
+                reserve_bytes=governor.reserve_bytes,
+                pass_reserve_bytes=governor.pass_reserve_bytes,
+                offload=handler.offload_report if isinstance(handler, HoldsOffload) else None,
+            ),
         )
+    )
+    logger.info(
+        "sizing_plan",
+        sizing=mode.value,
+        kind=handler.kind.value,
+        hard=ceilings.hard_limit_bytes,
+        memory_limit=plan.memory_limit_bytes,
+        runtime=runtime_bytes,
+        baseline=baseline_bytes,
+        load_peak=load_peak_bytes,
+        pass_bytes=pass_bytes,
+        reserve=governor.reserve_bytes,
+        kv_layers=description.kv_layers,
+        working_floor=cfg.working_reserve_bytes or 0,
+        kv_requested=cfg.kv_budget_bytes or 0,
+        kv_planned=plan.kv_budget_bytes,
+        kv_granted=governor.kv_budget_bytes,
     )
     logger.info(
         "ready",
@@ -142,6 +292,20 @@ def serve(
     )
     reader.start()
     code = run_runtime(runtime, outbox)
+    peaks = runtime.peaks
+    logger.info(
+        "sizing_summary",
+        sizing=mode.value,
+        kind=handler.kind.value,
+        hard=ceilings.hard_limit_bytes,
+        baseline=baseline_bytes,
+        reserve=governor.reserve_bytes,
+        kv_granted=governor.kv_budget_bytes,
+        footprint_peak=peaks.footprint_bytes,
+        working_peak=peaks.working_bytes,
+        kv_peak=peaks.kv_bytes,
+        activation_bytes_per_token=activation_bytes_per_token(handler),
+    )
     outbox.close(OUTBOX_DRAIN_S)
     return code
 
@@ -163,15 +327,25 @@ def run_runtime(runtime: ModalityRuntime, outbox: Outbox) -> int:
     return EXIT_OK
 
 
-def run(cfg: EngineConfig, kind: Kind, endpoint: Endpoint | None = None) -> int:
+def run(
+    cfg: EngineConfig,
+    kind: Kind,
+    endpoint: Endpoint | None = None,
+    *,
+    runtime_bytes: int = 0,
+) -> int:
     """Load the model of `kind` and serve it; the caller has set the memory ceiling.
-    `endpoint` is the standby engine's connection to the gateway."""
+    `endpoint` is the standby engine's connection to the gateway; `runtime_bytes` the
+    footprint the process had before this model was read."""
     logger = log.get("modalities")
     endpoint = endpoint or Endpoint(cfg.socket)
     swap = jail.SwapGrowth()
     started = time.perf_counter()
     try:
-        handler = build_handler(cfg, kind)
+        decision = decide_offload(cfg, runtime_bytes) if kind is Kind.VISION else None
+        if decision is not None:
+            cfg = decision.apply(cfg)
+        handler = build_handler(cfg, kind, decision)
     except (OSError, ValueError, KeyError, RuntimeError, UnsupportedModel, MissingExtra) as exc:
         logger.error(
             "model_load_failed", model=str(cfg.model), error=f"{type(exc).__name__}: {exc}"
@@ -189,7 +363,7 @@ def run(cfg: EngineConfig, kind: Kind, endpoint: Endpoint | None = None) -> int:
             return EXIT_OK
         with conn:
             try:
-                return serve(cfg, conn, handler, load_ms, swap)
+                return serve(cfg, conn, handler, load_ms, swap, runtime_bytes=runtime_bytes)
             except MemoryConfigError as exc:
                 logger.error("memory_plan_failed", error=str(exc))
                 conn.sendall(encode_frame(Fatal(message=str(exc))))

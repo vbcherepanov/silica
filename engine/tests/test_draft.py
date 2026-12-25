@@ -34,6 +34,7 @@ from silica_engine.draft.policy import (
 from silica_engine.draft.sampled import accept_greedy, accept_sampled, tie_threshold
 from silica_engine.protocol import Sampling
 from silica_engine.sampling import SamplerFactory, SamplingDefaults
+from silica_engine.thinking import Budget, BudgetProcessor, Markers
 
 GREEDY = CandidateView(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0)
 PROMPT = list(range(1, 40))
@@ -340,12 +341,14 @@ def plain_run(
     new: int,
     stop: list[list[int]],
     processors: list[Any] | None = None,
+    *,
+    sampler: Callable[[mx.array], mx.array] = greedy_sampler,
 ) -> Run:
     generator = BatchGenerator(model, stop_tokens=stop or None)
     generator.insert(
         [prompt],
         max_tokens=[new],
-        samplers=[greedy_sampler],
+        samplers=[sampler],
         all_tokens=[[]],
         logits_processors=[processors or []],
     )
@@ -371,6 +374,8 @@ def drafted_run(
     stop: list[list[int]] | None = None,
     busy: Callable[[int], int] | None = None,
     processors: list[Any] | None = None,
+    sampler: Callable[[mx.array], mx.array] = greedy_sampler,
+    view: CandidateView = GREEDY,
 ) -> Run:
     stats = DraftStats()
     calls = 0
@@ -392,9 +397,9 @@ def drafted_run(
         max_tokens=[new],
         caches=None,
         all_tokens=[[]],
-        samplers=[greedy_sampler],
+        samplers=[sampler],
         logits_processors=[processors or []],
-        plans=[DraftPlan(GREEDY)],
+        plans=[DraftPlan(view)],
     )
     tokens: list[int] = []
     reasons: list[str | None] = []
@@ -651,3 +656,209 @@ def test_a_finished_row_waiting_for_room_is_counted_out_once(model: Any) -> None
         assert generator.active >= 0
     assert generator.active == 0
     generator.close()
+
+
+# --- a reasoning budget under drafts ---------------------------------------------------------
+
+BUDGET_NEW_TOKENS = 48
+# Reasoning tokens allowed before the marker is forced: every alignment of the boundary with the
+# verify passes of a run turns up in this range.
+BUDGET_LIMITS = range(0, 30)
+
+
+def _budget_markers(avoid: Sequence[int]) -> Markers:
+    """Markers made of tokens the model does not produce by itself in the reference run."""
+    free = [token for token in range(tiny_generic.VOCAB) if token not in set(avoid)]
+    return Markers(start=free[0], end=(free[1],), suffix=(free[2], free[2]))
+
+
+def _budget(limit: int, markers: Markers) -> list[Any]:
+    return [BudgetProcessor(limit, markers, inside=True)]
+
+
+class Recording:
+    """A draft source that notes which positions of the text each proposal covered."""
+
+    def __init__(self, inner: Oracle, known: Sequence[int], spans: list[tuple[int, int]]) -> None:
+        self._inner = inner
+        self._seen = len(known)
+        self._spans = spans
+
+    def observe(self, tokens: Sequence[int]) -> None:
+        self._seen += len(tokens)
+        self._inner.observe(tokens)
+
+    def has_candidate(self) -> bool:
+        return self._inner.has_candidate()
+
+    def propose(self, tail: Sequence[int], limit: int) -> list[int]:
+        drafts = self._inner.propose(tail, limit)
+        if drafts:
+            start = self._seen + len(tail)
+            self._spans.append((start, start + len(drafts) - 1))
+        return drafts
+
+
+def test_a_budget_cuts_a_draft_run_exactly_where_plain_decoding_forces_the_marker(
+    model: Any,
+) -> None:
+    free, _, _ = plain_run(model, PROMPT, BUDGET_NEW_TOKENS, [])
+    markers = _budget_markers(PROMPT + free)
+    where: set[str] = set()
+    for limit in BUDGET_LIMITS:
+        reference, reasons, _ = plain_run(
+            model, PROMPT, BUDGET_NEW_TOKENS, [], _budget(limit, markers)
+        )
+        assert reference[limit : limit + 3] == list(markers.forced)
+        spans: list[tuple[int, int]] = []
+        # The drafts are what the model writes with no budget: right up to the boundary and
+        # wrong from it on, where the marker must come instead.
+        truth = PROMPT + free
+
+        def sources(
+            known: Sequence[int], truth: list[int] = truth, spans: list[tuple[int, int]] = spans
+        ) -> Recording:
+            return Recording(Oracle(truth, known), known, spans)
+
+        tokens, drafted_reasons, stats = drafted_run(
+            model, PROMPT, BUDGET_NEW_TOKENS, sources, processors=_budget(limit, markers)
+        )
+        assert tokens == reference, f"budget {limit}"
+        assert drafted_reasons == reasons
+        boundary = len(PROMPT) + limit
+        for first, last in spans:
+            if first == boundary:
+                where.add("first")
+            elif last == boundary:
+                where.add("last")
+            elif first < boundary < last:
+                where.add("inside")
+        if limit >= 8:
+            assert stats.accepted > 0
+    assert where == {"first", "last", "inside"}
+
+
+@pytest.mark.parametrize("bad", [0, 3])
+def test_drafts_that_carry_the_forced_marker_are_accepted_across_the_boundary(
+    model: Any, bad: int
+) -> None:
+    free, _, _ = plain_run(model, PROMPT, BUDGET_NEW_TOKENS, [])
+    markers = _budget_markers(PROMPT + free)
+    for limit in (0, 1, 5, 12, 20):
+        reference, reasons, _ = plain_run(
+            model, PROMPT, BUDGET_NEW_TOKENS, [], _budget(limit, markers)
+        )
+        truth = PROMPT + reference
+        tokens, drafted_reasons, stats = drafted_run(
+            model,
+            PROMPT,
+            BUDGET_NEW_TOKENS,
+            lambda known, truth=truth: Oracle(truth, known, bad),  # type: ignore[misc]
+            processors=_budget(limit, markers),
+        )
+        assert tokens == reference, f"budget {limit}"
+        assert drafted_reasons == reasons
+        assert stats.accepted > 0
+
+
+def test_drafts_are_accepted_while_the_sequence_is_still_reasoning(model: Any) -> None:
+    free, _, _ = plain_run(model, PROMPT, BUDGET_NEW_TOKENS, [])
+    markers = _budget_markers(PROMPT + free)
+    # The run ends before the budget does: every token of it is reasoning.
+    limit = BUDGET_NEW_TOKENS + 10
+    tokens, _, stats = drafted_run(
+        model,
+        PROMPT,
+        BUDGET_NEW_TOKENS,
+        lambda known: Oracle(PROMPT + free, known),
+        processors=_budget(limit, markers),
+    )
+    assert tokens == free
+    assert stats.passes > 0
+    assert stats.accepted > 0
+
+
+def test_a_block_the_model_closes_inside_a_draft_run_is_not_closed_again(model: Any) -> None:
+    free, _, _ = plain_run(model, PROMPT, BUDGET_NEW_TOKENS, [])
+    closes_at = 9
+    closer = free[closes_at]
+    first = free.index(closer)
+    unused = [token for token in range(tiny_generic.VOCAB) if token not in set(PROMPT + free)]
+    markers = Markers(start=unused[0], end=(closer,), suffix=(unused[1],))
+    # Budgets past the model's own end of the block never fire; smaller ones fire before it.
+    for limit in (first + 1, first + 2, first + 6, BUDGET_NEW_TOKENS, max(first - 2, 0), first):
+        reference, reasons, _ = plain_run(
+            model, PROMPT, BUDGET_NEW_TOKENS, [], _budget(limit, markers)
+        )
+        if limit > first:
+            assert reference == free
+        tokens, drafted_reasons, stats = drafted_run(
+            model,
+            PROMPT,
+            BUDGET_NEW_TOKENS,
+            lambda known: Oracle(PROMPT + free, known),
+            processors=_budget(limit, markers),
+        )
+        assert tokens == reference, f"budget {limit}"
+        assert drafted_reasons == reasons
+        if limit > first:
+            assert stats.accepted > 0
+
+
+def test_sampled_drafts_meet_the_marker_at_the_boundary_and_repeat_under_a_seed(
+    model: Any,
+) -> None:
+    free, _, _ = plain_run(model, PROMPT, BUDGET_NEW_TOKENS, [])
+    markers = _budget_markers(PROMPT + free)
+    factory = SamplerFactory(SamplingDefaults(), tiny_generic.VOCAB)
+    sampling = Sampling(temperature=0.8, top_k=20)
+    view = CandidateView(temperature=0.8, top_p=1.0, top_k=20, min_p=0.0)
+
+    def run(seed: int, limit: int) -> tuple[list[int], DraftStats]:
+        mx.random.seed(seed)
+        tokens, _, stats = drafted_run(
+            model,
+            PROMPT,
+            BUDGET_NEW_TOKENS,
+            lambda known: Oracle(PROMPT + free, known),
+            processors=_budget(limit, markers),
+            sampler=factory.sampler(sampling),
+            view=view,
+        )
+        return tokens, stats
+
+    for limit in (0, 1, 4, 9, 17):
+        for seed in (1, 2, 3):
+            tokens, _ = run(seed, limit)
+            # Whatever was sampled (the model may close or reopen the block itself), the stream
+            # obeys the budget at every position: where the rules demand a token, it is there.
+            rules = Budget(limit, markers, inside=True)
+            due = rules.first()
+            for position, token in enumerate(tokens):
+                assert due is None or token == due, f"budget {limit} seed {seed} at {position}"
+                due = rules.observe(token)
+            if limit == 0:
+                assert tokens[:3] == list(markers.forced)
+            again, _ = run(seed, limit)
+            assert again == tokens
+
+
+def test_the_budget_processor_forgets_the_tokens_after_a_checkpoint() -> None:
+    markers = Markers(start=5, end=(6,), suffix=(7,))
+    logits = mx.zeros((1, 16))
+
+    def forced(processor: BudgetProcessor, token: int) -> int | None:
+        row = processor(mx.array([token]), logits)
+        return int(mx.argmax(row, axis=-1).item()) if bool(mx.isinf(row).any().item()) else None
+
+    processor = BudgetProcessor(2, markers, inside=True)
+    assert forced(processor, 1) is None  # the prompt
+    assert forced(processor, 9) is None
+    saved = processor.checkpoint()
+    assert forced(processor, 9) == 6
+    assert forced(processor, 6) == 7
+    processor.restore(saved)
+    # Back to one token of reasoning: the next one fills the budget again.
+    assert forced(processor, 3) == 6
+    assert forced(processor, 6) == 7
+    assert forced(processor, 7) is None

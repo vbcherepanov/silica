@@ -1,6 +1,6 @@
 [project]
 name = "silica-engine"
-version = "0.2.1"
+version = "0.2.2"
 description = "Silica inference engine: continuous batching, length lanes and a two-tier prefix cache on MLX"
 authors = [
     { name = "Vitalii Cherepanov", email = "vbcherepanov@gmail.com" }
@@ -114,7 +114,11 @@ ignore_missing_imports = true
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]
-module = ["silica_engine.fastpath.*", "silica_engine.modalities.omni.*"]
+module = [
+    "silica_engine.fastpath.*",
+    "silica_engine.modalities.omni.*",
+    "silica_engine.offload.blocks",
+]
 disallow_subclassing_any = false
 warn_return_any = false
 

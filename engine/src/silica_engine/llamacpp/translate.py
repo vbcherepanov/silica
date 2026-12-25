@@ -21,6 +21,9 @@ from silica_engine.protocol import (
     Usage,
 )
 from silica_engine.protocol import Timing as WireTiming
+from silica_engine.reasoning import apply_reasoning_effort
+
+CHANNEL_REASONING: Final = "reasoning"
 
 GBNF: Final = "gbnf"
 CHAT_ROUTE: Final = "/v1/chat/completions"
@@ -82,7 +85,23 @@ def _json_schema(fmt: ResponseFormat) -> Any:
     raise InvalidRequest(f"response_format type {fmt.type!r} is not supported")
 
 
-def chat_body(op: Generate, max_tokens: int, template_kwargs: dict[str, Any]) -> dict[str, Any]:
+def chat_kwargs(
+    op: Generate, template_kwargs: dict[str, Any], chat_template: str = ""
+) -> dict[str, Any]:
+    """The chat template arguments of a request: the server's, the request's, its effort."""
+    return apply_reasoning_effort(
+        chat_template, {**template_kwargs, **(op.chat_template_kwargs or {})}, op.reasoning_effort
+    )
+
+
+def chat_body(
+    op: Generate,
+    max_tokens: int,
+    template_kwargs: dict[str, Any],
+    chat_template: str = "",
+    *,
+    budget: int | None = None,
+) -> dict[str, Any]:
     body = _common(op)
     body.update(
         {
@@ -98,9 +117,13 @@ def chat_body(op: Generate, max_tokens: int, template_kwargs: dict[str, Any]) ->
             body["tool_choice"] = op.tool_choice
     if op.response_format is not None and _json_schema(op.response_format) is not None:
         body["response_format"] = msgspec.to_builtins(op.response_format)
-    kwargs = {**template_kwargs, **(op.chat_template_kwargs or {})}
+    kwargs = chat_kwargs(op, template_kwargs, chat_template)
     if kwargs:
         body["chat_template_kwargs"] = kwargs
+    if budget is not None:
+        # llama-server's own reasoning budget for the request: past it the server ends the
+        # thinking block itself (0 ends it at once).
+        body["thinking_budget_tokens"] = budget
     if op.logprobs or op.top_logprobs:
         body["logprobs"] = True
         body["top_logprobs"] = op.top_logprobs
@@ -152,6 +175,11 @@ class StreamState:
     decode_ms: float = 0.0
     tools: dict[int, dict[str, str]] = field(default_factory=dict)
     saw_usage: bool = False
+    # Pieces streamed on the reasoning channel (llama-server sends one per token), the budget it
+    # was given (None: none) and whether the engine derived that budget.
+    reasoning_tokens: int = 0
+    thinking_budget: int | None = None
+    thinking_budget_auto: bool = False
 
     def feed(self, chunk: dict[str, Any]) -> list[Delta]:
         return self._feed_chat(chunk) if self.chat else self._feed_completion(chunk)
@@ -186,7 +214,7 @@ class StreamState:
                 slot["name"] += function.get("name") or ""
                 slot["args"] += function.get("arguments") or ""
             if reasoning:
-                deltas.append(self._piece("reasoning", reasoning, logprobs))
+                deltas.append(self._piece(CHANNEL_REASONING, reasoning, logprobs))
                 logprobs = []
             if content:
                 deltas.append(self._piece("content", content, logprobs))
@@ -215,6 +243,7 @@ class StreamState:
 
     def _piece(self, channel: str, text: str, logprobs: list[TokenLogprob]) -> Delta:
         self.emitted_tokens += 1
+        self.reasoning_tokens += channel == CHANNEL_REASONING
         return Delta(id=self.request_id, c=channel, t=text, n=1, lp=logprobs or None)
 
     def usage(self) -> Usage:
@@ -223,6 +252,13 @@ class StreamState:
             prompt_tokens=self.prompt_tokens,
             completion_tokens=max(self.completion_tokens, self.emitted_tokens),
             cached_tokens=self.cached_tokens,
+            reasoning_tokens=self.reasoning_tokens,
+            thinking_budget=self.thinking_budget,
+            thinking_budget_auto=self.thinking_budget_auto,
+            # llama-server ends the block itself and does not say so: reasoning that filled the
+            # budget is taken as ended by it.
+            thinking_cut=self.thinking_budget is not None
+            and self.reasoning_tokens >= max(self.thinking_budget, 1),
         )
 
     def final(self, finish: str | None, queue_ms: float) -> Delta:

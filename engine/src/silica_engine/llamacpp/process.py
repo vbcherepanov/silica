@@ -20,6 +20,7 @@ READY_POLL_S: Final = 0.25
 LOG_TAIL_LINES: Final = 40
 STOP_GRACE_S: Final = 15.0
 RUSAGE_INFO_V2: Final = 2
+RUSAGE_INFO_V4: Final = 4
 PGREP: Final = "/usr/bin/pgrep"
 
 
@@ -53,6 +54,45 @@ class _RusageV2(ctypes.Structure):
     _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
         (name, ctypes.c_uint64) for name in _RUSAGE_V2_FIELDS
     ]
+
+
+# The fields rusage_info_v4 adds to v2 (<sys/resource.h>), in order.
+_RUSAGE_V4_FIELDS: Final = (
+    *_RUSAGE_V2_FIELDS,
+    "ri_cpu_time_qos_default",
+    "ri_cpu_time_qos_maintenance",
+    "ri_cpu_time_qos_background",
+    "ri_cpu_time_qos_utility",
+    "ri_cpu_time_qos_legacy",
+    "ri_cpu_time_qos_user_initiated",
+    "ri_cpu_time_qos_user_interactive",
+    "ri_billed_system_time",
+    "ri_serviced_system_time",
+    "ri_logical_writes",
+    "ri_lifetime_max_phys_footprint",
+    "ri_instructions",
+    "ri_cycles",
+    "ri_billed_energy",
+    "ri_serviced_energy",
+    "ri_interval_max_phys_footprint",
+    "ri_runnable_time",
+)
+
+
+class _RusageV4(ctypes.Structure):
+    _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
+        (name, ctypes.c_uint64) for name in _RUSAGE_V4_FIELDS
+    ]
+
+
+def peak_footprint_of(pid: int) -> int:
+    """The highest footprint the kernel has charged `pid` for since it started; 0 when the
+    process is gone."""
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = _RusageV4()
+    if libproc.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
+        return 0
+    return int(info.ri_lifetime_max_phys_footprint)
 
 
 def footprint_of(pid: int) -> int:
@@ -89,6 +129,9 @@ class LlamaServer:
 
     def footprint_bytes(self) -> int:
         return footprint_of(self._pid) if self._pid else 0
+
+    def peak_footprint_bytes(self) -> int:
+        return peak_footprint_of(self._pid) if self._pid else 0
 
     def start(self, timeout_s: float) -> None:
         command = [

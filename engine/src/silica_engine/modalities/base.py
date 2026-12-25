@@ -74,6 +74,8 @@ class JobContext:
     emit: Emit
     counters: Counters
     queue_ms: float
+    # KV the handler set aside for this request, for the line that compares it with the peak.
+    kv_reserved_bytes: int = 0
     cancel: threading.Event = field(default_factory=threading.Event)
     outputs: list[Path] = field(default_factory=list)
     started: float = field(default_factory=time.perf_counter)
@@ -109,6 +111,8 @@ class Description:
     # Requests the handler works on at once, and the memory one token of one of them costs.
     max_concurrency: int = 1
     kv_bytes_per_token: int = 0
+    # Layers of the model's prompt cache that hold keys and values; 0 without such a cache.
+    kv_layers: int = 0
 
 
 class Handler(Protocol):
@@ -150,8 +154,9 @@ class ContinuousHandler(Handler, Protocol):
     @property
     def continuous(self) -> bool: ...
 
-    def bind_memory(self, kv_budget_bytes: int) -> None:
-        """The memory the gateway reserved for the rows of the batch."""
+    def bind_memory(self, kv_budget_bytes: int, working_bytes: int = 0) -> None:
+        """The memory the gateway reserved for the rows of the batch, and what the plan leaves
+        besides the weights and that budget (0: not told)."""
         ...
 
     def is_row(self, job: Prepared[Any]) -> bool:
@@ -171,6 +176,36 @@ class ContinuousHandler(Handler, Protocol):
     def abort(self) -> list[str]:
         """Drop every active request after a failure and return their ids."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryInUse:
+    """KV a handler holds right now: for the rows it decodes, and for finished prompts."""
+
+    rows_bytes: int = 0
+    prefix_bytes: int = 0
+    # Working memory one prompt token costs, as the handler plans with it now; 0: not known.
+    activation_bytes_per_token: int = 0
+
+
+@runtime_checkable
+class ReportsMemory(Protocol):
+    """A handler that can tell its KV apart from its working memory, so the engine reports the
+    working memory alone."""
+
+    def memory_in_use(self) -> MemoryInUse: ...
+
+
+@runtime_checkable
+class BoundsPass(Protocol):
+    """A handler whose forward pass is as large as a token budget: it measures what the largest
+    pass costs and, given the memory the plan grants a pass, holds its passes to it."""
+
+    def measure_pass(self) -> int:
+        """Bytes the largest pass raises memory by, measured on a smaller one; 0 when unknown."""
+        ...
+
+    def bind_pass_memory(self, budget_bytes: int) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)

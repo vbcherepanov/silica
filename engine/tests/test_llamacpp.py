@@ -17,6 +17,7 @@ from typing import Any
 
 import msgspec
 import pytest
+import structlog
 
 from silica_engine.config import EngineConfig
 from silica_engine.errors import (
@@ -223,6 +224,13 @@ def test_chat_body_merges_template_arguments_and_logprobs() -> None:
     assert body["stop"] == ["END"] and body["tools"] == [{"type": "function"}]
     assert (body["logprobs"], body["top_logprobs"]) == (True, 3)
     assert body["stream_options"] == {"include_usage": True}
+
+
+def test_the_thinking_budget_goes_to_llama_server_as_its_own_field() -> None:
+    op = Generate(id="a", kind="chat", messages=[{"role": "user", "content": "hi"}])
+    assert "thinking_budget_tokens" not in translate.chat_body(op, 8, {})
+    assert translate.chat_body(op, 8, {}, budget=0)["thinking_budget_tokens"] == 0
+    assert translate.chat_body(op, 8, {}, budget=512)["thinking_budget_tokens"] == 512
 
 
 def chat_chunks() -> list[dict[str, Any]]:
@@ -461,6 +469,99 @@ def test_generate_accepts_with_the_prompt_length_then_streams() -> None:
     while svc.running() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert svc.counters.snapshot() == (0, 12, 4)
+
+
+def test_the_server_default_budget_applies_unless_the_request_has_its_own() -> None:
+    client = FakeClient()
+    svc, sink = service(client, thinking_budget=300)
+    svc.dispatch(chat(max_tokens=20))
+    sink.wait_for(finished)
+    assert client.posts[-1][1]["thinking_budget_tokens"] == 300
+    other = FakeClient()
+    svc2, sink2 = service(other, thinking_budget=300)
+    svc2.dispatch(chat(max_tokens=20, thinking_budget=7))
+    sink2.wait_for(finished)
+    assert other.posts[-1][1]["thinking_budget_tokens"] == 7
+
+
+THINKING_TEMPLATE = "{% if enable_thinking %}<think>{% endif %}{{ messages }}"
+
+
+def _final_usage(sink: Collector) -> Any:
+    (usage,) = [d.usage for f in sink.frames if isinstance(f, Step) for d in f.d if d.usage]
+    return usage
+
+
+def test_the_automatic_budget_is_half_of_what_the_request_may_generate() -> None:
+    client = FakeClient()
+    svc, sink = service(client, thinking_budget="auto", chat_template=THINKING_TEMPLATE)
+    svc.dispatch(chat(max_tokens=20))
+    sink.wait_for(finished)
+    assert client.posts[-1][1]["thinking_budget_tokens"] == 10
+    usage = _final_usage(sink)
+    assert (usage.thinking_budget, usage.thinking_budget_auto) == (10, True)
+    # One piece of reasoning was streamed, far below the budget.
+    assert usage.reasoning_tokens == 1
+    assert usage.thinking_cut is False
+
+
+def test_the_automatic_budget_without_max_tokens_uses_the_context_left() -> None:
+    client = FakeClient()
+    svc, sink = service(client, thinking_budget="auto", chat_template=THINKING_TEMPLATE)
+    svc.dispatch(chat())
+    sink.wait_for(finished)
+    body = client.posts[-1][1]
+    assert body["thinking_budget_tokens"] == body["max_tokens"] // 2
+
+
+def test_the_automatic_budget_is_not_sent_where_the_request_cannot_reason() -> None:
+    plain = FakeClient()
+    svc, sink = service(plain, thinking_budget="auto")
+    svc.dispatch(chat(max_tokens=20))
+    sink.wait_for(finished)
+    assert "thinking_budget_tokens" not in plain.posts[-1][1]
+    assert _final_usage(sink).thinking_budget is None
+    disabled = FakeClient()
+    svc2, sink2 = service(disabled, thinking_budget="auto", chat_template=THINKING_TEMPLATE)
+    svc2.dispatch(chat(max_tokens=20, chat_template_kwargs={"enable_thinking": False}))
+    sink2.wait_for(finished)
+    assert "thinking_budget_tokens" not in disabled.posts[-1][1]
+
+
+def test_off_lifts_the_budget_and_a_request_number_wins_over_auto() -> None:
+    client = FakeClient()
+    svc, sink = service(client, thinking_budget="auto", chat_template=THINKING_TEMPLATE)
+    svc.dispatch(chat(max_tokens=20, thinking_budget="off"))
+    sink.wait_for(finished)
+    assert "thinking_budget_tokens" not in client.posts[-1][1]
+    other = FakeClient()
+    svc2, sink2 = service(other, thinking_budget="auto", chat_template=THINKING_TEMPLATE)
+    svc2.dispatch(chat(max_tokens=20, thinking_budget=1))
+    sink2.wait_for(finished)
+    assert other.posts[-1][1]["thinking_budget_tokens"] == 1
+    usage = _final_usage(sink2)
+    # The stream's reasoning filled the budget of one token: taken as ended by it.
+    assert (usage.thinking_budget, usage.thinking_budget_auto, usage.thinking_cut) == (
+        1,
+        False,
+        True,
+    )
+
+
+def test_a_finished_gguf_request_logs_its_reasoning_numbers() -> None:
+    client = FakeClient()
+    svc, sink = service(client, thinking_budget="auto", chat_template=THINKING_TEMPLATE)
+    with structlog.testing.capture_logs() as logs:
+        svc.dispatch(chat(max_tokens=20))
+        sink.wait_for(finished)
+        deadline = time.monotonic() + 5
+        while svc.running() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    (line,) = [entry for entry in logs if entry["event"] == "gguf_request_stats"]
+    assert line["reasoning_tokens"] == 1
+    assert line["thinking_budget"] == 10
+    assert line["thinking_budget_auto"] is True
+    assert line["thinking_cut"] is False
 
 
 def test_context_overflow_and_bad_template_are_rejected_before_accepted() -> None:

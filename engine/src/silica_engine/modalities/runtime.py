@@ -26,7 +26,7 @@ from silica_engine.config import DEFAULT_PRIORITY_AGING_S
 from silica_engine.early_cancel import EarlyCancels
 from silica_engine.errors import InvalidRequest, Overloaded, RequestRejected
 from silica_engine.keepwarm import KeepWarm
-from silica_engine.memory import MemoryGovernor, Reading, SwapPolicy, SwapWatch
+from silica_engine.memory import MemoryGovernor, Peaks, Pressure, Reading, SwapPolicy, SwapWatch
 from silica_engine.modalities.base import (
     ContinuousHandler,
     Counters,
@@ -34,11 +34,15 @@ from silica_engine.modalities.base import (
     Handler,
     JobCancelled,
     JobContext,
+    MemoryInUse,
     MergingHandler,
     Prepared,
+    ReportsMemory,
 )
 from silica_engine.modalities.errors import UnsupportedModality
 from silica_engine.modalities.media import remove_quietly
+from silica_engine.modalities.mlx_peak import lifetime_peak
+from silica_engine.offload.store import ExpertStore
 from silica_engine.priority import rank
 from silica_engine.protocol import (
     Cancel,
@@ -187,7 +191,21 @@ class ModalityRuntime:
         parent_pid: int | None = None,
         swap_watch: SwapWatch | None = None,
         priority_aging_s: float = DEFAULT_PRIORITY_AGING_S,
+        baseline_bytes: int = 0,
+        offload: ExpertStore | None = None,
     ) -> None:
+        # The expert cache of a model whose experts stay on disk: its totals go out with stats.
+        self._offload = offload
+        # Footprint of the loaded, idle engine: what the working memory is measured against.
+        self._baseline_bytes = baseline_bytes
+        self._peaks = Peaks()
+        # Peaks of each request in flight, by id; read and written under `_peaks_lock`, since
+        # the monitor and the worker both take readings.
+        self._windows: dict[str, Peaks] = {}
+        self._peaks_lock = threading.Lock()
+        # The governor is read by the monitor and, when a request ends, by the worker.
+        self._read_lock = threading.Lock()
+        self._in_use = MemoryInUse()
         self._handler = handler
         self._emit = emit
         self._max_waiting = max_waiting
@@ -282,7 +300,11 @@ class ModalityRuntime:
         if self.busy or self.queued > 0:
             return False
         mx.clear_cache()
-        if governor.must_shed(governor.read(lanes_bytes=0, prefix_ram_bytes=0)):
+        if governor.must_shed(governor.read(lanes_bytes=0, prefix_ram_bytes=0)) and (
+            self._offload is None
+            or self._offload.shed() <= 0
+            or governor.must_shed(governor.read(lanes_bytes=0, prefix_ram_bytes=0))
+        ):
             return False
         self._admitting.set()
         return True
@@ -335,12 +357,44 @@ class ModalityRuntime:
             self._contexts[job.id] = ctx
             if self._early_cancels.take(job.id):
                 ctx.cancel.set()
+        if self._governor is not None:
+            with self._peaks_lock:
+                self._windows[job.id] = Peaks()
         self._counters.requests += 1
         return ctx
 
-    def _end(self, job_id: str) -> None:
+    def _end(self, job_id: str, *, served: bool = True) -> None:
+        """Forget a request. One that was served leaves its `sizing_request` line; one that
+        goes back to the queue was not served and leaves none."""
         with self._lock:
-            self._contexts.pop(job_id, None)
+            ctx = self._contexts.pop(job_id, None)
+        with self._peaks_lock:
+            window = self._windows.pop(job_id, None)
+        if served and ctx is not None and window is not None:
+            self._log_sizing(ctx, window)
+
+    def _log_sizing(self, ctx: JobContext, window: Peaks) -> None:
+        """Planned against measured memory of one finished request: the sizing self-check, in
+        the fields the chat scheduler logs. The monitor samples between requests' steps, so a
+        last reading is taken here: a request shorter than a tick still has one."""
+        governor = self._governor
+        if governor is None:
+            return
+        reading = self._read_memory()
+        if reading is not None:
+            self._note_peaks(reading, extra=window)
+        hard = governor.ceilings.hard_limit_bytes
+        self._log.info(
+            "sizing_request",
+            id=ctx.id,
+            sizing=governor.sizing.value,
+            kv_reserved=ctx.kv_reserved_bytes,
+            kv_peak=window.kv_bytes,
+            footprint_peak=window.footprint_bytes,
+            working_peak=window.working_bytes,
+            reserve=governor.reserve_bytes,
+            headroom_min=hard - window.footprint_bytes if hard > 0 else None,
+        )
 
     def _run_job(self, job: Prepared[Any], queue_ms: float) -> None:
         ctx = self._begin(job, queue_ms)
@@ -462,7 +516,7 @@ class ModalityRuntime:
             ctx.checkpoint()
             if not handler.start(job, ctx):
                 self._counters.requests -= 1
-                self._end(job.id)
+                self._end(job.id, served=False)
                 self._queue.requeue(job, queue_ms)
                 return
             self._failures = 0
@@ -482,7 +536,8 @@ class ModalityRuntime:
             self._failures += 1
             for job_id in handler.abort():
                 with self._lock:
-                    ctx = self._contexts.pop(job_id, None)
+                    ctx = self._contexts.get(job_id)
+                self._end(job_id)
                 if ctx is not None:
                     self._counters.errors += 1
                     self._emit(
@@ -545,6 +600,7 @@ class ModalityRuntime:
         reading = self._read_memory()
         now = time.monotonic()
         if reading is not None:
+            self._note_peaks(reading)
             self._police(reading, now)
         if now - self._last_stats >= self._stats_interval_s:
             self._last_stats = now
@@ -554,7 +610,34 @@ class ModalityRuntime:
     def _read_memory(self) -> Reading | None:
         if self._governor is None:
             return None
-        return self._governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+        with self._read_lock:
+            return self._governor.read(lanes_bytes=0, prefix_ram_bytes=0)
+
+    @property
+    def peaks(self) -> Peaks:
+        """Highest readings since the engine started: footprint, working memory (footprint
+        besides the loaded engine and its KV; needs a baseline) and KV held."""
+        return self._peaks
+
+    def _note_peaks(self, reading: Reading, *, extra: Peaks | None = None) -> None:
+        """Policing reads the process as a whole; the peaks also need the KV the handler holds,
+        so that working memory is reported without it. The reading counts for the engine's
+        life, for every request in flight and for `extra`, a request that has just ended."""
+        handler = self._handler
+        in_use = handler.memory_in_use() if isinstance(handler, ReportsMemory) else MemoryInUse()
+        self._in_use = in_use
+        held = in_use.rows_bytes + in_use.prefix_bytes
+        measured = self._baseline_bytes > 0 and reading.footprint_bytes > 0
+        working = reading.footprint_bytes - self._baseline_bytes - held if measured else 0
+        with self._peaks_lock:
+            noted = [self._peaks, *self._windows.values()]
+            if extra is not None:
+                noted.append(extra)
+            for peaks in noted:
+                peaks.footprint_bytes = max(peaks.footprint_bytes, reading.footprint_bytes)
+                peaks.kv_bytes = max(peaks.kv_bytes, held)
+                if measured:
+                    peaks.working_bytes = max(peaks.working_bytes, working)
 
     def _police(self, reading: Reading, now: float) -> None:
         governor = self._governor
@@ -562,6 +645,7 @@ class ModalityRuntime:
             return
         if governor.admission_allowed(reading):
             self._admitting.set()
+            self._regrow_offload(reading)
         else:
             self._admitting.clear()
         if self._swap_watch.expired(self._swap_over(governor, reading), now):
@@ -571,6 +655,15 @@ class ModalityRuntime:
                 f"swap limit exceeded: system swap grew by {reading.swapped_bytes} bytes since "
                 f"the engine started (limit {limit})"
             )
+
+    def _regrow_offload(self, reading: Reading) -> None:
+        """Let a paged model take back cache it gave up under pressure, while memory is calm and
+        nothing runs: like the shed, the tables change only between requests."""
+        store = self._offload
+        if store is None or self.busy or self.queued > 0:
+            return
+        if reading.pressure < Pressure.WARNING:
+            store.regrow()
 
     def _swap_over(self, governor: MemoryGovernor, reading: Reading) -> bool:
         return self._swap_policy.over(
@@ -584,11 +677,17 @@ class ModalityRuntime:
         return Stats(
             running=self.active_jobs,
             waiting=self.queued,
+            kv_used_bytes=self._in_use.rows_bytes,
             kv_budget_bytes=self._governor.kv_budget_bytes if self._governor else 0,
             active_memory_bytes=reading.active_bytes if reading else 0,
-            peak_memory_bytes=int(mx.get_peak_memory()),
+            peak_memory_bytes=lifetime_peak(),
             mlx_cache_bytes=int(mx.get_cache_memory()),
             footprint_bytes=reading.footprint_bytes if reading else 0,
+            footprint_peak_bytes=self._peaks.footprint_bytes,
+            working_peak_bytes=self._peaks.working_bytes,
+            kv_peak_bytes=self._peaks.kv_bytes,
+            activation_bytes_per_token=self._in_use.activation_bytes_per_token,
+            prefix_ram_bytes=self._in_use.prefix_bytes,
             swapped_bytes=reading.swapped_bytes if reading else 0,
             prompt_tokens_total=c.prompt_tokens,
             generation_tokens_total=c.generation_tokens,
@@ -597,6 +696,7 @@ class ModalityRuntime:
             draft_accepted_total=c.draft_accepted,
             draft_passes_total=c.draft_passes,
             modality=c.fields(self._handler.kind, busy=self.busy, queued=self.queued),
+            offload=self._offload.frame() if self._offload is not None else None,
         )
 
 

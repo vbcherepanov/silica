@@ -20,24 +20,14 @@ from silica_engine.fastpath.linear import (
     MergedSwitchLinear,
     apply_switch,
     gather_rows,
+    gather_sort,
+    scatter_unsort,
 )
 from silica_engine.moe_routing import token_alpha_scores
 
 # SwitchGLU sorts tokens by expert once there are this many (token, expert) pairs.
 SWITCH_SORT_THRESHOLD: Final = 64
 _UNPADDED_ATTRIBUTE: Final = "_silica_unpadded"
-
-
-def _gather_sort(x: mx.array, indices: mx.array) -> tuple[mx.array, mx.array, mx.array]:
-    *_, top_k = indices.shape
-    flat = indices.flatten()
-    order = mx.argsort(flat)
-    inv_order = mx.argsort(order)
-    return x.flatten(0, -3)[order // top_k], flat[order], inv_order
-
-
-def _scatter_unsort(x: mx.array, inv_order: mx.array, shape: tuple[int, ...]) -> mx.array:
-    return mx.unflatten(x[inv_order], 0, shape)
 
 
 class FusedMLP(nn.Module):
@@ -112,7 +102,7 @@ class FusedSwitchGLU(nn.Module):
         inv_order = None
         input_rows = hidden_rows = None
         if do_sort:
-            x, idx, inv_order = _gather_sort(x, indices)
+            x, idx, inv_order = gather_sort(x, indices)
         else:
             *lead, slots = indices.shape
             input_rows = gather_rows(*lead, 1)
@@ -126,7 +116,7 @@ class FusedSwitchGLU(nn.Module):
         else:
             x = apply_switch(self.down_proj, hidden, idx, hidden_rows)
         if inv_order is not None:
-            x = _scatter_unsort(x, inv_order, indices.shape)
+            x = scatter_unsort(x, inv_order, indices.shape)
         return x.squeeze(-2)
 
     def fused_decode_supported(self, hidden: int, dtype: mx.Dtype, slots: int) -> bool:

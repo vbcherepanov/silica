@@ -179,49 +179,94 @@ class SeededSampler:
         """Forget every draw after the first `draws`."""
         del self._keys[max(draws, 0) + 1 :]
 
-    def _draw(self, logits: mx.array) -> mx.array:
+    @property
+    def transform(self) -> Transform:
+        """What the request's parameters do to a distribution, as `TransformSampler` keeps it."""
+        if not isinstance(self._sample, TransformSampler):
+            raise AttributeError("a request that always takes the best token has no transform")
+        return self._sample.transform
+
+    def next_key(self) -> mx.array:
+        """The key of the next draw of this request, whoever makes it (the sampler, or the
+        speculative checks of the MTP head); each call consumes one key of the chain."""
         state, key = mx.random.split(self._keys[-1], 2)
         self._keys.append(state)
-        return mx.random.categorical(logits, key=key)
+        return key
+
+    def _draw(self, logits: mx.array) -> mx.array:
+        return mx.random.categorical(logits, key=self.next_key())
 
     def __call__(self, logprobs: mx.array) -> mx.array:
         return self._sample(logprobs)
 
 
-def _make_sampler(resolved: Resolved, draw: Draw) -> Sampler:
-    """Temperature, then top-k, top-p and min-p, in the order vLLM and transformers apply them.
+class Transform:
+    """What a request's sampling parameters do to the log-probabilities before a token is drawn:
+    temperature, then top-k, top-p and min-p, in the order vLLM and transformers apply them.
 
     With top-k set, only the k best tokens are ever sorted, not the whole vocabulary.
     """
-    if resolved.temperature == 0:
-        return _greedy
-    inverse_temperature = 1.0 / resolved.temperature
-    top_k, top_p, min_p = resolved.top_k, resolved.top_p, resolved.min_p
-    nucleus = top_p < 1.0
 
-    def sampler(logprobs: mx.array) -> mx.array:
+    def __init__(self, resolved: Resolved) -> None:
+        self.resolved = resolved
+        self._inverse_temperature = 1.0 / resolved.temperature
+        self._nucleus = resolved.top_p < 1.0
+
+    def candidates(self, logprobs: mx.array) -> tuple[mx.array, mx.array | None]:
+        """The logits of the tokens that may be drawn and, unless that is the whole row in
+        vocabulary order, the token id of each."""
+        top_k, top_p, min_p = self.resolved.top_k, self.resolved.top_p, self.resolved.min_p
         ids: mx.array | None = None
         if 0 < top_k < logprobs.shape[-1]:
             logprobs, ids = top_candidates(logprobs, top_k)
-        elif nucleus:
+        elif self._nucleus:
             ids = mx.argsort(-logprobs, axis=-1)
             logprobs = mx.take_along_axis(logprobs, ids, axis=-1)
-        logits = logprobs.astype(mx.float32) * inverse_temperature
-        if nucleus or min_p > 0:
+        logits = logprobs.astype(mx.float32) * self._inverse_temperature
+        if self._nucleus or min_p > 0:
             probs = mx.softmax(logits, axis=-1)
-            if nucleus:
+            if self._nucleus:
                 # Rows are sorted best first here, so this is the mass ahead of each token.
                 mass_before = mx.cumsum(probs, axis=-1) - probs
                 logits = mx.where(mass_before < top_p, logits, -mx.inf)
             if min_p > 0:
                 floor = min_p * probs.max(axis=-1, keepdims=True)
                 logits = mx.where(probs >= floor, logits, -mx.inf)
-        choice = draw(logits)
+        return logits, ids
+
+    def distribution(self, logprobs: mx.array) -> mx.array:
+        """The probability of every token of the vocabulary (zero where the row cannot draw it)."""
+        logits, ids = self.candidates(logprobs)
+        return self.expand(logits, ids, logprobs.shape[-1])
+
+    @staticmethod
+    def expand(logits: mx.array, ids: mx.array | None, vocab: int) -> mx.array:
+        """Probabilities over the whole vocabulary from the candidates of `candidates`."""
+        if ids is not None:
+            full = mx.full((*logits.shape[:-1], vocab), -mx.inf, dtype=logits.dtype)
+            logits = mx.put_along_axis(full, ids, logits, axis=-1)
+        return mx.softmax(logits, axis=-1)
+
+
+class TransformSampler:
+    """A sampler that keeps its transform, so a caller can read the distribution it draws from."""
+
+    def __init__(self, transform: Transform, draw: Draw) -> None:
+        self.transform = transform
+        self._draw = draw
+
+    def __call__(self, logprobs: mx.array) -> mx.array:
+        logits, ids = self.transform.candidates(logprobs)
+        choice = self._draw(logits)
         if ids is None:
             return choice
         return mx.take_along_axis(ids, choice[..., None], axis=-1).squeeze(-1)
 
-    return sampler
+
+def _make_sampler(resolved: Resolved, draw: Draw) -> Sampler:
+    if resolved.temperature == 0:
+        return _greedy
+    return TransformSampler(Transform(resolved), draw)
 
 
 def _greedy(logprobs: mx.array) -> mx.array:

@@ -13,7 +13,10 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from silica_engine.modalities.base import JobContext, RowDone
+from silica_engine import log
+from silica_engine.draft.stats import RowStats
+from silica_engine.memory import Sampled
+from silica_engine.modalities.base import JobContext, MemoryInUse, RowDone
 from silica_engine.modalities.vision_backend import (
     BatchBackend,
     Detokenizer,
@@ -32,10 +35,15 @@ from silica_engine.protocol import (
 )
 from silica_engine.sampling import Resolved, SamplerFactory
 from silica_engine.textstream import CHANNEL_CONTENT, Chunk, TextPipeline
+from silica_engine.thinking import Budget, FirstToken
 
 if TYPE_CHECKING:
     from silica_engine.guided.guard import Guard
 
+_log = log.get("vision_batch")
+
+# The cache of finished prompts sums its blocks to answer: asked at most this often.
+PREFIX_BYTES_INTERVAL_S: Final = 1.0
 FIN_STOP: Final = "stop"
 FIN_LENGTH: Final = "length"
 FIN_CANCELLED: Final = "cancelled"
@@ -51,6 +59,7 @@ class Run:
     pipeline: TextPipeline
     guard: Guard | None
     echo_text: str | None
+    budget: Budget | None = None
 
 
 @dataclass(slots=True)
@@ -62,6 +71,11 @@ class Tally:
     sent_tokens: int = 0
     prompt_tokens: int = 0
     cached_tokens: int = 0
+    # Prefill steps taken before the first token, tokens produced inside the reasoning block,
+    # and the sampling temperature: what the closing log line reports.
+    prefill_chunks: int = 0
+    reasoning_tokens: int = 0
+    temperature: float = 0.0
 
 
 @dataclass(slots=True)
@@ -91,12 +105,47 @@ def accepted(request: Request) -> None:
     request.ctx.emit(Accepted(id=request.request_id, prompt_tokens=request.tally.prompt_tokens))
 
 
-def close(request: Request, fin: str, failure: str | None = None) -> None:
+def log_stats(request: Request, fin: str, stats: RowStats, span: tuple[float, float]) -> None:
+    """One line per finished request with what the speed of its decoding depends on."""
+    tally = request.tally
+    first, end = span
+    budget = request.run.budget
+    _log.info(
+        "vision_request_stats",
+        id=request.request_id,
+        fin=fin,
+        prompt_tokens=tally.prompt_tokens,
+        cached_tokens=tally.cached_tokens,
+        prefill_s=round(first - tally.started, 4),
+        prefill_chunks=tally.prefill_chunks,
+        decode_s=round(end - first, 4),
+        completion_tokens=tally.sent_tokens,
+        reasoning_tokens=tally.reasoning_tokens,
+        forced_tokens=budget.forced_tokens if budget is not None else 0,
+        thinking_budget=budget.limit if budget is not None else None,
+        thinking_budget_auto=budget is not None and budget.automatic,
+        thinking_cut=budget is not None and budget.cut,
+        plain_steps=stats.plain_steps,
+        mtp_passes=stats.passes,
+        mtp_tokens=stats.pass_tokens,
+        drafted_tokens=stats.drafted,
+        accepted_tokens=stats.accepted,
+        mean_draft_depth=round(stats.mean_depth, 3),
+        long_context_passes=stats.long_passes,
+        temperature=tally.temperature,
+    )
+
+
+def close(
+    request: Request, fin: str, failure: str | None = None, stats: RowStats | None = None
+) -> None:
     """The closing frame: finish reason, usage, timing, tool calls, constraint failure."""
     tally, ctx = request.tally, request.ctx
     calls = request.run.pipeline.tool_calls if fin == FIN_STOP else []
     end = time.perf_counter()
     first = tally.first_at or end
+    budget = request.run.budget
+    log_stats(request, fin, stats or RowStats(), (first, end))
     ctx.counters.prompt_tokens += tally.prompt_tokens
     ctx.counters.generation_tokens += tally.sent_tokens
     ctx.counters.input_tokens += tally.prompt_tokens
@@ -110,6 +159,10 @@ def close(request: Request, fin: str, failure: str | None = None) -> None:
                         prompt_tokens=tally.prompt_tokens,
                         completion_tokens=tally.sent_tokens,
                         cached_tokens=tally.cached_tokens,
+                        reasoning_tokens=tally.reasoning_tokens,
+                        thinking_budget=budget.limit if budget is not None else None,
+                        thinking_budget_auto=budget is not None and budget.automatic,
+                        thinking_cut=budget is not None and budget.cut,
                     ),
                     timing=Timing(
                         queue_ms=ctx.queue_ms,
@@ -149,7 +202,9 @@ class BatchEngine:
         capacity: int,
         kv_bytes_per_token: int,
         prefix_share: float,
+        seeded_draft: bool = True,
     ) -> None:
+        self._seeded_draft = seeded_draft
         self._prefix_share = prefix_share
         self._backend = backend
         self._samplers = samplers
@@ -158,12 +213,38 @@ class BatchEngine:
         self._budget = 0
         self._groups: dict[tuple[Resolved, str | None], Group] = {}
         self._wired = ExitStack()
+        self._prefix_bytes = Sampled(backend.prefix_resident_bytes, PREFIX_BYTES_INTERVAL_S)
 
-    def bind_budget(self, kv_budget_bytes: int) -> None:
+    def bind_budget(self, kv_budget_bytes: int, working_bytes: int = 0) -> None:
         """Share the memory between rows in flight and the cache of finished prompts."""
         prefix = int(kv_budget_bytes * self._prefix_share)
         self._budget = kv_budget_bytes - prefix
         self._backend.configure_prefix_cache(prefix, self._kv_bytes)
+        if working_bytes > 0:
+            self._backend.bind_working(working_bytes)
+
+    def memory_in_use(self) -> MemoryInUse:
+        """KV of the rows in flight and of the cache of finished prompts. Rows that decode are
+        counted as allocated; rows still reading their prompt, and a runner that cannot tell,
+        by the estimate (a batch pads every row to its longest). Read from the monitor thread:
+        the groups are copied first."""
+        rows = 0
+        for group in list(self._groups.values()):
+            held = group.runner.kv_held()
+            decoding = held.uids if held is not None else frozenset()
+            rows += held.nbytes if held is not None else 0
+            reading = [
+                row.tally.prompt_tokens + row.tally.sent_tokens
+                for uid, row in list(group.rows.items())
+                if uid not in decoding
+            ]
+            if reading:
+                rows += len(reading) * max(reading) * self._kv_bytes
+        return MemoryInUse(
+            rows_bytes=rows,
+            prefix_bytes=self._prefix_bytes.read(),
+            activation_bytes_per_token=self._backend.activation_bytes_per_token,
+        )
 
     @property
     def capacity(self) -> int:
@@ -207,21 +288,32 @@ class BatchEngine:
                     self._samplers.sampler(sampling),
                     greedy=resolved.temperature == 0,
                     capacity=self._capacity,
-                    # A seed promises the same stream every time; guesses change how the
-                    # random numbers are spent.
-                    draft=not seeded,
+                    # A seed promises the same stream every time. The head's draws come from
+                    # the request's own keys then, so guessing keeps the promise; `mtp_seeded`
+                    # off gives it up for plain decoding.
+                    draft=self._seeded_draft or not seeded,
                 )
             )
         processors = self._samplers.logits_processors(sampling)
         if run.guard is not None:
             processors = [*processors, run.guard]
+        first = run.budget.first() if run.budget is not None else None
+        if first is not None:
+            # The batch samples the first token before it asks the budget about anything.
+            processors = [*processors, FirstToken(first)]
         uid = group.runner.insert(
-            embedded.ids, max_tokens=max_tokens, kwargs=embedded.kwargs, processors=processors
+            embedded.ids,
+            max_tokens=max_tokens,
+            kwargs=embedded.kwargs,
+            processors=processors,
+            budget=run.budget,
         )
         if not self._groups:
             self._wired.enter_context(self._backend.wired())
         self._groups[key] = group
-        tally = Tally(prompt_tokens=len(embedded.ids))
+        # What `fits` charges a row: its prompt and its answer at their full length.
+        ctx.kv_reserved_bytes = tokens * self._kv_bytes
+        tally = Tally(prompt_tokens=len(embedded.ids), temperature=resolved.temperature)
         group.rows[uid] = Row(request_id, ctx, run, tally, self._backend.detokenizer(), tokens)
 
     # --- stepping ------------------------------------------------------------------------------
@@ -237,10 +329,13 @@ class BatchEngine:
                     row = group.rows.get(response.uid)
                     if row is not None:
                         self._token(group, response.uid, row, response, done)
+                waiting = [r for r in group.rows.values() if r.tally.first_at is None]
                 for uid, cached in group.runner.prefill_step().items():
                     prefilled = group.rows.get(uid)
                     if prefilled is not None:
                         prefilled.tally.cached_tokens = cached
+                for row in waiting:
+                    row.tally.prefill_chunks += 1
             if not group.rows:
                 group.runner.close()
                 del self._groups[key]
@@ -261,9 +356,10 @@ class BatchEngine:
     def _cancel(self, group: Group, done: list[RowDone]) -> None:
         for uid, row in list(group.rows.items()):
             if row.ctx.cancel.is_set():
+                stats = group.runner.take_stats(uid)
                 group.runner.remove(uid)
                 del group.rows[uid]
-                close(row, FIN_CANCELLED)
+                close(row, FIN_CANCELLED, stats=stats)
                 done.append(RowDone(row.request_id, cancelled=True))
 
     def _token(
@@ -279,6 +375,7 @@ class BatchEngine:
         if tally.first_at is None:
             accepted(row)
         tally.sent_tokens += 1
+        tally.reasoning_tokens += pipeline.reasoning
         detokenizer = row.detokenizer
         if reason == STOP_REASON:
             # The end-of-sequence token itself is never shown.
@@ -304,10 +401,11 @@ class BatchEngine:
             fin = FIN_STOP if reason == STOP_REASON else FIN_LENGTH
         if fin is None:
             return
+        stats = group.runner.take_stats(uid)
         if reason is None:
             group.runner.remove(uid)
         del group.rows[uid]
-        close(row, fin, failure)
+        close(row, fin, failure, stats)
         done.append(RowDone(row.request_id))
 
     def abort(self) -> list[str]:
