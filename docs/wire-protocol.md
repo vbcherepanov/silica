@@ -628,13 +628,16 @@ Requests with a `seed` and temperature above 0 are not drafted unless `--draft-s
 because drafting draws different random numbers.
 
 `footprint_bytes` is the footprint of the whole process (resident + compressed + swapped out, CPU
-and GPU). `swapped_bytes` is the growth of the system swap usage (`sysctl vm.swapusage`, field
-`used`) since this engine started. macOS has no per-process swap cap, and the per-process
-"compressed" counter is unreliable for MLX memory, so the number is system-wide: the engine
-compares it with its own `--swap-limit-bytes` only while it has requests running or waiting (an idle
-engine re-baselines every stats interval, so another program's swap use cannot kill it); the gateway does not sum these values but measures
-system swap growth itself (baseline = swap used at gateway start, reset after every swap eviction)
-and stops an engine when `memory.swap_limit` is exceeded. `ready.limits.hard_limit_bytes` is `0`
+and GPU). `swapped_bytes` is the swap that counts against this engine. macOS has no per-process swap cap, and
+the per-process "compressed" counter is unreliable for MLX memory, so the engine starts from the
+system figure (`sysctl vm.swapusage`, field `used`) and charges itself the growth above a baseline,
+but never more than its own footprint grew since that baseline: an engine cannot push out more
+memory than it took. The baseline follows the readings while the engine is idle and its footprint
+has not grown, so swap that other programs cause is `0` here. The engine compares the figure with
+its own `--swap-limit-bytes` for admission, shedding and the fatal swap watch alike. The gateway
+does not sum these values: it measures system swap growth itself, charges its engines by the same
+rule (growth of the memory they hold since the baseline; the baseline moves while nothing runs and
+after every swap eviction) and stops an engine when `memory.swap_limit` is exceeded. `ready.limits.hard_limit_bytes` is `0`
 when the kernel cap could not be installed.
 The four new fields (`hard_limit_bytes`, `swap_limit_bytes`, `footprint_bytes`, `swapped_bytes`)
 are absent in older engines and read as `0`. So are the lifetime maxima `footprint_peak_bytes`,

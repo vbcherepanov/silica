@@ -5,6 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
+### Changed
+
+- A model stopped for swap loads the next time with its experts on disk, in the memory that was really free: its footprint at the stop less the swap growth counted against it, for that one load. It applies to a mixture-of-experts model with `--offload auto` and `--sizing auto`; a second stop in a row lowers the size, and a model stopped at its offload minimum is refused with `insufficient_memory`. The limits view marks such a model with `offload.for_swap_stop` and `offload.swap_ceiling_bytes`.
+- A mixture-of-experts model that the Mac cannot hold whole because other applications use its memory now loads with its experts on disk instead of failing with `insufficient_memory`. The cache is sized to the memory available at that moment, only after idle models were evicted, and only with `--offload auto` and `--sizing auto`. The size lasts for that one load: the next load is planned afresh and takes all the memory if it is free. The limits view marks such a model with `offload.for_available_memory`.
+- `insufficient_memory` for other applications carries `offload_minimum_bytes` in its details, and its message says when the model would not fit with its experts on disk either.
+
+### Fixed
+
+- Swap that other programs cause no longer stops a model. The swap growth counted against the engines is at most the growth of the memory they hold since the same baseline, so a program that starts next to a generating model does not end it. `swap_growth_bytes` in the limits view, the overview and the metrics is the counted figure, and `swap_system_growth_bytes` (and the gauge `silica:swap_system_growth_bytes`) is the system's. The log line of a swap stop names both and the growth of the engines' memory.
+- An idle non-text engine no longer refuses every request with `overloaded` ("the engine is at its memory ceiling") after other programs on the Mac grew the system swap past the swap limit. Swap now counts against an engine the same way everywhere (admission, shedding, the expert cache, the fatal swap watch): only growth above a baseline that follows the swap while the engine is idle with an unchanged footprint. An idle engine admits the next request at once and no longer drops its expert cache because of other programs' swap. The `swapped_bytes` of a non-text engine's stats is now this figure (0 while idle), as it already was for text engines.
+- A running engine is no longer held back, stripped of its caches or ended by the swap watch for swap that other programs caused. Swap that counts against an engine is now capped by how much its own footprint grew since the same baseline (the last idle reading, or the first reading when the engine starts under work), so another program starting next to a generating model no longer ends it. The `swap_limit_exceeded` log and failure message name the swap that counted and the system swap separately.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added
@@ -95,6 +109,7 @@ First public release.
 - GGUF chat models need `llama-server` from llama.cpp (`brew install llama.cpp`).
 - See the roadmap in the README for performance gaps measured on 2026-12-14.
 
+[0.2.3]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.3
 [0.2.2]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.2
 [0.2.1]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.1
 [0.2.0]: https://github.com/vbcherepanov/silica/releases/tag/v0.2.0

@@ -267,7 +267,13 @@ memory (it stays high after the kernel has decompressed the pages). The swap lim
 measured on the whole system and enforced by stopping engines.
 
 The gateway samples `sysctl vm.swapusage` (field `used`) once per second (from `Manager.Run`).
-The baseline is the swap used when the gateway starts; `growth = max(0, used − baseline)`.
+The baseline is the swap used when the gateway starts; the system growth is `max(0, used − baseline)`.
+The baseline also records the memory the engines hold: the `stats.footprint_bytes` of each engine that
+holds memory, and for one that has not reported yet (an engine reports nothing before it is ready, so
+one that is loading) the hard limit its load was planned with, the most it may take. The growth counted
+against the engines is `min(system growth, max(0, memory the engines hold now − memory they held at the
+baseline))`: an engine cannot push out more memory than it took, so swap that another program caused
+while the engines' memory stayed flat counts as 0. The limit below is checked on the counted growth.
 The limit applies only while work is running: at every sample where no engine has work (no request in
 flight or waiting and no load in progress) the check is skipped and the baseline is moved to the current
 system swap, so swap that other apps push up while silica is idle never stops a model; growth is
@@ -286,12 +292,25 @@ Inside a group the engine with the largest actual footprint (`stats.footprint_by
 In-flight requests of a busy victim fail like on an engine crash (503 `engine_crashed`, the error
 text names the swap limit). The eviction is logged (model id, footprint, growth, limit) and counted
 in `silica:memory_evictions_total{reason="swap"}`. No further eviction happens until the victim has
-stopped; once it has, the baseline is set to the current swap used (swap already written does not
-come back at once, without this the gateway would evict every engine and then refuse forever).
+stopped; once it has, the baseline is set to the current swap used and the memory the engines hold
+then (swap already written does not come back at once, without this the gateway would evict every
+engine and then refuse forever). The log line names the counted growth (`swap_growth_bytes`), the
+system growth (`swap_system_growth_bytes`) and the growth of the engines' memory
+(`own_memory_growth_bytes`). The failed request is a retryable 503 with `Retry-After: 5`.
 The victim returns to `unloaded` and is loaded again on the next request. If the swap usage cannot
 be read, the limit is not enforced (one warning is logged). The engines' own `swapped_bytes` are
-not summed any more. The overview field `memory.engine_swapped_bytes` carries the system swap
-growth; `silica:swap_growth_bytes` is the same value as a gauge.
+not summed any more. The overview field `memory.engine_swapped_bytes` carries the counted growth;
+`silica:swap_growth_bytes` is the same value as a gauge, and `silica:swap_system_growth_bytes` the system
+growth. `GET /admin/api/limits` `global.swap_growth_bytes` is the counted growth and
+`global.swap_system_growth_bytes` the system growth.
+
+A model that can keep its experts on disk (`offload: auto`, `--sizing auto`) and was stopped for swap
+remembers a one-load ceiling: its actual footprint at the stop less the swap growth counted at the stop,
+never below its offload minimum. Its next load is planned under the lower of that, the memory limit
+and the user's cap, as in "Expert offload"; the load after it is planned afresh. A second stop under
+the ceiling lowers it from the latest figures. A model stopped for swap while it ran at its offload
+minimum has no smaller plan: its next load is refused with the usual `insufficient_memory` that names
+the offload minimum, and that ends the ceiling. A model that cannot offload is not affected.
 
 ### Load admission by available memory
 
@@ -302,6 +321,22 @@ of this gateway frees real memory). If that cannot help, the load fails with
 `insufficient_memory` (HTTP 503): `… needs N bytes, the Mac has M bytes available right now`. The
 check happens once, at load time, not continuously. If the counters cannot be read, the check is
 skipped.
+
+A mixture-of-experts model that can keep its experts on disk (see "Expert offload") is refused only after one more
+step. When the Mac is short because other applications hold the memory, nothing evictable covers the gap and the
+reclaim grace after an engine exit has passed, the load is planned again under a ceiling of what the Mac can give
+it, the available memory plus what is being torn down or can still be evicted, never above the memory limit or
+the model's `memory_cap_bytes`. The model then loads with its experts on disk and the cache sized to that
+ceiling, by the same plan as any offload. The rule applies to `offload: auto` under `--sizing auto`; with `off`,
+with `--sizing fixed`, for any other model and with `require_available: false` the load is refused as before.
+Idle models are evicted first: a model that fits whole once they are gone loads whole. The ceiling is not a
+margin-adjusted figure: the admission check already loads a model whose need is at most the available memory, and
+the hard limit it is planned under carries the sizing margins. The ceiling belongs to that one load. It is not a
+`memory_cap_bytes`, is never stored in the limits or the calibration, and is dropped when the engine unloads, exits
+or fails, or when the request that wanted the load leaves; the next load is planned afresh. It is logged once as
+`load planned with the experts on disk for lack of available memory`. If even the smallest cache does not fit,
+the load is refused as above and the error adds `with its experts on disk it needs at least X, which is not
+available either`.
 
 ### Kernel kills
 
@@ -470,6 +505,15 @@ The engine always gets the resolved mode (`offload: on` with `offload_cache_byte
 `auto`. Its kernel hard limit, the reservation against the memory limit, `--require-available-memory` admission
 and the memory cap bounds all use the offload footprint: resident weights, cache and KV, not the whole weights.
 A memory cap may therefore be below what the whole model needs.
+
+A load can also be planned with offload because the Mac has too little available memory for the whole model
+(see "Load admission by available memory"). The plan is the same with the ceiling lowered to the available
+figure, for that load only. The limits view of such a model has `offload.for_available_memory: true`,
+`offload.available_ceiling_bytes` (the ceiling used) and `offload.whole_bytes` (the smallest hard limit with all
+experts in memory); the three are absent otherwise. After a stop for swap the plan is the same with the
+ceiling set by that stop (see "Swap limit"), for that load only; the view then has `offload.for_swap_stop: true`
+and `offload.swap_ceiling_bytes`, absent otherwise. `memory_cap_bytes` and its source keep showing only what the
+user set.
 
 **Calibration.** A variant with its experts on disk is kept apart from the one without (the options hash
 includes the mode). Its `baseline_bytes` is stored without the expert cache (`ready.memory.baseline_bytes` less
@@ -1056,7 +1100,8 @@ can never fit the KV budget, see `wire-protocol.md`) passes through unchanged.
 `503 insufficient_memory` names its real cause, sizes in GiB with one decimal: `pinned models hold X of the Y
 memory limit` or `the Mac has X available ...; other applications are using the rest`. The error object also has
 `details: {cause: "pinned_models"|"other_applications", model, needed_bytes, available_bytes,
-memory_limit_bytes, pinned_bytes}`.
+memory_limit_bytes, pinned_bytes, offload_minimum_bytes}`; `offload_minimum_bytes` is the smallest hard limit
+the model runs under with its experts on disk, 0 when it cannot keep them there or the cause is `pinned_models`.
 
 Everything the engine would refuse is refused first, before any file is written (limits from the
 model's capabilities): `too_many_images` (400), `image_too_large` (413, bytes or pixels),
