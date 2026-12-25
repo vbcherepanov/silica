@@ -53,10 +53,39 @@ public final class ModelsViewModel {
     public var kindFilter: ModelKind?
     public var sort: ModelSort = .state
 
-    private let client: any AdminClient
+    /// The thinking choice of each model that has one, as saved.
+    public private(set) var thinkingChoices: [String: ThinkingChoice] = [:]
 
-    public init(client: any AdminClient) {
+    private let client: any AdminClient
+    private let serveStore: (any ServeSettingsStore)?
+
+    public init(client: any AdminClient, serveStore: (any ServeSettingsStore)? = nil) {
         self.client = client
+        self.serveStore = serveStore
+        thinkingChoices = Self.choices(in: serveStore?.load())
+    }
+
+    private static func choices(in settings: ServeSettings?) -> [String: ThinkingChoice] {
+        guard let settings else { return [:] }
+        return settings.modelOverrides.mapValues { ThinkingChoice.choice(in: $0.chatTemplateKwargs) }
+    }
+
+    /// The control is for text models; a model without a thinking mode ignores the setting.
+    public func offersThinking(_ model: Model) -> Bool {
+        serveStore != nil && model.kind.servesChat && model.state != .unavailable
+    }
+
+    public func thinking(for model: Model) -> ThinkingChoice {
+        thinkingChoices[model.id] ?? .modelDefault
+    }
+
+    /// Saved for the next server start: the gateway reads its model settings once.
+    public func setThinking(_ choice: ThinkingChoice, for model: Model) {
+        guard let serveStore else { return }
+        var settings = serveStore.load()
+        settings.setThinking(choice, for: model.id, path: model.path)
+        serveStore.save(settings)
+        thinkingChoices = Self.choices(in: settings)
     }
 
     public func actions(for model: Model) -> ActionAvailability {

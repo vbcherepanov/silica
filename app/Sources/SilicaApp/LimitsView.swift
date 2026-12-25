@@ -41,6 +41,21 @@ struct LimitsView: View {
         } message: { _ in
             Text(Loc.tr("The model stops after its running requests finish and loads again with the new limits."))
         }
+        .confirmationDialog(
+            Text(Loc.tr("Reset measured sizing?")),
+            isPresented: Binding(
+                get: { limits.pendingCalibrationReset }, set: { if !$0 { limits.cancelCalibrationReset() } })
+        ) {
+            Button(Loc.tr("Reset measured sizing"), role: .destructive) {
+                Task { await limits.confirmCalibrationReset() }
+            }
+            Button(Strings.cancel, role: .cancel) { limits.cancelCalibrationReset() }
+        } message: {
+            Text(
+                Loc.tr(
+                    "silica forgets what it measured about each model. Until a model loads again it is planned from the size of its weights, which can be less exact. Loaded models keep running as they are."
+                ))
+        }
         .accessibilityElement(children: .contain)
         .appLocale()
     }
@@ -269,6 +284,10 @@ private struct GlobalLimitsCard: View {
                     )
                     .font(.caption).foregroundStyle(.orange)
                 }
+                if global.swapLimitIsAutomatic {
+                    Text("Chosen automatically from the memory of this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -282,6 +301,11 @@ private struct ModelLimitsTable: View {
             Text("Limits of models").font(.title3.bold())
             Text("Select a model to change its limits. Changes apply the next time the model loads.")
                 .font(.callout).foregroundStyle(.secondary)
+            if limits.snapshot?.models.contains(where: { $0.sizing == .auto }) == true {
+                Button("Reset measured sizing…") { limits.requestCalibrationReset() }
+                    .disabled(limits.busy)
+                    .help("Forgets what silica measured about the models, so each is planned from its weights again.")
+            }
             let rows = limits.snapshot?.models.sorted { $0.id < $1.id } ?? []
             if rows.isEmpty {
                 Text("No models are configured").foregroundStyle(.secondary)
@@ -369,6 +393,21 @@ private struct ModelLimitsEditor: View {
                                 : Loc.tr("The KV budget is reduced so the model fits under its cap.")
                         )
                         .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if model.kvShrunkToFit {
+                        Text(
+                            model.kvBudgetIsScratch
+                                ? Loc.tr("The working memory is reduced so the model fits the memory limit of silica.")
+                                : Loc.tr("The KV budget is reduced so the model fits the memory limit of silica.")
+                        )
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let basis = LimitsViewModel.sizingText(model) {
+                        FactRow(title: Loc.tr("Sizing"), value: basis)
+                    }
+                    if let kills = LimitsViewModel.killsText(model) {
+                        Label(kills, systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.orange)
                     }
                     if model.kvBudgetIsScratch {
                         LimitRow(

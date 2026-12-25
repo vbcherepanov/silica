@@ -31,6 +31,32 @@ public enum LimitApplies: String, Codable, Sendable, Equatable {
     }
 }
 
+/// How the figures of a model's next load are derived (`sizing` of a model's limits).
+public enum SizingMode: String, Codable, Sendable, Equatable {
+    case auto
+    case fixed
+    case unknown
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SizingMode(rawValue: raw) ?? .unknown
+    }
+}
+
+/// What the plan of the next load rests on (`sizing_basis`): fixed allowances, a prior from the weights, or the
+/// measurements of an earlier load.
+public enum SizingBasis: String, Codable, Sendable, Equatable {
+    case fixed
+    case prior
+    case calibrated
+    case unknown
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SizingBasis(rawValue: raw) ?? .unknown
+    }
+}
+
 public struct GlobalLimits: Codable, Sendable, Equatable {
     public var memoryLimitBytes: Int
     public var source: LimitSource
@@ -89,6 +115,8 @@ public struct ModelLimits: Codable, Sendable, Equatable, Identifiable {
     public var kvBudgetBytes: Int
     public var kvBudgetSource: LimitSource
     public var kvLimitedByCap: Bool
+    /// A derived KV budget was lowered so the model fits the memory limit of silica. False on older gateways.
+    public var kvShrunkToFit: Bool
     public var maxNumSeqs: Int
     public var maxNumSeqsSource: LimitSource
     public var maxModelLen: Int
@@ -101,6 +129,15 @@ public struct ModelLimits: Codable, Sendable, Equatable, Identifiable {
     public var reloadRequired: Bool
     public var activeKVBudgetBytes: Int?
     public var activeHardLimitBytes: Int?
+    /// The smallest KV budget an override may set; 0 means any budget above zero. Nil on older gateways.
+    public var minimumKVBudgetBytes: Int?
+    /// Nil on gateways without automatic sizing.
+    public var sizing: SizingMode?
+    public var sizingBasis: SizingBasis?
+    /// Kernel kills at the memory limit, which widened the plan of the next load.
+    public var limitKills: Int
+    /// Kernel kills put down to memory pressure on the Mac.
+    public var pressureKills: Int
 
     enum CodingKeys: String, CodingKey {
         case id, state, loaded, kind
@@ -109,6 +146,7 @@ public struct ModelLimits: Codable, Sendable, Equatable, Identifiable {
         case kvBudgetBytes = "kv_budget_bytes"
         case kvBudgetSource = "kv_budget_source"
         case kvLimitedByCap = "kv_limited_by_cap"
+        case kvShrunkToFit = "kv_shrunk_to_fit"
         case maxNumSeqs = "max_num_seqs"
         case maxNumSeqsSource = "max_num_seqs_source"
         case maxModelLen = "max_model_len"
@@ -121,6 +159,11 @@ public struct ModelLimits: Codable, Sendable, Equatable, Identifiable {
         case reloadRequired = "reload_required"
         case activeKVBudgetBytes = "active_kv_budget_bytes"
         case activeHardLimitBytes = "active_hard_limit_bytes"
+        case minimumKVBudgetBytes = "minimum_kv_budget_bytes"
+        case sizing
+        case sizingBasis = "sizing_basis"
+        case limitKills = "limit_kills"
+        case pressureKills = "pressure_kills"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -134,6 +177,7 @@ public struct ModelLimits: Codable, Sendable, Equatable, Identifiable {
         kvBudgetBytes = try c.decodeIfPresent(Int.self, forKey: .kvBudgetBytes) ?? 0
         kvBudgetSource = try c.decodeIfPresent(LimitSource.self, forKey: .kvBudgetSource) ?? .default
         kvLimitedByCap = try c.decodeIfPresent(Bool.self, forKey: .kvLimitedByCap) ?? false
+        kvShrunkToFit = try c.decodeIfPresent(Bool.self, forKey: .kvShrunkToFit) ?? false
         maxNumSeqs = try c.decodeIfPresent(Int.self, forKey: .maxNumSeqs) ?? 0
         maxNumSeqsSource = try c.decodeIfPresent(LimitSource.self, forKey: .maxNumSeqsSource) ?? .default
         maxModelLen = try c.decodeIfPresent(Int.self, forKey: .maxModelLen) ?? 0
@@ -146,11 +190,28 @@ public struct ModelLimits: Codable, Sendable, Equatable, Identifiable {
         reloadRequired = try c.decodeIfPresent(Bool.self, forKey: .reloadRequired) ?? false
         activeKVBudgetBytes = try c.decodeIfPresent(Int.self, forKey: .activeKVBudgetBytes)
         activeHardLimitBytes = try c.decodeIfPresent(Int.self, forKey: .activeHardLimitBytes)
+        minimumKVBudgetBytes = try c.decodeIfPresent(Int.self, forKey: .minimumKVBudgetBytes)
+        sizing = try c.decodeIfPresent(SizingMode.self, forKey: .sizing)
+        sizingBasis = try c.decodeIfPresent(SizingBasis.self, forKey: .sizingBasis)
+        limitKills = try c.decodeIfPresent(Int.self, forKey: .limitKills) ?? 0
+        pressureKills = try c.decodeIfPresent(Int.self, forKey: .pressureKills) ?? 0
     }
+
+    /// True when the plan rests on what earlier loads measured (automatic sizing only).
+    public var isMeasured: Bool { sizing == .auto && sizingBasis == .calibrated }
+
+    /// True when the plan is a prior from the weights: nothing was measured for this model yet.
+    public var isPrior: Bool { sizing == .auto && sizingBasis == .prior }
 
     public var hasOverride: Bool {
         [kvBudgetSource, maxNumSeqsSource, maxModelLenSource, memoryCapSource].contains { $0.isOverride }
     }
+}
+
+extension GlobalLimits {
+    /// The swap limit is the figure the gateway chose from the memory of this Mac: no override and not set in the
+    /// config file. The API sends the resolved number plus `swap_limit_source`, no separate flag.
+    public var swapLimitIsAutomatic: Bool { swapLimitSource == .default && swapLimitBytes > 0 }
 }
 
 public struct LimitsSnapshot: Codable, Sendable, Equatable {

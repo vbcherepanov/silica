@@ -135,6 +135,8 @@ struct ModelCardView: View {
 
                     FitLine(model: model)
 
+                    if store.offersThinking(model) { ThinkingRow(model: model, store: store) }
+
                     ActionsRow(model: model, store: store)
 
                     if let failure = store.failures[model.id] {
@@ -217,5 +219,26 @@ struct ActionsRow: View {
             .disabled(!enabled(.activate)).help(Strings.hintActivate)
         }
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Sets how much the model thinks by default; the gateway reads it when the server starts.
+private struct ThinkingRow: View {
+    let model: Model
+    let store: ModelsViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker(
+                "Thinking",
+                selection: Binding(
+                    get: { store.thinking(for: model) }, set: { store.setThinking($0, for: model) })
+            ) {
+                ForEach(ThinkingChoice.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu).fixedSize()
+            Text("Models without a thinking mode ignore this. Takes effect when the server starts.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

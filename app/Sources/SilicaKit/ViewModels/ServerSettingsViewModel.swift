@@ -18,6 +18,8 @@ public struct EngineRuntimeSummary: Equatable, Sendable {
 @Observable
 public final class ServerSettingsViewModel {
     public var draft: ServeSettings
+    /// The allowed host names as typed; parsed when saving.
+    public var allowedHostsText: String
     public private(set) var message: String?
     public private(set) var error: String?
 
@@ -37,7 +39,9 @@ public final class ServerSettingsViewModel {
         self.readiness = readiness
         bundled = runtime.locate()
         self.environment = environment
-        draft = store.load()
+        let stored = store.load()
+        draft = stored
+        allowedHostsText = stored.allowedHosts.joined(separator: ", ")
     }
 
     /// The runtime the server would use with the Python field as it stands now; same order as the start check.
@@ -91,12 +95,17 @@ public final class ServerSettingsViewModel {
         message = nil
         error = nil
         do {
+            draft.allowedHosts = try ServeArguments.allowedHosts(from: allowedHostsText)
+            allowedHostsText = draft.allowedHosts.joined(separator: ", ")
             _ = try ServeArguments.plan(settings: draft, adminSocket: "", readiness: readiness())
         } catch {
             self.error = ModelsViewModel.message(of: error)
             return
         }
-        store.save(draft)
+        // Per-model settings are edited on the model cards, not here: keep what is stored.
+        var stored = draft
+        stored.modelOverrides = store.load().modelOverrides
+        store.save(stored)
         message = Loc.tr("Server settings saved. Restart the server to apply them.")
         onSaved()
     }

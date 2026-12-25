@@ -51,6 +51,71 @@ import Testing
         #expect(args.filter { $0 == "-models-dir" }.count == 2)
     }
 
+    @Test func swapLimitIsLeftToTheGatewayUnlessSet() throws {
+        #expect(!(try plan(ServeSettings()).arguments.contains("-swap-limit")))
+        var s = ServeSettings()
+        s.swapLimitGiB = 2
+        let args = try plan(s).arguments
+        let index = try #require(args.firstIndex(of: "-swap-limit"))
+        #expect(args[index + 1] == "2048MiB")
+    }
+
+    @Test func savedLegacyDefaultSwapLimitBecomesAutomatic() throws {
+        let legacy = try JSONDecoder().decode(ServeSettings.self, from: Data(#"{"swapLimitGiB":1}"#.utf8))
+        #expect(legacy.swapLimitGiB == nil)
+        let chosen = try JSONDecoder().decode(ServeSettings.self, from: Data(#"{"swapLimitGiB":4}"#.utf8))
+        #expect(chosen.swapLimitGiB == 4)
+        let off = try JSONDecoder().decode(ServeSettings.self, from: Data(#"{"swapLimitGiB":0}"#.utf8))
+        #expect(off.swapLimitGiB == 0)
+    }
+
+    @Test func allowedHostsAreNotPassedWhenEmpty() throws {
+        #expect(!(try plan(ServeSettings()).arguments.contains("-allowed-hosts")))
+    }
+
+    @Test func allowedHostsArePassedOneFlagPerNameAfterTheNetworkFlags() throws {
+        var s = ServeSettings()
+        s.allowCIDRs = ["10.0.0.0/8"]
+        s.allowedHosts = ["host.docker.internal"]
+        let one = try plan(s).arguments
+        let index = try #require(one.firstIndex(of: "-allowed-hosts"))
+        #expect(one[index + 1] == "host.docker.internal" && index > one.firstIndex(of: "-allow-cidr") ?? .max)
+        s.allowedHosts = ["host.docker.internal", "mac.local", "192.168.1.5"]
+        let several = try plan(s).arguments
+        let tail = Array(several.suffix(6))
+        #expect(
+            tail == ["-allowed-hosts", "host.docker.internal", "-allowed-hosts", "mac.local", "-allowed-hosts", "192.168.1.5"])
+    }
+
+    @Test func allowedHostsSurviveARoundTripAndOldSettingsDecodeWithout() throws {
+        var s = ServeSettings()
+        s.allowedHosts = ["a.test", "b.test"]
+        let back = try JSONDecoder().decode(ServeSettings.self, from: JSONEncoder().encode(s))
+        #expect(back == s)
+        let old = try JSONDecoder().decode(ServeSettings.self, from: Data(#"{"port":9000}"#.utf8))
+        #expect(old.allowedHosts.isEmpty && old.port == 9000)
+    }
+
+    @Test func allowedHostsAreTrimmedLowercasedAndDeduplicated() throws {
+        let names = try ServeArguments.allowedHosts(
+            from: " Host.Docker.Internal, mac.local\n192.168.1.5  host.docker.internal,,\t::1 FE80::1 ")
+        #expect(names == ["host.docker.internal", "mac.local", "192.168.1.5", "::1", "fe80::1"])
+        #expect(try ServeArguments.allowedHosts(from: " ,\n ").isEmpty)
+    }
+
+    @Test(arguments: [
+        "http://host", "host:8080", "host/path", "*.local", "*", "-bad.test", "bad-.test", "a..b", "host.", "under_score",
+        "[::1]", "münchen.test", "1.2.3.4:80", "a?b",
+    ])
+    func badAllowedHostsNameTheFirstBadValue(_ bad: String) {
+        #expect(throws: ServeSettingsError.invalidAllowedHost(bad)) {
+            try ServeArguments.allowedHosts(from: "good.test \(bad) other.test")
+        }
+        var s = ServeSettings()
+        s.allowedHosts = [bad]
+        #expect(throws: ServeSettingsError.invalidAllowedHost(bad)) { try plan(s) }
+    }
+
     @Test(arguments: ["", "bad host", "h;rm", "http://h"])
     func badHosts(_ host: String) {
         var s = ServeSettings()

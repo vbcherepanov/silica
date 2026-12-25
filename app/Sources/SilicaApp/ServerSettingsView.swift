@@ -60,14 +60,20 @@ struct ServerSettingsView: View {
                 Text("Leave both empty to use the local CA made on the Network screen.")
                     .font(.caption).foregroundStyle(.secondary)
                 CIDRField(title: "Allowed client networks", values: $model.draft.allowCIDRs)
+                TextField("Allowed host names", text: $model.allowedHostsText, prompt: Text("host.docker.internal"))
+                Text(
+                    "Extra names the server answers to, for example host.docker.internal for containers. Requests under these names always need an API token."
+                )
+                .font(.caption).foregroundStyle(.secondary)
             }
             Section("Memory and load") {
                 NumberRow(
                     title: "Memory utilization", value: $model.draft.memoryUtilization, unit: "of RAM (0.1 to 0.95)")
                 OptionalNumberRow(
                     title: "Memory limit", value: $model.draft.memoryLimitGiB, unit: "GiB, overrides utilization")
-                NumberRow(
-                    title: "Swap growth limit", value: $model.draft.swapLimitGiB, unit: "GiB, 0 turns the check off")
+                OptionalNumberRow(
+                    title: "Swap growth limit", value: $model.draft.swapLimitGiB,
+                    unit: "GiB, 0 turns the check off")
                 Stepper(
                     Loc.format("Parallel sequences: %1$lld", model.draft.maxNumSeqs), value: $model.draft.maxNumSeqs,
                     in: 1...1024)

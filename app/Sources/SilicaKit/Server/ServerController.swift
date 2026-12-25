@@ -49,6 +49,7 @@ public final class ServerController {
     private let adminSocket: @MainActor () -> String
     private let probe: @Sendable () async -> Bool
     private let preflight: any StartPreflight
+    private let modelsConfigFile: (@MainActor () -> URL)?
     private let sleep: EventStreamRunner.Sleep
     private let grace: Double
     private let startTimeout: Double
@@ -66,6 +67,7 @@ public final class ServerController {
         readiness: @escaping @MainActor () -> NetworkReadiness = { NetworkReadiness() },
         settings: @escaping @MainActor () -> ServeSettings, adminSocket: @escaping @MainActor () -> String,
         probe: @escaping @Sendable () async -> Bool, preflight: any StartPreflight = SkippedPreflight(),
+        modelsConfigFile: (@MainActor () -> URL)? = nil,
         sleep: @escaping EventStreamRunner.Sleep = { try await Task.sleep(for: .seconds($0)) },
         grace: Double = ServerController.terminationGraceSeconds,
         startTimeout: Double = ServerController.startTimeoutSeconds,
@@ -79,6 +81,7 @@ public final class ServerController {
         self.adminSocket = adminSocket
         self.probe = probe
         self.preflight = preflight
+        self.modelsConfigFile = modelsConfigFile
         self.sleep = sleep
         self.grace = grace
         self.startTimeout = startTimeout
@@ -128,7 +131,9 @@ public final class ServerController {
         }
         guard mine == generation, state == .starting else { return false }
         do {
-            plan = try ServeArguments.plan(settings: config, adminSocket: adminSocket(), readiness: readiness())
+            let modelsConfig = try modelsConfigFile.flatMap { try ModelsConfigFile.sync(settings: config, at: $0()) }
+            plan = try ServeArguments.plan(
+                settings: config, adminSocket: adminSocket(), readiness: readiness(), modelsConfig: modelsConfig)
             let started = try launcher.launch(
                 executable: executable, arguments: plan.arguments, environment: childEnvironment)
             launchedPort = plan.port

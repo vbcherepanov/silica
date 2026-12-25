@@ -94,6 +94,38 @@ import Testing
         #expect(vm.error == ServeSettingsError.invalidPort.errorDescription && store.load().port == 8000)
     }
 
+    @Test func allowedHostsAreNormalisedAndSaved() {
+        let (vm, store) = make()
+        var saved = 0
+        vm.onSaved = { saved += 1 }
+        vm.allowedHostsText = "Host.Docker.Internal mac.local, host.docker.internal"
+        vm.save()
+        #expect(vm.error == nil && saved == 1)
+        #expect(store.load().allowedHosts == ["host.docker.internal", "mac.local"])
+        #expect(vm.allowedHostsText == "host.docker.internal, mac.local")
+        #expect(vm.message == "Server settings saved. Restart the server to apply them.")
+    }
+
+    @Test func allowedHostsStartFromTheStoredList() {
+        var settings = ServeSettings()
+        settings.allowedHosts = ["a.test", "b.test"]
+        let (vm, _) = make(settings)
+        #expect(vm.allowedHostsText == "a.test, b.test")
+    }
+
+    @Test func invalidAllowedHostIsNotSaved() {
+        var settings = ServeSettings()
+        settings.allowedHosts = ["keep.test"]
+        let (vm, store) = make(settings)
+        var saved = 0
+        vm.onSaved = { saved += 1 }
+        vm.allowedHostsText = "ok.test http://bad.test"
+        vm.save()
+        #expect(vm.error == ServeSettingsError.invalidAllowedHost("http://bad.test").errorDescription)
+        #expect(vm.error?.contains("http://bad.test") == true && vm.message == nil)
+        #expect(store.load().allowedHosts == ["keep.test"] && saved == 0)
+    }
+
     @Test func modelDirectoriesAreDeduplicated() {
         let (vm, _) = make()
         vm.addModelDirectory(" /m ")

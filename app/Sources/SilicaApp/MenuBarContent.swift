@@ -123,6 +123,9 @@ struct MenuBarContent: View {
                 Divider()
                 PanelErrorLine(text: reason) { panel.openServerLog() }
             }
+            Divider()
+            Link(destination: AppLink.source) { Label("Star on GitHub", systemImage: "star") }
+                .buttonStyle(.plain).font(.callout).help("Open the repository on GitHub")
         }
         .padding(14)
         .frame(width: 340)

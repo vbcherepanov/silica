@@ -93,6 +93,7 @@ struct UnavailableClient: AdminClient {
     func resetGlobalLimits() async throws -> GlobalLimitsChange { throw error }
     func setModelLimits(id: String, _ patch: ModelLimitsPatch) async throws -> ModelLimitsChange { throw error }
     func resetModelLimits(id: String) async throws -> ModelLimitsChange { throw error }
+    func resetCalibration() async throws -> LimitsSnapshot { throw error }
     func events() -> AsyncThrowingStream<AdminStreamEvent, any Error> {
         AsyncThrowingStream { $0.finish(throwing: error) }
     }
@@ -210,7 +211,7 @@ public final class AppModel {
         self.dependencies = dependencies
         self.socketOverride = socketOverride
         let placeholder = UnavailableClient(error: .configuration(Loc.tr("Not connected")))
-        let models = ModelsViewModel(client: placeholder)
+        let models = ModelsViewModel(client: placeholder, serveStore: dependencies.serveStore)
         self.models = models
         live = LiveViewModel(client: placeholder, models: models)
         requests = RequestsViewModel(client: placeholder)
@@ -237,7 +238,8 @@ public final class AppModel {
         }
         let controller = ServerController(
             launcher: dependencies.launcher, locator: dependencies.locator, readiness: readiness,
-            settings: { store.load() }, adminSocket: socketPath, probe: probe, preflight: dependencies.preflight)
+            settings: { store.load() }, adminSocket: socketPath, probe: probe, preflight: dependencies.preflight,
+            modelsConfigFile: { URL(fileURLWithPath: stateDirectory()).appendingPathComponent("models.json") })
         server = controller
         let holder = WeakModel()
         self.holder = holder
@@ -654,7 +656,7 @@ public final class AppModel {
         routing.stop()
         let client = makeClient()
         self.client = client
-        let models = ModelsViewModel(client: client)
+        let models = ModelsViewModel(client: client, serveStore: dependencies.serveStore)
         self.models = models
         live = LiveViewModel(client: client, models: models)
         live.onDownloads = { [downloads] in downloads.apply($0) }

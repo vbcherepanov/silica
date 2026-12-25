@@ -18,6 +18,11 @@ enum LimitsFixtures {
          "hard_limit_bytes":8068792320,"minimum_bytes":2156723200,"footprint_actual_bytes":5300000000,
          "reload_required":false,"active_kv_budget_bytes":6442450944,"active_hard_limit_bytes":8068792320}
         """
+    /// A gateway with automatic sizing: the same model with the new keys.
+    static let autoModel = model.replacingOccurrences(
+        of: #""reload_required":false"#,
+        with: #""reload_required":false,"kv_shrunk_to_fit":true,"sizing":"auto","sizing_basis":"calibrated","#
+            + #""limit_kills":2,"pressure_kills":1,"minimum_kv_budget_bytes":134217728,"kernel_limit_bytes":0"#)
     static let snapshot = #"{"global":\#(global),"models":[\#(model)]}"#
     static let globalChange =
         #"{"limits":\#(global),"applies":"immediate","pending_until_idle":true,"evicting":["other"]}"#
@@ -34,6 +39,47 @@ enum LimitsFixtures {
         let model = try #require(value.models.first)
         #expect(model.maxNumSeqsSource == .config && model.memoryCapBytes == nil && model.maxModelLen == 0)
         #expect(!model.hasOverride)
+    }
+
+    @Test func oldServerKeepsSafeDefaults() throws {
+        let model = try #require(try LimitsFixtures.snapshotValue().models.first)
+        #expect(!model.kvShrunkToFit && model.sizing == nil && model.sizingBasis == nil)
+        #expect(model.limitKills == 0 && model.pressureKills == 0 && model.minimumKVBudgetBytes == nil)
+        #expect(!model.isMeasured && !model.isPrior)
+        #expect(LimitsViewModel.minKVBudgetBytes(of: model) == LimitsViewModel.fallbackMinKVBudgetBytes)
+        #expect(LimitsViewModel.sizingText(model) == nil && LimitsViewModel.killsText(model) == nil)
+    }
+
+    @Test func newServerFieldsDecode() throws {
+        let model = try decode(ModelLimits.self, LimitsFixtures.autoModel)
+        #expect(model.kvShrunkToFit && model.sizing == .auto && model.sizingBasis == .calibrated)
+        #expect(model.limitKills == 2 && model.pressureKills == 1 && model.minimumKVBudgetBytes == 134_217_728)
+        #expect(model.isMeasured && !model.isPrior)
+        #expect(LimitsViewModel.minKVBudgetBytes(of: model) == 134_217_728)
+        #expect(LimitsViewModel.sizingText(model) != nil && LimitsViewModel.killsText(model) != nil)
+    }
+
+    @Test func unknownSizingValuesDoNotFail() throws {
+        let json = LimitsFixtures.autoModel.replacingOccurrences(of: "calibrated", with: "learned")
+            .replacingOccurrences(of: #""auto""#, with: #""adaptive""#)
+        let model = try decode(ModelLimits.self, json)
+        #expect(model.sizing == .unknown && model.sizingBasis == .unknown && !model.isMeasured)
+    }
+
+    @Test func zeroMinimumMeansAnyBudgetAboveZero() throws {
+        let json = LimitsFixtures.autoModel.replacingOccurrences(of: "134217728", with: "0")
+        let model = try decode(ModelLimits.self, json)
+        #expect(LimitsViewModel.minKVBudgetBytes(of: model) == LimitsViewModel.absoluteMinKVBudgetBytes)
+    }
+
+    @Test func swapLimitIsAutomaticOnlyFromTheDefaultSource() throws {
+        var global = try decode(GlobalLimits.self, LimitsFixtures.global)
+        #expect(global.swapLimitIsAutomatic)
+        global.swapLimitSource = .config
+        #expect(!global.swapLimitIsAutomatic)
+        global.swapLimitSource = .default
+        global.swapLimitBytes = 0
+        #expect(!global.swapLimitIsAutomatic)
     }
 
     @Test func unknownSourceAndAppliesDoNotFail() throws {
@@ -65,6 +111,7 @@ enum LimitsFixtures {
             switch (request.method, request.target) {
             case (.get, "/admin/api/limits"): return StubTransport.json(200, LimitsFixtures.snapshot)
             case (_, "/admin/api/limits/global"): return StubTransport.json(200, LimitsFixtures.globalChange)
+            case (_, "/admin/api/limits/calibration"): return StubTransport.json(200, LimitsFixtures.snapshot)
             default: return StubTransport.json(200, LimitsFixtures.modelChange)
             }
         }
@@ -78,11 +125,13 @@ enum LimitsFixtures {
         modelPatch.memoryCapBytes = .clear
         _ = try await client.setModelLimits(id: "a/b", modelPatch)
         _ = try await client.resetModelLimits(id: "a/b")
+        _ = try await client.resetCalibration()
         let targets = transport.requests.map { "\($0.method.rawValue) \($0.target)" }
         #expect(
             targets == [
                 "GET /admin/api/limits", "PUT /admin/api/limits/global", "DELETE /admin/api/limits/global",
                 "PUT /admin/api/limits/models/a%2Fb", "DELETE /admin/api/limits/models/a%2Fb",
+                "DELETE /admin/api/limits/calibration",
             ])
         let body = try #require(transport.requests[1].body)
         #expect(String(decoding: body, as: UTF8.self) == #"{"utilization":0.6}"#)
@@ -119,6 +168,35 @@ enum LimitsFixtures {
         s.vm.globalDraft?.limitGiB = 9
         await s.vm.refresh()
         #expect(s.vm.globalDraft?.limitGiB == 9)
+    }
+
+    @Test func kvFloorComesFromTheServerAndOnlyChecksChangedValues() async throws {
+        let client = StubClient()
+        let model = try decode(ModelLimits.self, LimitsFixtures.autoModel)
+        let snapshot = LimitsSnapshot(global: try decode(GlobalLimits.self, LimitsFixtures.global), models: [model])
+        client.onLimits = { snapshot }
+        let vm = LimitsViewModel(client: { client }, reload: { _ in }, sleep: InstantSleeper().sleep)
+        vm.selectedModelID = "qwen"
+        await vm.refresh()
+        #expect(vm.modelProblems()["kv"] == nil)
+        vm.modelDraft?.kvGiB = 0.0625
+        #expect(vm.modelProblems()["kv"] != nil)
+        vm.modelDraft?.kvGiB = 0.125
+        #expect(vm.modelProblems()["kv"] == nil)
+    }
+
+    @Test func resettingMeasuredSizingAsksFirst() async throws {
+        let s = try make()
+        await s.vm.confirmCalibrationReset()
+        #expect(!s.client.calls.contains("resetCalibration"))
+        s.vm.requestCalibrationReset()
+        s.vm.cancelCalibrationReset()
+        await s.vm.confirmCalibrationReset()
+        #expect(!s.client.calls.contains("resetCalibration"))
+        s.vm.requestCalibrationReset()
+        await s.vm.confirmCalibrationReset()
+        #expect(s.client.calls.contains("resetCalibration") && !s.vm.pendingCalibrationReset)
+        #expect(s.vm.outcome != nil && s.vm.error == nil && s.vm.snapshot != nil)
     }
 
     @Test func percentOfPhysicalMemory() async throws {

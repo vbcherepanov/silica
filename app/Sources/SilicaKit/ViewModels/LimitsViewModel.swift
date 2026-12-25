@@ -48,7 +48,11 @@ public struct ModelLimitsDraft: Equatable, Sendable {
 @Observable
 public final class LimitsViewModel {
     nonisolated public static let refreshSeconds = 5.0
-    nonisolated public static let minKVBudgetBytes = 256 * 1024 * 1024
+    /// The smallest KV budget of a gateway that does not send `minimum_kv_budget_bytes` (older than automatic
+    /// sizing). A newer gateway states the figure per model, so this is only the fallback for that older one.
+    nonisolated public static let fallbackMinKVBudgetBytes = 256 * 1024 * 1024
+    /// Any KV budget above zero is valid when the gateway states a floor of 0.
+    nonisolated static let absoluteMinKVBudgetBytes = 1
     nonisolated public static let maxSeqs = 1024
     nonisolated public static let maxModelLen = 4_194_304
 
@@ -61,6 +65,8 @@ public final class LimitsViewModel {
     public var modelDraft: ModelLimitsDraft?
     public private(set) var fieldErrors: [String: String] = [:]
     public var pendingReload: String?
+    /// True while the user is asked to confirm forgetting the measured sizing.
+    public var pendingCalibrationReset = false
     public var selectedModelID: String? {
         didSet { if selectedModelID != oldValue { beginEditingSelected() } }
     }
@@ -227,9 +233,11 @@ public final class LimitsViewModel {
     public func modelProblems() -> [String: String] {
         guard let draft = modelDraft, let model = selectedModel, let global = snapshot?.global else { return [:] }
         var problems: [String: String] = [:]
-        if Usage.bytes(gib: draft.kvGiB) < Self.minKVBudgetBytes {
-            problems["kv"] = Loc.format(
-                "The KV budget must be at least %1$@.", Fmt.bytes(Self.minKVBudgetBytes))
+        let kv = Usage.bytes(gib: draft.kvGiB)
+        let minimumKV = Self.minKVBudgetBytes(of: model)
+        // A budget the user did not touch is never a problem: the gateway may have derived one below the floor.
+        if abs(kv - model.kvBudgetBytes) > 1024, kv < minimumKV {
+            problems["kv"] = Loc.format("The KV budget must be at least %1$@.", Fmt.bytes(minimumKV))
         }
         if draft.maxNumSeqs != model.maxNumSeqs, !(1...Self.maxSeqs).contains(draft.maxNumSeqs) {
             problems["seqs"] = Loc.format("Parallel requests: from 1 to %1$@.", Fmt.int(Self.maxSeqs))
@@ -250,6 +258,11 @@ public final class LimitsViewModel {
             }
         }
         return problems
+    }
+
+    /// The floor of the KV budget of `model`: the figure of the gateway, else the fallback of an older gateway.
+    nonisolated static func minKVBudgetBytes(of model: ModelLimits) -> Int {
+        max(model.minimumKVBudgetBytes ?? fallbackMinKVBudgetBytes, absoluteMinKVBudgetBytes)
     }
 
     private func modelPatch(_ draft: ModelLimitsDraft, _ model: ModelLimits) -> ModelLimitsPatch {
@@ -349,6 +362,54 @@ public final class LimitsViewModel {
     public func fieldError(_ key: String) -> String? { fieldErrors[key] }
 
     public func dismissOutcome() { outcome = nil }
+
+    // MARK: - Measured sizing
+
+    /// Where the plan of the next load comes from, in words; nil when the gateway does not say.
+    nonisolated public static func sizingText(_ model: ModelLimits) -> String? {
+        switch (model.sizing, model.sizingBasis) {
+        case (.some(.fixed), _), (_, .some(.fixed)): Loc.tr("Fixed allowances")
+        case (.some(.auto), .some(.calibrated)): Loc.tr("Measured on earlier loads")
+        case (.some(.auto), .some(.prior)): Loc.tr("Estimated from the weights; not measured yet")
+        default: nil
+        }
+    }
+
+    /// Kernel kills of the model, in words; nil while there were none.
+    nonisolated public static func killsText(_ model: ModelLimits) -> String? {
+        var parts: [String] = []
+        if model.limitKills > 0 {
+            parts.append(Loc.format("Stopped at its memory limit: %1$@.", Fmt.int(model.limitKills)))
+        }
+        if model.pressureKills > 0 {
+            parts.append(Loc.format("Stopped by memory pressure on the Mac: %1$@.", Fmt.int(model.pressureKills)))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    public func requestCalibrationReset() { pendingCalibrationReset = true }
+
+    public func cancelCalibrationReset() { pendingCalibrationReset = false }
+
+    public func confirmCalibrationReset() async {
+        guard pendingCalibrationReset else { return }
+        pendingCalibrationReset = false
+        busy = true
+        defer { busy = false }
+        do {
+            let next = try await client().resetCalibration()
+            snapshot = next
+            loaded = true
+            error = nil
+            outcome = LimitsOutcome(
+                headline: Loc.tr("Measured sizing was reset."),
+                detail: Loc.tr(
+                    "Models are planned from their weights again until they load. Loaded models keep running as they are."
+                ), reloadModels: [])
+        } catch {
+            self.error = ModelsViewModel.message(of: error)
+        }
+    }
 
     // MARK: - Reload after a per-model change
 

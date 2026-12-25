@@ -28,6 +28,8 @@ public protocol AdminClient: Sendable {
     func resetGlobalLimits() async throws -> GlobalLimitsChange
     func setModelLimits(id: String, _ patch: ModelLimitsPatch) async throws -> ModelLimitsChange
     func resetModelLimits(id: String) async throws -> ModelLimitsChange
+    /// Forgets what the engines measured; models are planned from their weights again.
+    func resetCalibration() async throws -> LimitsSnapshot
     /// Event stream: `.opened`, then `snapshot` / `model` events until it fails or is cancelled.
     func events() -> AsyncThrowingStream<AdminStreamEvent, any Error>
     /// The model-hub routes of the same gateway.
@@ -172,6 +174,10 @@ public struct HTTPAdminClient: AdminClient {
 
     public func resetModelLimits(id: String) async throws -> ModelLimitsChange {
         try await delete("/limits/models/\(Self.encodeSegment(id))")
+    }
+
+    public func resetCalibration() async throws -> LimitsSnapshot {
+        try await delete("/limits/calibration")
     }
 
     private func delete<T: Decodable>(_ path: String) async throws -> T {

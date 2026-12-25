@@ -239,6 +239,11 @@ final class StubClient: AdminClient, @unchecked Sendable {
         return try await onSetModel(id, ModelLimitsPatch())
     }
 
+    func resetCalibration() async throws -> LimitsSnapshot {
+        record("resetCalibration")
+        return try await onLimits()
+    }
+
     func events() -> AsyncThrowingStream<AdminStreamEvent, any Error> {
         record("events")
         return onEvents()
