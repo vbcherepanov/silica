@@ -22,6 +22,7 @@ silica version
 | `--port` | `8000` | |
 | `--api-key KEY` (repeatable) | – | config tokens for `/v1/*` (see "Tokens"); none and no managed tokens = open, loopback only |
 | `--tls-cert FILE`, `--tls-key FILE` | – | operator-supplied certificate and key (PEM); reloaded when the files change |
+| `--allowed-hosts NAME` (repeatable) | – | extra `Host` name to accept, such as `host.docker.internal`; added to `server.allowed_hosts`. A request under such a name always needs a token |
 | `--allow-cidr CIDR` (repeatable) | – | accept only these client networks (loopback is always allowed) |
 | `--admin-socket PATH` | `~/Library/Application Support/silica/admin.sock` | Unix socket of the admin API; empty disables it |
 | `--hub-url URL` | `https://huggingface.co` (env `SILICA_HUB_URL`) | model hub base URL; HTTPS unless loopback, see "Model hub" |
@@ -29,23 +30,34 @@ silica version
 | `--models-dir DIR` (repeatable) | – | every sub-directory with `config.json` or `*.safetensors` becomes a model, id = directory name |
 | `--gpu-memory-utilization F` | `0.70` | fraction of physical RAM all engines together may use |
 | `--memory-limit SIZE` | – | absolute alternative, e.g. `40GiB` |
-| `--swap-limit SIZE` | `1GiB` | max growth of system swap usage while requests are running, measured from the last idle sample (see "Swap limit"); `0` disables the check |
+| `--swap-limit SIZE` | `auto` | max growth of system swap usage while requests are running, measured from the last idle sample (see "Swap limit"); `auto` is 1/64 of physical memory (`1GiB` with `--sizing fixed`); `0` disables the check |
+| `--sizing auto\|fixed` | `auto` | where byte amounts come from: the machine, the model and measurements, or the fixed allowances (see "Automatic sizing") |
+| `--offload auto\|on\|off` | `auto` | experts of mixture-of-experts models on disk behind a cache in memory; `auto`: only for a model that does not fit the memory limit (see "Expert offload") |
+| `--offload-cache SIZE` | derived | size of that expert cache; default: all the room the limit leaves next to the KV budget |
 | `--require-available-memory` | `true` | refuse to load a model larger than the memory available right now (`=false` switches it off) |
 | `--max-model-len N` | model default | |
 | `--max-num-seqs N` | `32` | |
-| `--kv-budget SIZE` | `min(8GiB, 25% of limit)` | KV memory per engine; when unset, derived per model (see "Default KV budget") |
+| `--kv-budget SIZE` | `25% of limit` | KV memory per engine; when unset, derived per model (see "Default KV budget") |
 | `--compute-dtype MODE` | engine default (`auto`) | text models: activation dtype `native`, `float16` or `auto`; not passed to the engine while unset |
 | `--vision-dtype MODE` | engine default (`auto`) | vision models: `auto`, `float16` or `native` (config: `modalities.engine.vision_dtype`) |
 | `--moe-active-experts N` | trained number | experimental, mixture-of-experts text models: experts per token; `0` = unset |
 | `--moe-rescale MODE` | engine default (`none`) | experimental, MoE text models: `none` or `token-alpha` |
-| `--draft MODE` | engine default (`lookup`) | text models: prompt-lookup drafting `off` or `lookup`; not passed while unset |
+| `--draft MODE` | engine default (`lookup`) | text models: prompt-lookup drafting `off` or `lookup`; vision models: `off` keeps the MTP head unloaded; not passed while unset |
+| `--thinking-budget auto\|off\|N` | `auto` | chat and vision models: default reasoning token budget. `auto` is half of what the request may generate, `off` no limit, N >= 0 a number of tokens (0 allows no reasoning); not passed while unset, and the engine then uses `auto` |
 | `--draft-seeded[=false]` | engine default (`false`) | text models: also draft requests with a seed and temperature above 0; not passed unless the flag is given |
+| `--fast-path[=false]` | engine default (`true`) | chat and vision models: fused fast path; not passed unless the flag is given (see "Vision, MTP and fast-path options") |
+| `--mtp-sampling MODE`, `--mtp-draft-vocab MODE` | engine default (`speculative`, `full`) | vision models with an MTP head; not passed while unset |
+| `--mtp-wide-verify[=false]`, `--qsa-prealloc-index[=false]`, `--mtp-head-prefill[=false]`, `--mtp-cost-recovery[=false]`, `--mtp-seeded[=false]` | engine default (`true`) | vision models (Qwen4 / MTP head); not passed unless the flag is given |
+| `--vision-prefill-plain[=false]`, `--ngram-readahead[=false]` | engine default (`true`) | vision models (Qwen4); not passed unless the flag is given |
+| `--ngram-resident-scales[=false]` | `auto` | vision models (Qwen4) whose probe reports `ngram_scales_bytes`; unset, the gateway decides and always passes an explicit value (see "N-gram scales") |
+| `--vision-prefill-tokens auto\|N`, `--vision-checkpoint-tokens auto\|N` | `auto` | vision models; `auto` leaves the value to the engine (2048, the prefill step lowered to what the working memory holds), a number is used as given; N ranges in "Vision, MTP and fast-path options"; passed only as a number (`--vision-checkpoint-tokens 0` is a value) |
+| `--vision-prefill-rows N` | engine default (`2`) | vision models; not passed while unset |
 | `--max-queue N` | `512` | requests waiting in the gateway (all models) before 503 |
 | `--request-timeout D` | `10m` | whole-request deadline |
 | `--idle-ttl D` | `0` (never) | unload a model idle this long |
 | `--cache-dir DIR` | `~/.cache/silica` | prefix cache root, one sub-directory per model |
-| `--cache-disk SIZE` | `48GiB` | per-model disk tier limit; `0` disables the disk tier |
-| `--engine-python PATH` | env `SILICA_ENGINE_PYTHON` | interpreter that has `silica_engine` installed |
+| `--cache-disk SIZE\|auto` | `auto` | per-model disk tier limit; `0` disables the disk tier; `auto` (also the default) sizes it from free disk; unset, sized from the free space of the cache volume at every engine start (see "Prefix-cache disk budget") |
+| `--engine-python PATH` | env `SILICA_ENGINE_PYTHON` | interpreter that has `silica_engine` installed; when none of flag, YAML `engine.python` and env is set, the runtime shipped next to the binary is used (see below) |
 | `--log-level` | `info` | |
 
 ## Config file
@@ -61,26 +73,29 @@ server:
   write_timeout: 30s          # deadline of every single response write/flush; 0 disables
   # tls: {cert_file: /etc/silica/server.crt, key_file: /etc/silica/server.key, min_version: "1.3"}
   # allow_cidrs: []           # global allow-list of client networks; empty = everybody; loopback always allowed
-  # allowed_hosts: []         # extra Host names accepted on a network bind
+  # allowed_hosts: []         # extra Host names accepted; a request under one of them always needs a token
   # auth: {max_failures: 10, window: 1m, lockout: 1m, max_lockout: 1h}
   # max_connections: 1024
 memory:
   utilization: 0.70          # or: limit: 40GiB
-  swap_limit: 1GiB           # 0 disables; this is NOT the model-swapping `swap:` section below
+  sizing: auto               # or fixed: the fixed allowances; see "Automatic sizing"
+  swap_limit: auto           # 1/64 of physical memory (1GiB with sizing: fixed); a size sets it; 0 disables;
+                             # this is NOT the model-swapping `swap:` section below
   require_available: true    # load admission by really available memory
 engine:
   python: /path/to/engine/.venv/bin/python
   cache_dir: ~/.cache/silica
-  cache_disk: 48GiB
+  # cache_disk: 48GiB   # a size, 0 (disk tier off) or auto (default, free-space based); anything else is a config error
   load_timeout: 5m
   standby: 1            # engines kept started per interpreter and tier (imports done), 0 = every load starts cold
   standby_tiers: 3      # at most this many kernel-limit classes per interpreter
   standby_idle: 10m     # a tier nobody loaded a model from for this long loses its standbys
   probe_timeout: 20s         # one `--probe` of a model folder
   probe_concurrency: 4
-  defaults: {max_num_seqs: 32, kv_budget: 8GiB, max_lanes: 2}
+  defaults: {max_num_seqs: 32, kv_budget: 6GiB, max_lanes: 2}
   # Optional engine defaults, not passed while unset: compute_dtype (native|float16|auto), moe_active_experts (N),
-  # moe_rescale (none|token-alpha), draft (off|lookup), draft_seeded (bool); a model's own keys of the same names win. See "Dtype and MoE options".
+  # moe_rescale (none|token-alpha), draft (off|lookup), draft_seeded (bool), thinking_budget (auto|off|N >= 0), fast_path (bool); a model's own keys of the same names win. See "Dtype and MoE options".
+  # The vision and MTP options (mtp_sampling, ..., vision_prefill_rows, incl. mtp_seeded and ngram_resident_scales: true|false, unset = auto) are set under modalities.engine and per model; see "Vision, MTP and fast-path options".
 models_dir: [/path/to/models]
 models:
   - id: qwen3-1.7b
@@ -93,11 +108,12 @@ models:
     kv_budget: 6GiB
     chat_template_kwargs: {enable_thinking: false}
     compute_dtype: float16   # also vision_dtype, moe_active_experts, moe_rescale, draft, draft_seeded
+    offload: auto            # or on / off; offload_cache: 8GiB sets the expert cache; also in engine.defaults
 default_model: qwen3-1.7b
 hub:                         # optional; see "Model hub" for every key
   url: https://huggingface.co
   max_downloads: 2
-  min_free: 1GiB
+  min_free: auto             # 1% of the models volume; a size sets it
 routing:                     # optional; see "Routing rules"
   enabled: true
   min_dwell: 1m
@@ -113,7 +129,7 @@ swap:
 
 ### Dtype and MoE options
 
-Six engine load options can be set per model and as a default. A model's own value wins over the default;
+Seven engine load options can be set per model and as a default. A model's own value wins over the default;
 a value that is not set is not passed, so the engine keeps its own default and behaviour is unchanged.
 
 | Option | Values | Default scope | Engine flag |
@@ -122,17 +138,46 @@ a value that is not set is not passed, so the engine keeps its own default and b
 | `vision_dtype` | `auto`, `float16`, `native` | `modalities.engine.vision_dtype`, `--vision-dtype` | `--vision-dtype` (vision models) |
 | `moe_active_experts` | integer >= 1 (`0` = unset); the engine checks it against the model's expert count | `engine.defaults.moe_active_experts`, `--moe-active-experts` | `--moe-active-experts` (experimental) |
 | `moe_rescale` | `none`, `token-alpha` | `engine.defaults.moe_rescale`, `--moe-rescale` | `--moe-rescale` (experimental, needs the engine fast path) |
-| `draft` | `off`, `lookup` | `engine.defaults.draft`, `--draft` | `--draft` (text models) |
+| `draft` | `off`, `lookup` | `engine.defaults.draft`, `--draft` | `--draft` (text and vision models) |
 | `draft_seeded` | `true`, `false` | `engine.defaults.draft_seeded`, `--draft-seeded` | `--draft-seeded` / `--no-draft-seeded` |
+| `thinking_budget` | `auto`, `off` or integer >= 0 (`0` is a value; unset is not passed and the engine uses `auto`) | `engine.defaults.thinking_budget`, models[].`thinking_budget`, `--thinking-budget` | `--thinking-budget` (text and vision models) |
 
 They travel as command-line flags, or as the same keys of the `load` frame when a standby engine takes the
 model. Which ones a model's engine gets depends on its kind: a chat model gets `compute_dtype`, the MoE and the
-draft options, a vision model only `vision_dtype`, other kinds none; a model of unknown kind (not yet probed or
+draft options, a vision model `vision_dtype` and `draft` (`off` keeps its MTP head unloaded), other kinds none; a model of unknown kind (not yet probed or
 loaded) gets whatever is set. Config validation (exit 2, naming the field) rejects an unknown mode, a negative
-`moe_active_experts`, and MoE or draft options on a model whose configured `kind` is not `auto` or `chat`.
+`moe_active_experts` or `thinking_budget`, MoE options or `draft_seeded` on a model whose configured `kind` is not `auto` or `chat`, and `draft` or a `thinking_budget` on a model whose `kind` is not `auto`, `chat` or `vision`.
 `GET /admin/api/models` shows the effective values per model as `engine_options`
-(`compute_dtype`, `vision_dtype`, `moe_active_experts` (null = trained number), `moe_rescale`, `draft`, `draft_seeded`, and `set`, the
-flags actually passed).
+(`compute_dtype`, `vision_dtype`, `moe_active_experts` (null = trained number), `moe_rescale`, `offload` (`on` or `off` as resolved for the next load), `offload_auto`, `offload_available` (false: the model has no experts that can stay on disk), `offload_cache_bytes`, `draft`, `draft_seeded`, `thinking_budget` (a number, "auto" or "off"; null = unset, the engine uses auto), and `set`, the
+flags actually passed). The same object also carries the effective `fast_path` and the vision options of the next
+section (engine default when unset); their flags appear in `set` too.
+
+### Vision, MTP and fast-path options
+
+Twelve more engine load options follow the same rules as above: a model's own value wins over the default, unset is
+not passed (the engine default applies), booleans are rendered `--name` / `--no-name` (JSON booleans in the `load`
+frame), and they are set under `modalities.engine` (default of all vision models) and `models[]` (one model), except
+`fast_path`, which is `engine.defaults.fast_path` and `models[].fast_path`. A chat model gets only `fast_path` of them,
+a vision model gets all of them, other kinds none; a model of unknown kind gets what is set. Config validation
+(exit 2, naming the field) rejects an unknown mode and an out-of-range number; it does not reject them by kind.
+"Changes outputs" says what the option does to the answer.
+
+| Option / flag | Values, default | Changes outputs |
+|---|---|---|
+| `mtp_sampling` / `--mtp-sampling` | `speculative` (default), `match`: how a sampled answer treats the MTP head's guesses | `speculative` no (keeps the model's distribution); `match`: sampling stream |
+| `mtp_draft_vocab` / `--mtp-draft-vocab` | `full` (default), `short`: output matrix the head multiplies for a greedy guess | no (only the acceptance of guesses) |
+| `mtp_wide_verify` / `--[no-]mtp-wide-verify` | bool, default `true`: check a guessed block at long context in one pass | rounding only |
+| `qsa_prealloc_index` / `--[no-]qsa-prealloc-index` | bool, default `true`: Qwen4 indexer keys in an in-place buffer | no |
+| `mtp_head_prefill` / `--[no-]mtp-head-prefill` | bool, default `true`: the head reads the end of the prompt first | no (only the guesses) |
+| `vision_prefill_plain` / `--[no-]vision-prefill-plain` | bool, default `true`: gate projections of a long chunk multiplied whole | rounding only (the engine checks it at load) |
+| `ngram_readahead` / `--[no-]ngram-readahead` | bool, default `true`: read the next chunk's n-gram rows early | no |
+| `mtp_cost_recovery` / `--[no-]mtp-cost-recovery` | bool, default `true`: the MTP draft policy forgets a cost estimate for deeper guesses that it no longer measures, so one slow pass cannot hold the draft depth at one guess until the engine restarts; `false` keeps the estimate as measured (the behaviour of 0.2.1) | no (only the guesses) |
+| `mtp_seeded` / `--[no-]mtp-seeded` | bool, default `true`: requests with a seed keep MTP drafting; `false` restores the old behaviour | no |
+| `ngram_resident_scales` / `--[no-]ngram-resident-scales` | `auto` (default, unset), `true`, `false`: n-gram scales and biases kept in memory (2.56 GB on the 35B model); see "N-gram scales" | no |
+| `fast_path` / `--[no-]fast-path` | bool, default `true`: fused fast path of chat and vision models | rounding only |
+| `vision_prefill_tokens` / `--vision-prefill-tokens` | `auto` (default, also unset) or 64..32768: prompt tokens per prefill step. `auto` is 2048 lowered by the engine to what its working memory holds; a number, 2048 included, is used as given. `auto` in `models[]` overrides a number of `modalities.engine` | no |
+| `vision_checkpoint_tokens` / `--vision-checkpoint-tokens` | `auto` (default, also unset: 2048), `0` or 8..1048576; `0` is passed (only the checkpoint at the end of a prompt) | no |
+| `vision_prefill_rows` / `--vision-prefill-rows` | integer >= 1 (`0` = unset), default `2`: prompts prefilled together | no |
 
 Sizes accept `KiB/MiB/GiB` and `KB/MB/GB`. Durations use Go syntax. Invalid config = exit 2 with
 a message naming the field.
@@ -142,8 +187,12 @@ a message naming the field.
 States: `unloaded → loading → ready → draining → stopping → unloaded`, plus `failed`
 (load error or crash; the error text is kept; the next request retries the load).
 
+What follows in this section and in "Limits" is the arithmetic of `memory.sizing: fixed`. With the default
+`memory.sizing: auto` the same quantities exist but are derived instead of fixed: see "Automatic sizing" for
+what replaces each of them.
+
 Footprint of a model = `sum(*.safetensors in path) × 1.05 + kv_budget + 512MiB scratch + 1GiB
-process overhead`. The engine is started with `--hard-limit-bytes = footprint` (the kernel kills
+process overhead` (the weights exclude the n-gram scales while those are not resident, see "N-gram scales"). The engine is started with `--hard-limit-bytes = footprint` (the kernel kills
 the process when its whole footprint — resident + compressed + swapped, CPU and GPU — exceeds it),
 `--memory-limit-bytes = footprint − 1GiB` (MLX memory: weights + KV + scratch) and
 `--swap-limit-bytes = memory.swap_limit`. The swap flag is always passed, also as `0`: the engine
@@ -185,7 +234,8 @@ finishes starts the replacement (its imports would compete with the weights for 
 lower it afterwards (`memorystatus_control` answers EPERM for the process itself and for its parent; verified), so
 a standby carries the limit of its tier for life. A standby may serve a model only when its ceiling `C` covers
 the model's own hard limit `L` within the bound `L <= C <= min(max(1.25 x L, L + 1 GiB), L + 2 GiB)` (L in whole
-MiB); otherwise the model starts cold with its exact limit. A standby that still declines the load (`refused` frame:
+MiB; with `sizing: auto` the two byte amounts are 1/64 and 1/32 of physical memory and the 256 MiB grid below is
+1/64 of the largest power of two not above `L`, see "Automatic sizing"); otherwise the model starts cold with its exact limit. A standby that still declines the load (`refused` frame:
 its own check of the ceiling) goes back to the pool and the model starts cold; the reason is logged. The gateway clusters the hard limits of the known models of an interpreter into at most
 `engine.standby_tiers` (default 3) tiers: as few clusters as possible, each ceiling the largest limit of its cluster
 rounded up to 256 MiB (in whole MiB, as the kernel takes it), every member within the bound; when more tiers are
@@ -195,7 +245,8 @@ and before every load.
 **Which tiers are warm.** At start the tiers of the default model of every kind (chat, vision, embedding, rerank, asr, tts, image) are warmed,
 except the largest tier of an interpreter, which is never pre-warmed. Every load keeps its own tier filled; a tier no model was loaded from for
 `engine.standby_idle` (default 10 min) loses its standbys and is not refilled. The first load of a tier that is
-not warm is cold. Each live standby holds about 512 MiB, counted in `memory.reserved_bytes`.
+not warm is cold. Each live standby holds about 512 MiB, counted in `memory.reserved_bytes` (with `sizing: auto`:
+the `footprint_bytes` of its `standby` frame, at least the measured runtime).
 
 **What bounds a model.** Inside the tier's kernel limit, the memory limit the engine enforces itself
 (`memory_limit_bytes`, the model's own footprint minus the process overhead) bounds the model. A standby that
@@ -259,6 +310,10 @@ and its error text says the kernel killed it at its memory limit and includes th
 bytes, e.g. `engine exited: engine killed by the kernel at its memory limit (hard limit
 8068792320 bytes): signal: killed`. The same text is used when this happens during load.
 
+Kernel kills in a row are counted like failed loads: from `load_fail_threshold` on the model is held off with the
+same backoff, and a successful stop, an operator's load or a rescan clears the count. What a kill changes in the
+next plan is in "Automatic sizing".
+
 `Acquire(ctx, modelID)` (called per request):
 
 1. `ready` → `inflight++`, return the engine client.
@@ -291,6 +346,186 @@ Stopping an engine: send `shutdown`, wait up to 20 s for `bye`/exit, then SIGTER
 after 5 s more. Gateway shutdown (SIGINT/SIGTERM): stop accepting, wait up to 30 s for in-flight
 requests, then stop every engine as above.
 
+### Automatic sizing
+
+`memory.sizing: auto` (the default; flag `--sizing`) derives every byte amount from the machine, the model or a
+measurement. `memory.sizing: fixed` keeps the fixed allowances described elsewhere in this document, byte for
+byte. Fixed is also what a model gets, with a `sizing_fallback` warning naming the reason, when physical memory
+cannot be read, when its engine does not list the `sizing` feature in its probe, or when the runtime of its
+interpreter cannot be measured.
+
+**One function.** The gateway and the engine compute the KV budget an engine grants under a hard limit with the
+same integer arithmetic (`GrantedKV`, defined in docs/wire-protocol.md "Automatic sizing"; both are tested against
+docs/sizing-vectors.json). Its inputs are the hard limit, the weights, the idle footprint of the loaded model
+(baseline), the footprint of the bare runtime, the number of KV layers and a floor for the working reserve. The
+gateway plans a load with the inverse: `PlanHard(kv)` is the smallest hard limit in whole MiB under which
+`GrantedKV >= kv`.
+
+The number of KV layers is the count of layers whose cache grows with the prompt. Before the first load it is
+read from config.json: `num_hidden_layers`, less the `linear_attention` entries when `layer_types` lists every
+layer (a hybrid model keeps KV only in its attention layers: 10 of the 40 of Qwen4). The count the engine
+reports in `ready.memory.kv_layers` then replaces it; it is a fact of the model, so the latest report stands and
+a report without a count leaves the recorded one.
+
+| Quantity | `fixed` | `auto` |
+|---|---|---|
+| hard limit of a model | `weights x 1.05 + kv + 512 MiB + 1 GiB` | `PlanHard(kv)` |
+| idle need of a loaded model | `weights x 1.05 + 512 MiB + 1 GiB` | measured baseline; before the first load `weights x 1.05 + runtime` |
+| headroom on top of a need | 256 MiB | 2% of the model's hard limit; once loaded, the engine's `pass_reserve_bytes` |
+| smallest KV budget | 256 MiB | state of one sequence with 1024 tokens of context (0 while the per-token cost is unknown) |
+| derived KV budget | the formula in "Derived KV budget" | 25% of the memory limit, lowered to `GrantedKV(limit)` when that is less |
+| one request of unknown KV cost | 256 MiB | 1/8 of the KV budget |
+| MLX memory limit sent to the engine | hard limit - 1 GiB | not sent: the engine derives it |
+| scratch of a non-chat model | probe `scratch_bytes`, else 1 GiB | 1.25 x the engine's measured largest pass (`pass_bytes`) when it reports one; else 1.25 x the working peak, never below the probe value; with neither, 1 GiB with a warning |
+| least hard limit of a non-chat or vision model | none | the highest footprint seen before `ready` (`load_peak_bytes`) with the footprint margin of 3 % of the limit above it; after a kill while loading, 1.5 x the limit it died at |
+| standby ceiling above a model's limit | at least 1 GiB, at most 2 GiB | at least 1/64, at most 1/32 of physical memory |
+| standby ceiling grid | 256 MiB | 1/64 of the largest power of two not above the limit, whole MiB |
+| a live standby reserves | 512 MiB | the footprint of its `standby` frame, at least the runtime |
+| `memory.swap_limit: auto` | 1 GiB | 1/64 of physical memory |
+| `hub.min_free: auto` | 1 GiB | 1% of the models volume (in both modes; 1 GiB when the volume cannot be read) |
+
+On a 64 GiB Mac the standby rule equals the fixed one for hard limits from 16 GiB up to 32 GiB. The values that
+stay constants are ratios and counts (`max_num_seqs` 32, 25% of the limit, the percentages above).
+
+**Runtime.** At start, and after a rescan that adds an interpreter, the gateway starts one short-lived standby
+engine per interpreter that has a sizing-capable model, without a kernel limit, reads `footprint_bytes` and
+`engine_version` from its `standby` frame and stops it (log `engine runtime measured`). Loads of that
+interpreter wait for it. The runtime used in a plan is the largest of this measurement and the runtimes engines
+of the same interpreter, engine version and pre-import stack reported in `ready.memory`.
+
+**What an engine is told.** An engine whose probe lists `features: ["sizing"]` is started with `sizing`
+(`auto` or `fixed`) and, after a kill at the limit, `working_reserve_bytes`; in `auto` it gets no
+`memory_limit_bytes`. An engine without the feature gets neither option (an unknown option is fatal to it) and
+is planned with the fixed allowances. Standbys of a sizing-capable interpreter are started with `--sizing`.
+
+**The engine's answer.** `ready.limits.kv_budget_bytes` is what the engine granted. When it is less than what
+the gateway planned, the granted value is what requests can lease (`active_kv_budget_bytes`); the plan of the
+next load is unchanged. `ready.memory` and the lifetime peaks of `stats` go to the calibration, and the loaded
+model's idle need and headroom become the measured baseline and pass reserve. A measurement never sets
+`reload_required`: that flag compares the next plan with the plan the engine was started from.
+
+**Calibration.** `calibration.json` in the state directory (version 1, mode 0600, written atomically) keeps, per
+interpreter runtime and per model variant, the largest values seen. A variant is keyed by the model files
+(SHA-256 over `config.json` and the name, size and modification time of every `*.safetensors` and `*.gguf`), the
+engine version, the MLX version and the options that change memory (kind, compute dtype, vision dtype, fast
+path, resident n-gram scales, MoE active experts, draft mode); a change of any of them is a miss, and the model
+is planned from the prior again. Before the first `ready` of a run the MLX version is not known, so the lookup
+takes the newest record of any MLX version. A file that cannot be decoded strictly is moved to
+`calibration.json.corrupt-<UTC>` and ignored; a file written on a machine with a different amount of physical
+memory is dropped. `DELETE /admin/api/limits/calibration` (admin socket) forgets everything and returns the
+limits view; models that hold no memory are planned anew at once.
+
+The baseline, the working peak, the load peak and the measured pass guard against a kernel kill and are kept as maxima. For an engine that is not
+on MLX (llama.cpp, chat and embedding) the baseline in `ready.memory` already holds the context it allocates at
+load, reported as `kv_planned_bytes`; the calibration keeps the baseline without it, because the plan adds the KV
+budget to the idle footprint, and uses the working peak as reported (what the engine rose above that baseline).
+
+**Working memory per prompt token.** `activation_bytes_per_token` of `ready.memory` and `stats` only shortens the
+prompt steps of an engine, so it is not kept as a maximum: a variant keeps its last 3 readings
+(`activation_samples`) and the next load is given the highest of them as `activation_bytes_per_token`
+(`--activation-bytes-per-token`), only when the probe lists the feature `"activation"` and the model is sized
+automatically. An engine that is given a value starts from it and reports it back unless it measures more, so a
+report at or below what was sent is not a reading, and every 4th load of a variant is sent without the value: the
+engine then starts from its own estimate and its report is one. A single high reading therefore leaves after
+three newer ones. A record written before the readings were kept counts its one figure as the first reading.
+
+**Token steps of vision models.** `vision_prefill_tokens` and `vision_checkpoint_tokens` are passed only when a
+number is set. Unset and `auto` pass nothing: an engine with `"activation"` derives the value, an older engine
+keeps its fixed 2048, as before.
+
+#### Expert offload
+
+A mixture-of-experts model that does not fit the memory limit can still run: its experts stay in the weight
+files and the engine keeps a cache of them in memory. Nothing is repacked and no swap is involved. It needs an
+engine whose probe lists the `offload` feature and describes the experts (`offload` object: `experts_bytes`,
+`expert_bytes`, `layers`, `experts`, `experts_per_token`), a model of kind `chat` or `vision`, and automatic
+sizing.
+
+Option `offload` (`engine.defaults.offload`, models[].`offload`, `--offload`): `auto` (the default), `on` or
+`off`. `offload_cache` (same places, `--offload-cache`) sets the size of the cache; unset, it is derived.
+Validation rejects an unknown mode, and `offload: on` or an `offload_cache` on a model whose `kind` is not
+`auto`, `chat` or `vision`.
+
+The plan of a model, in the order it is made:
+
+1. The model is planned with all its weights in memory, as always (KV budget, n-gram scales).
+2. Offload is on when the option is `on`, or when it is `auto` and the model does not fit under its ceiling (the
+   memory limit, or the model's `memory_cap_bytes` when lower) with the smallest KV budget. `off` never pages; a
+   model that does not fit is then refused as before.
+3. With offload on, the weights that count are `weights_bytes − experts_bytes` plus the cache. A derived KV
+   budget is its usual size, at most 1/4 of the room those resident weights leave and never below the smallest
+   budget; a budget set in the configuration or by an override is used as given. The cache takes all the
+   remaining room (`ExpertCacheBytes`, the same integer arithmetic as the engine: docs/wire-protocol.md "Expert
+   offload", vectors in `docs/sizing-vectors.json`), at most all experts; when every expert fits, what the cache
+   cannot use goes back to the derived KV budget. An explicit `offload_cache` lowers the cache, never below the
+   floor and never above what fits.
+4. The floor of the cache is one step of one sequence in every layer plus one whole layer of experts
+   (`(layers × experts_per_token + experts) × expert_bytes`). A derived KV budget, and any budget under a memory
+   cap, gives way down to the smallest budget before the floor is given up. If the floor still does not fit, the
+   load is refused with `model_too_large`, naming the offload minimum.
+5. `max_num_seqs` is lowered to the sequences one step holds with that cache (each needs `experts_per_token`
+   experts in every layer), at least 1.
+
+The engine always gets the resolved mode (`offload: on` with `offload_cache_bytes`, or `offload: off`), never
+`auto`. Its kernel hard limit, the reservation against the memory limit, `--require-available-memory` admission
+and the memory cap bounds all use the offload footprint: resident weights, cache and KV, not the whole weights.
+A memory cap may therefore be below what the whole model needs.
+
+**Calibration.** A variant with its experts on disk is kept apart from the one without (the options hash
+includes the mode). Its `baseline_bytes` is stored without the expert cache (`ready.memory.baseline_bytes` less
+`offload.cache_bytes`, never below `offload.resident_bytes` plus the runtime), because the cache follows the
+memory limit. For the speed estimate it keeps the read rate of the weight files, the seconds of a token besides
+reads and syncs, the seconds one paged layer takes to bring its routing to the CPU (latest readings) and the
+cache hit rates of the last 3 engines.
+
+**Expected speed.** With `R` the read rate, `h` the hit rate, `P` the paged layers, `t_ram` and `t_sync` as
+above:
+
+```
+cold bound    = R / (P × experts_per_token × expert_bytes)                      every expert read for every token
+tokens per s  = 1 / (t_ram + P × t_sync + (1 − h) × P × experts_per_token × expert_bytes / R)
+```
+
+Before the first load nothing is known (`speed_basis: "none"`); once an engine reported its read rate the cold
+bound is shown (`"cold"`); after requests the estimate comes from the running engine (`"live"`) or, with no
+engine running, from the calibration (`"calibrated"`).
+
+**Load peak and the largest pass.** The baseline is the footprint of the idle engine after the load; reading the
+weights and building the half-precision body take more while it is not yet up, and that is not what an idle engine
+holds. The engine reports the highest footprint it had before `ready` (`ready.memory.load_peak_bytes`), the
+calibration keeps the highest over the loads, and the hard limit of the next load is never below it with the
+footprint margin (3 % of the limit) above it. An embedding or rerank engine also measures a forward pass of an
+eighth of its token budget at load, scales it to the whole budget (16384 tokens) and reports it as
+`ready.memory.pass_bytes`; its requests are served one pass at a time however many are waiting, so this is the
+working memory of the model whatever the concurrency, and the plan holds 1.25 x it. The engine holds its passes to
+the working memory the plan granted (`kv_budget_bytes`): on a first load planned from the probe alone, or under a
+memory cap, a pass takes as many tokens as that memory holds and the request is answered in more passes, where it
+used to be killed by the kernel. A measured pass is the one measurement that may lower the scratch below the probe
+value: a working peak only tells how far the requests so far went, so it never does.
+
+**Kernel kills.** A kill is put down to the limit when the last `stats.footprint_bytes` was at least 90% of the
+kernel limit in force, and to memory pressure on the Mac otherwise (`limit_kills`, `pressure_kills`). A model
+without a KV cache that dies with a request in flight counts as a kill at the limit whatever the last report said:
+one pass raises its footprint by hundreds of MiB inside a stats interval. A kill never lowers a plan: the figures it
+records are only raised.
+
+- At the limit: the working reserve the next load must keep becomes 1.5 x the largest of the previous floor, the
+  engine's reported `reserve_bytes` and the computed reserve. The next plan has a higher hard limit for the same
+  KV budget; a derived budget that no longer fits is lowered instead, a configured one is not, and the load is
+  refused with a message that names the kills when the limit cannot hold it. For a model without a KV cache the
+  working peak is also raised to what the limit left above the idle footprint (the footprint reached the limit), so
+  the next scratch is 1.25 x that and the hard limit is strictly higher.
+- During load (before `ready`): the idle footprint the next load expects becomes 1.05 x the expected one; a model
+  without a KV cache also gets a least hard limit of 1.5 x the limit it died at, until a load reports its own peak.
+- Under pressure: the plan is unchanged.
+
+Nothing narrows these floors but a calibration miss or a reset.
+
+**Logs.** `sizing plan` at every load (mode, basis `fixed`, `prior` or `calibrated`, hard limit, KV budget, idle
+need, runtime, working floor, KV layers, kill counts); `sizing measured` with `at`: `ready` (planned against
+measured baseline and runtime, planned against granted KV), `unload`, `kill` or `load_kill` (peaks, kill
+classification); `sizing_fallback` with the reason.
+
 ## Limits
 
 Memory and swap limits can be read and changed at run time on the admin socket, globally and per
@@ -313,7 +548,7 @@ Constants: `MinKVBudget` = 256 MiB. `minimum_bytes` of a model = `weights x 1.05
    "available_memory_bytes":21474836480},
  "models":[{
    "id":"qwen3-1.7b","state":"ready","loaded":true,"weights_bytes":1021313024,
-   "kv_budget_bytes":6442450944,"kv_budget_source":"config","kv_budget_basis":"","kv_limited_by_cap":false,
+   "kv_budget_bytes":6442450944,"kv_budget_source":"config","kv_budget_basis":"","kv_limited_by_cap":false,"kv_shrunk_to_fit":false,
    "max_num_seqs":32,"max_num_seqs_source":"config","max_model_len":32768,"max_model_len_source":"config",
    "memory_cap_bytes":null,"memory_cap_source":"default",
    "hard_limit_bytes":8068792320,"minimum_bytes":2156723200,"footprint_actual_bytes":5300000000,
@@ -331,6 +566,21 @@ Constants: `MinKVBudget` = 256 MiB. `minimum_bytes` of a model = `weights x 1.05
 - Per model, the main fields are what the **next load** will use; for an unloaded model that is also
   what is current. `*_source` is `override`, `config` (model entry, `engine.defaults`, flag) or
   `default`. `max_num_seqs` / `max_model_len` of `0` mean "engine default".
+- `sizing` is `auto` or `fixed` for this model and `sizing_basis` what the plan rests on: `fixed`, `prior`
+  (weights and runtime) or `calibrated` (an earlier load). `minimum_kv_budget_bytes` is the smallest KV budget
+  the model can run with, `limit_kills` and `pressure_kills` the kernel kills recorded for this variant (see
+  "Automatic sizing").
+- `offload` is `null` for a model without experts that can stay on disk (and for one whose engine lacks the
+  `offload` feature); otherwise an object (see "Expert offload"): `setting` (`auto`, `on`, `off`), `mode` (`on` or
+  `off` for the next load), `auto` (the gateway chose it), `reason` (why the experts stay in memory although the
+  setting is `on`; else empty), `cache_bytes`, `minimum_cache_bytes`, `resident_bytes`, `experts_bytes`,
+  `minimum_bytes` (smallest hard limit with the experts on disk), `max_num_seqs` (sequences one step holds),
+  `slots_per_layer` of `experts_per_layer`, `full_layers`, `paged_layers` (the running engine's when `active`,
+  else the plan's), `active`, `active_cache_bytes`, `hit_rate` and `bytes_read_per_token` of the running engine
+  (`null` until it served a request), `read_bytes_per_s`, `tokens_per_second_cold`, `tokens_per_second` (each
+  `null` while not measured) and `speed_basis` (`none`, `cold`, `calibrated`, `live`). With the mode on,
+  `minimum_bytes` of the model is the offload minimum and `kv_shrunk_to_fit` / `kv_limited_by_cap` tell that the
+  KV budget gave way to the cache.
 - `memory_cap_bytes` is an optional explicit cap, `null` when unset (`memory_cap_source`: `override` or
   `default`). `hard_limit_bytes` is the effective kernel hard limit the engine gets, which is the
   model's footprint (`weights x 1.05 + kv_budget_bytes + 512 MiB + 1 GiB`). The cap is a ceiling: when the
@@ -378,6 +628,8 @@ When a cap is set and no explicit KV override is given, the KV budget is whateve
 {"limits":{ …the model object of GET… },"applies":"next_load","reload_required":true}
 ```
 
+`DELETE /admin/api/limits/calibration` forgets the measurements of automatic sizing (see there).
+
 `DELETE /admin/api/limits/global` and `DELETE /admin/api/limits/models/{id}` remove all overrides of
 that scope and answer like the PUT (200, the resulting state). `GET`, `PUT` and `DELETE` of an unknown
 model id answer 404 `not_found`.
@@ -405,7 +657,7 @@ paths are the body keys). Nothing is applied when any field is invalid.
   to the engine as an explicit launch argument, so the engine's own default formula is never used. The
   per-token and per-sequence figures come from the last `ready` of that model (kept across unloads); before
   the first load they are estimated from `config.json` (dense: 2 x layers x kv_heads x head_dim x 2 bytes,
-  `text_config` is read too); when neither gives anything the old constant `min(8 GiB, 25% of the limit)`
+  `text_config` is read too); when neither gives anything the constant `25% of the limit`
   stays. `kv_budget_basis` names which one produced the number: `ready`, `config_estimate` or `constant`;
   it is `""` when the budget is configured or overridden. An explicit per-model budget or cap always wins.
   Changing the global memory limit moves the derived budget of models whose source is `default`.
@@ -417,19 +669,59 @@ The gateway passes the KV budget to the engine on every launch. When none is con
 
 ```
 ctx    = min(max_model_len, 8192)                  (8192 when unknown)
-budget = clamp(seqs x (ctx x kv_bytes_per_token + state_bytes_per_seq), 256 MiB, min(8 GiB, 25% of the memory limit))
+budget = clamp(seqs x (ctx x kv_bytes_per_token + state_bytes_per_seq), 256 MiB, 25% of the memory limit)
 ```
 
 `seqs` is `max_num_seqs` (the gateway's default is 32). With nothing known about the model's per-token cost the
-budget is the constant `min(8 GiB, 25% of the limit)`. A model with a large per-token cost or a long context
-therefore gets the 8 GiB cap; one with a short context or a small cost gets less. The same function sizes the
+budget is the constant `25% of the limit`. There is no absolute cap: the budget grows with the memory limit, so a
+model with a large per-token cost or a long context gets a quarter of the limit; one with a short context or a
+small cost gets less. With `sizing: auto` the derived budget is 25% of the limit whatever the context and the
+number of sequences, since only what requests lease is reserved. The same function sizes the
 running engine, `GET /admin/api/limits`, `GET /admin/api/models` and the hub `fit` (a repository's `config.json`
 is read from the hub for chat and vision models), so the numbers cannot diverge. The hub estimate of a hybrid or
 sliding-window model uses the dense formula over its `config.json`, which over-counts; the local figure is exact
 after the first load. A repository without a readable `config.json` keeps the constant.
 
+**Fit instead of refuse.** When the KV budget is the derived default (not configured, not overridden) and the
+footprint does not fit under the global memory limit, the gateway lowers the KV budget until it fits, down to
+`MinKVBudget` (256 MiB; with `sizing: auto` `minimum_kv_budget_bytes`) - the same shrink a `memory_cap` override performs. The model is refused only when it does
+not fit even at that floor. `GET /admin/api/limits` marks the lowered budget with `kv_shrunk_to_fit: true`, and the
+load logs one line (`kv budget shrunk to fit the memory limit`). A configured or overridden KV budget is never
+lowered.
+
+#### N-gram scales
+
+A vision model whose probe reports `ngram_scales_bytes` (a part of `weights_bytes`) has the option
+`ngram_resident_scales`. Unset it is `auto`: the gateway resolves it and always passes an explicit `true` or
+`false` to the engine. `true` when the model fits with the scales at its full, unshrunk KV budget under the memory limit and, when a
+per-model `memory_cap` override is set, under that cap (ceiling = the smaller of the two), otherwise `false`. With `false` the scales are subtracted from the weights of the footprint before "Fit instead of
+refuse" runs, so on a small Mac a model first drops the scales and only then shrinks its KV budget. An explicit
+`true` or `false` (flag, `modalities.engine`, `models[]`) is always honoured; explicit `true` on a Mac too small
+for it is then fitted or refused by the rules above. A probe without the field (older engine) leaves the option
+alone: nothing is passed. `engine_options` of `GET /admin/api/models` shows `ngram_resident_scales` (the resolved
+value), `ngram_resident_scales_auto` and `ngram_scales_bytes`. It shows `vision_prefill_tokens` and
+`vision_checkpoint_tokens` with `vision_prefill_tokens_auto` / `vision_checkpoint_tokens_auto`: `true` means the
+number is where `auto` starts from, `false` that it was set and is passed as is.
+
+#### Prefix-cache disk budget
+
+With `engine.cache_dir` set and `cache_disk` unset, the gateway sizes the disk tier of each model when its
+engine starts:
+
+```
+reserve = 10% of the cache volume's total bytes
+budget  = max(0, (free + bytes this model's cache dir already uses - reserve) / 2)
+```
+
+The model's cache directory is measured once per load (bounded to 2 s, a missing directory counts 0) and the
+volume is read with `statfs`; a directory that does not exist yet is measured by its nearest existing parent.
+`0` is passed as is and means the disk tier is off. If the volume cannot be read the tier is off for that load
+and a warning is logged. An explicit `cache_disk` (including `0`) is passed unchanged. The resolved budget is
+logged at load (`cache disk budget`).
+
 **Footprint breakdown.** `footprint_bytes = weights_bytes + kv_budget_bytes + overhead_bytes`, where
-`overhead_bytes` is the 5% loading overhead on the weights plus 512 MiB scratch plus 1 GiB process overhead.
+`overhead_bytes` is the 5% loading overhead on the weights plus 512 MiB scratch plus 1 GiB process overhead
+(with `sizing: auto`: the hard limit minus weights and KV budget).
 `kv_sequences` is the number of parallel sequences the KV budget is sized for (`max_num_seqs`, 32 by default;
 1 for a model without a KV cache, whose `kv_budget_bytes` is its scratch memory). These four fields appear in
 `GET /admin/api/models` (each model, next to `weights_bytes`, `footprint_bytes` and `kv_budget_bytes`) and in
@@ -477,6 +769,34 @@ array, ≤ 8), `seed`, `logprobs`, `top_logprobs` (chat: bool + 0..20; completio
 `presence_penalty`, `frequency_penalty`, `logit_bias`, `tools`, `tool_choice` (`auto`, `none`, `required`, a named function), `response_format`, `grammar`,
 `user`, `echo`; vLLM extras `top_k`, `min_p`, `repetition_penalty`, `chat_template_kwargs`,
 `add_generation_prompt`, `continue_final_message`, `priority`.
+
+`reasoning_effort` (chat and `/tokenize` with `messages`): top-level string, or the object form
+`reasoning: {"effort": "…"}`. Values, case-insensitive: `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`; `off` is an alias of `none`. Anything else is 400 naming the allowed values; both forms
+present with different values is 400 (`param: reasoning_effort`). The gateway forwards the normalised
+lower-case value to the engine as the optional string `reasoning_effort` of the `generate` and
+`tokenize` ops (absent when the request had none), and the engine translates it per chat template.
+The gateway never rewrites `chat_template_kwargs`: an explicit `chat_template_kwargs` key always wins
+over `reasoning_effort`.
+
+`thinking_budget` (chat only): top-level integer number of reasoning tokens >= 0 or the string `"auto"` or
+`"off"`, or the object form `reasoning: {"max_tokens": N}` (same values). `0` is a valid budget (no reasoning).
+`"auto"` (the default of a model with no setting) is half of what the request may generate: half of
+`max_tokens`, or of the room left after the prompt when `max_tokens` is absent, so the answer always keeps at
+least half of the output; `"off"` lifts the limit. A negative, non-integer or any other non-numeric value is 400
+(`param: thinking_budget` or `reasoning.max_tokens`); both forms present with different values is 400
+(`param: thinking_budget`). The gateway forwards it to the engine as the optional `thinking_budget` of the
+`generate` op, a JSON integer or the string `"auto"` or `"off"` (absent when unset, never on `tokenize`). When reasoning reaches the
+budget the engine closes the thinking block and the answer follows. The request value overrides the server
+default, which is `engine.defaults.thinking_budget` / `models[].thinking_budget` / `--thinking-budget`
+(passed to the engine as the option `thinking_budget` / `--thinking-budget`, not passed while unset; the engine's
+own default is `auto`). Precedence: the request, then the model's setting, then `engine.defaults`, then `auto`.
+
+`usage.completion_tokens_details` of chat and completion responses (non-streaming, and the final usage chunk of
+a stream): `reasoning_tokens`, the completion tokens produced inside the reasoning block, summed over `n`
+choices; and silica's own fields, present only when they apply: `thinking_budget` (the limit in force, tokens),
+`thinking_budget_auto: true` (the engine derived it from the request's length) and `thinking_truncated: true`
+(the limit ended the reasoning for the model in at least one choice, and the answer followed).
 
 Sampling order, as in vLLM and transformers: logits processors (bias, penalties), temperature,
 `top_k`, `top_p`, `min_p`, then the draw. `top_p` and `min_p` are measured on the distribution
@@ -579,7 +899,7 @@ a mismatch stops the engine and fails the load (`ErrKindMismatch`).
 
 Footprint: `weights x 1.05 + 512 MiB + process overhead + budget`; for chat and vision the budget is the
 KV budget, for embedding, rerank, asr and tts it is `scratch_bytes` from the probe (1 GiB when the probe
-gives none). `GET /admin/api/limits` marks it with `kind` and `kv_budget_is_scratch: true`.
+gives none; with `sizing: auto` see "Automatic sizing"). `GET /admin/api/limits` marks it with `kind` and `kv_budget_is_scratch: true`.
 
 ### Routes
 
@@ -762,6 +1082,17 @@ makes the model `unavailable` with the engine's reason). Both steps are cached p
 carry `interpreter_setting`: `models[].python`, `engine.python_by_kind.<kind>` or `engine.python` (the name of
 the setting, never the path).
 
+Bundled runtime. When `--engine-python`, `engine.python` and `SILICA_ENGINE_PYTHON` are all empty, the
+gateway resolves its own executable through symlinks and looks for `engine/python/runtime.json` in the
+same directory (inside the app: `Silica.app/Contents/Resources/`). The manifest's `interpreter` is a
+path relative to `engine/python`; it must not be absolute or contain `..`, and the file must exist and
+be executable. A missing manifest means "no bundled runtime"; a manifest or interpreter that is there
+but unusable is logged as a warning and ignored. Processes started with the bundled interpreter (engine
+and probe) get `PYTHONDONTWRITEBYTECODE=1` and `PYTHONNOUSERSITE=1`, because the signed bundle must not
+be written to; a user-supplied or per-model interpreter never gets them. At startup the gateway logs
+once `engine interpreter` with `python` and `source` (`flag`, `config`, `env` or `bundled`), or a
+warning when there is none.
+
 ```yaml
 engine:
   python: /opt/silica/venv/bin/python
@@ -867,6 +1198,7 @@ Silica-specific: `silica:model_state{model_name,state}`, `silica:model_loads_tot
 `silica:engine_footprint_bytes{model_name}`, `silica:engine_swapped_bytes{model_name}`,
 `silica:swap_limit_bytes`, `silica:swap_growth_bytes`, `silica:model_hard_limit_bytes{model_name}`, `silica:memory_evictions_total{reason="swap"}`,
 `silica:prefix_cache_bytes{tier="ram"|"disk"}`, `silica:prefix_cache_spills_total`,
+`silica:offload_expert_hits_total`, `silica:offload_expert_misses_total`, `silica:offload_read_bytes_total` (expert cache of a model with its experts on disk),
 `silica:http_requests_total{route,code}`, `silica:http_request_duration_seconds{route}`,
 `silica:queue_rejected_total`, `silica:queue_wakeups_total` (waiting requests woken; see "Queue wake-ups"),
 `silica:routing_matches_total{rule}`,
@@ -922,7 +1254,7 @@ Served on the admin socket only. JSON only. Timestamps are RFC 3339; durations a
  "weights_bytes":1021313024,"footprint_bytes":8068792320,"kv_budget_bytes":6442450944,"overhead_bytes":605028352,"kv_sequences":32,
  "footprint_actual_bytes":5300000000,"swapped_bytes":12000000,"hard_limit_bytes":8068792320,
  "max_model_len":32768,"max_num_seqs":32,"idle_ttl_ms":900000,
- "engine_options":{"compute_dtype":"auto","vision_dtype":"auto","moe_active_experts":null,"moe_rescale":"none","draft":"lookup","draft_seeded":false,"set":[]},
+ "engine_options":{"compute_dtype":"auto","vision_dtype":"auto","moe_active_experts":null,"moe_rescale":"none","draft":"lookup","draft_seeded":false,"thinking_budget":null,"fast_path":true,"mtp_sampling":"speculative","mtp_draft_vocab":"full","mtp_wide_verify":true,"qsa_prealloc_index":true,"mtp_head_prefill":true,"mtp_cost_recovery":true,"mtp_seeded":true,"vision_prefill_plain":true,"ngram_readahead":true,"ngram_resident_scales":true,"ngram_scales_bytes":0,"ngram_resident_scales_auto":false,"vision_prefill_tokens":2048,"vision_prefill_tokens_auto":true,"vision_checkpoint_tokens":2048,"vision_checkpoint_tokens_auto":true,"vision_prefill_rows":2,"set":[]},
  "loaded_at":"…","last_used_at":"…","load_ms":1840,
  "inflight":12,"waiting":3,"tokens_per_second":1180.5,
  "capabilities":{"chat_template":true,"thinking":true,"tool_calling":true},
@@ -960,8 +1292,8 @@ finished requests in memory (metadata only, never prompt or completion text).
 `data: {"overview":…,"models":[…]}`. On model state change: `event: model` with the `Model`. While model
 downloads run: `event: downloads` (see "Model hub").
 
-Limits: `GET /admin/api/limits`, `PUT|DELETE /admin/api/limits/global` and
-`PUT|DELETE /admin/api/limits/models/{id}` (see "Limits").
+Limits: `GET /admin/api/limits`, `PUT|DELETE /admin/api/limits/global`,
+`PUT|DELETE /admin/api/limits/models/{id}` and `DELETE /admin/api/limits/calibration` (see "Limits").
 
 Errors: `{"error":{"code":"not_found|bad_request|conflict|unauthorized|insufficient_memory|invalid_rule|invalid_limits","message":"…","fields":[{"path":"when.prompt_chars.max","message":"…"}]}}`;
 `fields` is present only for `invalid_rule` (routing rules), `invalid_token_spec` and `invalid_limits` (HTTP 400).
@@ -1006,7 +1338,8 @@ hub:
   retry_max_backoff: 30s
   retry_after_cap: 5m           # longest wait the hub may ask for through Retry-After
   stall_timeout: 1m             # no bytes this long: the attempt is abandoned and retried
-  min_free: 1GiB                # free space that must remain after all active downloads finish
+  min_free: auto                # free space that must remain after all active downloads finish:
+                                # 1% of the models volume, or a size
   auto_resume: false            # restart downloads that were running when the gateway stopped
 ```
 
@@ -1591,7 +1924,21 @@ the handshake, which is the intended behaviour.
 
 - The `Host` header must name this server: `127.0.0.1`, `localhost`, `[::1]`, every DNS name and
   IP address in the current server certificate, and `server.allowed_hosts`. Anything else gets
-  `403`. (On a plain loopback bind only the loopback names are accepted.)
+  `403`. (On a plain loopback bind only the loopback names and `server.allowed_hosts` are accepted.)
+- `server.allowed_hosts` and `--allowed-hosts` take plain DNS names or IP addresses, without scheme,
+  port, path, wildcard or spaces; the name is lower-cased and a trailing dot is dropped. A bad value
+  refuses the start and the message names it. The flag adds to the file's list, it does not replace
+  it. The header is matched without its port, case-insensitively and without a trailing dot. Square
+  brackets are valid only around an IP address (`[::1]`); `[localhost]` names nothing and gets `403`,
+  as do `127.0.0.2`, `0.0.0.0` and `::ffff:127.0.0.1`. When the request line carries an absolute URI,
+  its host is the name, as for the Go HTTP server, and the perimeter and the token check use that one.
+- A request whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` needs a valid token even when no
+  token exists. The gateway is open without a token only for the loopback names, so a container that
+  reaches the loopback listener as `host.docker.internal` is answered `401` until a token is created
+  with `silica token create --label NAME`. A missing token on such a request is not counted as a
+  failed attempt (the container shares the peer address with the local user); a token that is sent
+  and is wrong is, and it is counted for that address and that `Host` name only (see "Brute-force
+  protection"). `GET /health` and `/ping` need no token under any name.
 - `server.allow_cidrs` / `--allow-cidr`: a global allow-list of client networks; others get `403`
   before any other processing. Loopback is always allowed. Tokens can add their own list.
 - The client address is the TCP peer. `X-Forwarded-For` and `Forwarded` are never read.
@@ -1600,19 +1947,23 @@ the handshake, which is the intended behaviour.
 ### `GET /admin/api/network` (admin socket)
 
 ```json
-{"listen":{"host":"192.168.1.20","port":8000,"loopback":false},
+{"listen":{"host":"192.168.1.20","port":8000,"loopback":false,"allowed_hosts":["host.docker.internal"]},
  "tls":{"mode":"local_ca","min_version":"1.3","hsts":true,
         "ca":{"fingerprint_sha256":"AB:CD:…","not_after":"2036-…","path":"/…/tls/ca.crt"},
         "certificate":{"fingerprint_sha256":"…","not_before":"…","not_after":"…",
                        "dns_names":["mac-studio.local","localhost"],"ip_addresses":["192.168.1.20","127.0.0.1"]}},
- "tokens":{"required":true,"usable":3},
+ "tokens":{"required":true,"hosts_required":true,"usable":3},
  "base_urls":["https://mac-studio.local:8000","https://192.168.1.20:8000"]}
 ```
 
 `tls.mode` is `none` (loopback, plain HTTP), `operator` (way a) or `local_ca` (way b); `ca` is
 present only for `local_ca`, `certificate` only when TLS is on. `base_urls` has one entry per DNS
 name (`localhost` included) and non-loopback IP of the certificate (`http://127.0.0.1:PORT` when plain). `tokens.usable`
-counts tokens that can authenticate now (config tokens included).
+counts tokens that can authenticate now (config tokens included). `tokens.required` says that every
+request needs a token (a network bind, or a token exists); `tokens.hosts_required` says that a request
+under a name other than the loopback ones needs one, which is also true when no token exists yet but
+`server.allowed_hosts` or a certificate names hosts. `listen.allowed_hosts` is the
+normalised `server.allowed_hosts` in force (flags included), `[]` when empty.
 
 ## Tokens
 
@@ -1626,7 +1977,7 @@ same way on `/v1/*`, `/tokenize`, `/detokenize` and `/version`:
 
 `GET /health` and `/ping` need no token and return `{"status":"ok"}` only. Without a valid token
 no version and no model list is ever returned. With no token configured at all (loopback only) the
-routes are open.
+routes are open to requests whose `Host` is a loopback name; any other `Host` name needs a token.
 
 ### Format
 
@@ -1670,7 +2021,7 @@ For every request, in this order (the first failing check answers):
 | the model named in the request is not in `models`, or no allowed model can serve it | 403 | `model_not_allowed` | `model_not_allowed` |
 
 The error body is the OpenAI shape `{"error":{"message","type","code"}}`. Unknown, malformed and
-missing tokens count towards the lockout (per client address, see Security); valid-secret
+missing tokens count towards the lockout (per client address and `Host` name, see Security); valid-secret
 rejections (expired, revoked, cidr, limits, model) do not. `models` lists model ids or aliases;
 empty or absent means all. The check happens **before any model is loaded**, on every route that
 names a model or can start a load (`/v1/chat/completions`, `/v1/completions`, `/tokenize`,
@@ -1776,12 +2127,17 @@ the gateway. Use a short local socket path (103 bytes at most on macOS) and dele
 | route | where | credential | notes |
 |---|---|---|---|
 | `GET /health`, `/ping` | TCP | none | status only |
-| `GET /version`, `/v1/*`, `/tokenize`, `/detokenize` | TCP | token | open only when no token exists and the bind is loopback |
+| `GET /version`, `/v1/*`, `/tokenize`, `/detokenize` | TCP | token | open only when no token exists, the bind is loopback and the `Host` is a loopback name |
 | `/admin/api/*`, `GET /metrics` | admin socket | peer uid = gateway uid | not mounted on TCP |
 
 ### Brute-force protection
 
-Unknown, malformed and missing tokens are counted per client address (IPv6 per /64). After
+Unknown, malformed and missing tokens are counted per client address (IPv6 per /64) and `Host` name.
+A client that repeats a wrong token under `host.docker.internal` is locked out under that name only;
+the local CLI and apps on `localhost` from the same address are not. This separates names. It does
+not protect against a client that deliberately sends another client's `Host` name. The names are
+bounded because the perimeter refuses every `Host` that is not loopback or allowed before any token
+check. After
 `server.auth.max_failures` (10) within `window` (1m) the client gets `429` with `Retry-After` on
 every token-protected route for `lockout` (1m); each further lockout doubles up to `max_lockout`
 (1h); a valid token does not clear the failures (they age out with the window, so interleaving valid

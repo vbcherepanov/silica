@@ -26,6 +26,21 @@ python -m silica_engine --model PATH --socket PATH --parent-pid PID
                                   compressed + swapped, CPU and GPU); the engine installs it on itself
     [--swap-limit-bytes N]        max growth of system swap usage since this engine started; the
                                   engine polices it itself; 0 = not checked. Always passed, also as 0
+    [--sizing auto|fixed]         auto (default): byte amounts come from the machine, the model and
+                                  measurements; fixed: the amounts of earlier versions (see
+                                  "Automatic sizing")
+    [--offload auto|on|off]       experts of a mixture-of-experts model on disk behind a cache in
+                                  memory: auto (default) only for a model that does not fit under
+                                  its limit with the smallest KV budget, on always, off never (see
+                                  "Expert offload")
+    [--offload-cache-bytes N]     size of that cache; default: all the room the hard limit leaves
+                                  next to the KV budget
+    [--working-reserve-bytes N]   working memory measured on earlier runs of this model; kept free of
+                                  weights and KV when above the engine's own reserve (auto only)
+    [--activation-bytes-per-token N] working memory one prompt token cost on earlier runs of this
+                                  model (`stats.activation_bytes_per_token`); the engine plans with
+                                  it when it is above its own estimate (auto only; sent only to an
+                                  engine whose probe lists the feature "activation")
     [--kv-budget-bytes N]         cap for KV memory (lanes + in-RAM prefix cache); default: derived
     [--max-num-seqs 32]           sequences decoded concurrently
     [--max-model-len N]           context limit in tokens; default: from model config
@@ -61,6 +76,11 @@ lazy inside `load`, one standby serves every kind.
 2. First frame to the gateway, instead of `ready`:
    `{"ev":"standby","protocol":1,"engine_version":"0.1.0","imports_ms":1775.2}`
    (`imports_ms`: from the start of the Python process, after the ceiling re-exec, to listening).
+   `footprint_bytes` (additive, `0` when absent or unreadable) is the footprint once the imports
+   are done; stacks imported in the background add to it later, so it is a lower bound.
+   `--sizing auto|fixed` on the standby command line selects how far its ceiling may sit above a
+   model's hard limit: `fixed` is `min(max(1.25 x limit, limit + 1 GiB), limit + 2 GiB)`, `auto`
+   replaces the two byte amounts with 1/64 and 1/32 of physical memory.
 3. The gateway answers with exactly one frame, `load`:
    `{"op":"load","model":"/models/Qwen3-8B-4bit","max_num_seqs":8,"kv_budget_bytes":...}`.
    The keys are the command-line options above without `--` and with `-` written `_`
@@ -89,7 +109,9 @@ allocated 2 GiB). A standby is therefore spawned with `--hard-limit-bytes CEILIN
 re-execs itself under it, as today) or through the jail launcher, and keeps that ceiling for life.
 The kernel takes whole MiB: the ceiling in force is `CEILING` rounded **down** to a MiB.
 
-A standby serves a model only when `ceiling_in_force <= min(max(1.25 x H, H + 1 GiB), H + 2 GiB)` and
+A standby serves a model only when `ceiling_in_force <= min(max(1.25 x H, H + 1 GiB), H + 2 GiB)`
+(with `--sizing auto`: 1/64 and 1/32 of physical memory in place of 1 GiB and 2 GiB; the gateway
+clusters its standby tiers with the same bound) and
 `H <= ceiling_in_force`, where `H` is the model's hard limit rounded down to a MiB (`hard_limit_bytes`
 of `load`; else `memory_limit_bytes` + 1 GiB; with neither, `H` is the ceiling itself). A `load`
 outside that range is answered with a **non-fatal** frame and the standby keeps waiting, so the
@@ -176,6 +198,8 @@ Exit codes: `0` clean shutdown, `1` fatal error (a `fatal` event is sent first w
   "logprobs": false,
   "top_logprobs": 0,             // 0..20
   "chat_template_kwargs": {"enable_thinking": false},
+  "reasoning_effort": "high",    // optional: "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+  "thinking_budget": 2048,       // optional: integer >= 0, "auto" or "off"; most tokens the reply may reason
   "add_generation_prompt": true, // chat only, default true
   "continue_final_message": false,
   "echo": false,                 // completion only: prepend the prompt text to the output
@@ -186,6 +210,55 @@ Exit codes: `0` clean shutdown, `1` fatal error (a `fatal` event is sent first w
 `response_format`, `grammar` and `tool_choice` are the structured-output fields; see "Structured
 output" below. They are additive: an engine that predates them ignores them, so the gateway sends
 them only when `ready.model.capabilities.structured_output` lists the feature.
+
+`reasoning_effort` (on `generate` and `tokenize`, already normalised by the gateway to one of
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh`; any other value is a protocol error) says how
+much the model should think. The engine turns it into chat template arguments from the model's
+own template source (for GGUF, the template in the file's metadata), in one place for every
+prompt path:
+
+- `chat_template_kwargs` (the server's defaults overlaid by the request's) always win: with
+  `reasoning_effort` among them the effort is not used; with `enable_thinking` among them it is
+  not overridden, and `enable_thinking: false` adds nothing.
+- A template that reads `reasoning_effort`: the engine finds the effort words it names (the quoted
+  words `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`) and passes the nearest one on
+  the scale `minimal < low < medium < high < xhigh`, a tie going to the stronger. `none` becomes
+  the template's `off` or `none` if it has one, else `enable_thinking: false` if the template
+  reads that, else the weakest level it names.
+- A template that reads only `enable_thinking`: `none` is `false`, any other value `true`.
+- A template with neither switch is rendered as if the field were absent.
+
+`thinking_budget` (integer >= 0, tokens, or the word `"auto"` or `"off"`; a negative or non-integer
+number and any other string is a protocol error) limits how long the reply may reason. Stop strings do not apply inside reasoning, so without it a model
+can reason for tens of thousands of tokens. The engine counts the tokens generated while the
+reply is inside its reasoning block. When the count reaches the budget and the block is still open,
+it forces the model's end-of-thinking marker (the tokens of `</think>` for the tokenizer, followed
+by the newlines the chat template writes after the marker, when its text shows them) as the next
+tokens: they are fed to the model as if it had produced them, so the KV cache stays consistent, and
+generation goes on into the answer. The forced tokens count toward `completion_tokens` and stream
+as the normal state change: the client sees `reasoning` end and `content` begin. A budget of `0`
+with thinking on closes the block at once, so the reply starts with the marker. A request without
+the field uses the engine's `--thinking-budget auto|off|N` (default: `auto`); the request's value wins.
+`auto` is half of what the request may generate: half of its `max_tokens`, or without one half of the
+room left after the prompt (the context, on the MLX text path also the KV budget; on the vision path
+the default length of a reply). The answer therefore always keeps at least half of the output. `off`
+lifts the limit. The final `usage` reports `reasoning_tokens` (completion tokens produced inside the
+block, the closing marker included), `thinking_budget` (the limit in force, `null` for none),
+`thinking_budget_auto` (the engine derived it) and `thinking_cut` (the limit ended the block for the
+model); the per-request log lines `chat_request_stats`, `vision_request_stats` and
+`gguf_request_stats` carry the same four values.
+The field has no effect when the template closed the block (thinking off) or the model has no
+reasoning markers. A request with a grammar gets the marker without the trailing newlines, because
+the grammar decides what comes first. For GGUF models the field is passed to llama-server as its own
+`thinking_budget_tokens`, which ends the block itself; that path was checked against the installed
+binary's strings only (llama-server 1.1.1), not against a running model. There an automatic budget is
+sent only when the chat template has a reasoning switch and the request's template arguments leave it
+on; `reasoning_tokens` counts the pieces streamed as reasoning, and `thinking_cut` is inferred from
+that count reaching the budget, because llama-server does not report it. On the MLX text path a request
+with a budget keeps lookup drafting: a verify pass applies the budget at every drafted position, so a
+draft that runs past the limit is cut there and the marker follows, and the output is the same as
+without drafts; on the vision path the MTP head keeps guessing and a
+guessed run that crosses the limit is cut where the marker goes.
 
 For `n > 1` the gateway sends `n` independent `generate` ops (distinct ids; when a seed is set,
 sequence `i` uses `seed + i`).
@@ -266,7 +339,7 @@ the engine in either order. An id that never arrives is forgotten without any fr
 
 ```json
 {"op":"tokenize","id":"t1","text":"hello","add_special_tokens":true}
-{"op":"tokenize","id":"t2","messages":[…],"tools":[…],"add_generation_prompt":true,"chat_template_kwargs":{}}
+{"op":"tokenize","id":"t2","messages":[…],"tools":[…],"add_generation_prompt":true,"chat_template_kwargs":{},"reasoning_effort":"low"}
 {"op":"detokenize","id":"t3","tokens":[1,2,3]}
 ```
 
@@ -309,9 +382,165 @@ sliding-window layer. The engine budgets `seqs x state_bytes_per_seq + tokens x 
 against `limits.kv_budget_bytes`. The field is additive: absent in older engines and for non-chat
 kinds, it reads as `0`.
 
-Without `--kv-budget-bytes` the budget is
+Without `--kv-budget-bytes` the budget is, with `--sizing fixed`,
 `clamp(max_num_seqs x (min(max_model_len, 8192) x kv_bytes_per_token + state_bytes_per_seq),
-256 MiB, min(8 GiB, 25% of the memory limit))`; an explicit value always wins.
+256 MiB, min(8 GiB, 25% of the memory limit))`, and with `--sizing auto`
+`max(25% of the memory limit, state_bytes_per_seq + 1024 x kv_bytes_per_token)`: the number of
+sequences is then bounded by admission against the budget, not by the formula. An explicit value
+always wins. Either way the budget is cut to what the limits leave.
+
+#### Automatic sizing
+
+With `--sizing auto` the engine and the gateway compute the KV budget an engine grants under a
+hard limit `H` with the same integer arithmetic (floor division, each share floored on its own;
+vectors in `docs/sizing-vectors.json`, reference `silica_engine/sizing.py`):
+
+```
+M        = H - 2 x runtime                               MLX limit; replaces H - 1 GiB
+reserve  = max(3% of H + 4% of H + 5% of M, working_reserve_bytes)
+k1       = (H - baseline - reserve) x L / (L + 2)        L = KV layers; no division when L = 0
+k2       = M - weights - 10% of M
+granted  = max(0, min(k1, k2))
+```
+
+`runtime` is the footprint after the imports and before the weights are read, `baseline` the
+footprint of the loaded, idle engine. `--memory-limit-bytes` is optional in this mode: given, it
+is used as `M`; absent, `M` is derived as above (and from `H - 1 GiB` when the footprint cannot
+be read, logged as `sizing_fallback`). With neither limit given `H` is half of physical memory.
+Also derived in this mode: the swap limit when `--swap-limit-bytes` is absent (1/64 of physical
+memory), the scratch share and the MLX buffer cache (10% and 5% of `M`, no byte floor), the idle
+footprint slack of the swap check (`H`/256), the weight prefetch (the weights, at most 1/16 of
+physical memory), the outbox bound (half the runtime footprint) and, on GGUF weights, the
+llama-server ceiling (`H` less twice the wrapper's footprint) with no 8 GiB cap on its KV budget.
+
+`ready.memory` reports what was measured and planned (additive; absent in older engines):
+
+```json
+{"sizing":"auto","runtime_bytes":520000000,"baseline_bytes":5360000000,"kv_layers":36,
+ "activation_bytes_per_token":310000,"kv_requested_bytes":0,"kv_planned_bytes":4500000000,
+ "reserve_bytes":1700000000,"pass_reserve_bytes":250000000}
+```
+
+`kv_requested_bytes` is the budget asked for (`0`: derived), `kv_planned_bytes` what the MLX limit
+leaves of it; the granted budget is `limits.kv_budget_bytes`. `reserve_bytes` stays free of
+weights and KV under the hard limit; `pass_reserve_bytes` is the part one prompt pass may always
+use. `kv_layers` counts the layers of the prompt cache that hold keys and values, counted on the
+cache the model builds: the recurrent layers of a hybrid model keep one small state each and are
+left out (Qwen4-35B-A3B: 10 of its 40 layers). The engine logs the same numbers as `sizing_plan`
+at load, one `sizing_request` line per finished request (`id`, `sizing`, `kv_reserved`, `kv_peak`,
+`footprint_peak`, `working_peak`, `reserve`, `headroom_min`) and `sizing_summary` at exit.
+
+Gateway side: requests lease KV from the granted `limits.kv_budget_bytes` when it is below what the
+gateway planned; `baseline_bytes`, `runtime_bytes`, `kv_layers` and the peaks of `stats` are kept
+in its calibration and plan the next load; `pass_reserve_bytes` is the headroom it reserves for
+the loaded model. `working_reserve_bytes` in `load` is the floor of `reserve_bytes` the gateway
+asks for after a kernel kill at the limit (see docs/gateway-spec.md "Automatic sizing").
+
+#### Expert offload
+
+A mixture-of-experts model whose experts are stored stacked per layer can run with them on disk:
+the engine keeps the other weights (`resident_bytes`) in memory and a cache of experts next to
+them, read from the original weight files on a miss. Options `offload` (`auto`, `on`, `off`) and
+`offload_cache_bytes` (flags `--offload`, `--offload-cache-bytes`; the same keys in `load`); an
+engine that understands them lists `"offload"` in its probe features and describes the experts
+there (see "Probe"). `on` is refused for kinds other than `chat` and `vision` and with
+`--sizing fixed`.
+
+The gateway always sends `on` or `off` (and the cache size with `on`) to an engine with the
+feature. Left on `auto`, an engine decides itself: on only when a layout exists and the model
+does not fit under `H` with the smallest KV budget.
+
+Shared integer arithmetic (reference `silica_engine/sizing.py`, vectors `offload_vectors` and
+`offload_fractions` in `docs/sizing-vectors.json`), with `E` the bytes of one expert of one
+layer, `L` layers of `N` experts, `k` experts per token, `resident` the weights that stay in
+memory and `baseline` the idle footprint without the cache:
+
+```
+floor(rows)  = (L × min(N, k × rows) + N) × E          one step of every layer and one whole layer
+cache(H, kv) = max(0, min(H − baseline − reserve − ceil(kv × (kv_layers + 2) / kv_layers),
+                          limit − resident − scratch − kv,
+                          L × N × E))                   limit, reserve, scratch as in GrantedKV
+kv           = max(kv_floor, min(kv_derived, room / 4)) room = GrantedKV with resident weights only
+rows         = wanted when the cache holds every expert, else
+               min(wanted, ((cache / E − N) / L) / k)   0: the cache is below floor(1)
+slots        = min(N, cache / (L × E))
+```
+
+`cache` is the largest expert cache that still lets the engine grant `kv`: an engine whose
+weights are `resident + cache` and whose baseline is `baseline + cache` grants at least `kv` by
+`GrantedKV`. A derived KV budget takes at most a quarter of the room the resident weights leave
+(all it wants when every expert fits anyway); a budget that was set is used as given. The cache
+must reach `floor(1)`; `max_num_seqs` is lowered to `rows`.
+
+`ready.memory.offload` (absent or `null` for a model without experts):
+
+| field | meaning |
+|---|---|
+| `mode` | `"on"` or `"off"`, as resolved |
+| `auto` | `true` when the engine decided, `false` when the mode was passed |
+| `cache_bytes` | the expert cache; allocated whole at load, so part of `baseline_bytes` |
+| `slots_per_layer` | experts a paged layer holds |
+| `resident_bytes` | weights in memory besides the cache |
+| `read_bytes_per_s` | read rate of the weight files, measured at load |
+| `self_check` | `true` when cached experts matched the files at load |
+| `full_layers`, `paged_layers` | optional: layers that hold all their experts and never read, and layers that read on a miss |
+
+`stats.offload` (absent or `null` while all experts are in memory), totals since the engine
+started: `hits`, `misses` (expert lookups), `evictions`, `bytes_read`, `read_s` (what the misses
+read and how long it took), `sync_s` (time spent bringing routing choices to the CPU), `tokens`
+(token rows routed), `step_s` (wall time of the steps that routed them, reads and syncs
+included), `prefetch_reads`, `prefetch_used`, `cache_bytes`, `slots_per_layer`.
+
+The non-chat kinds on MLX (vision, embedding, rerank, speech, image) report `ready.memory` too,
+with `kv_layers` and `activation_bytes_per_token` set by the vision kind only (`0` for the others),
+and log `sizing_plan` and `sizing_summary` with their `kind`, and the same `sizing_request` line per
+served request in both sizing modes: its peaks are those read while the request was in flight (the
+monitor's readings and one more when it ends), and `kv_reserved` is the KV its prompt and answer
+are charged at their full length (`0` for a kind without a KV cache). With `--sizing auto` they:
+
+- plan with the same shares of `M` (scratch 10%, MLX buffer cache 5% in place of the fixed
+  256 MiB of `--sizing fixed`) and measure `baseline_bytes` after the load (`0` with `fixed`);
+- vision: fit the KV budget under the hard limit as the chat engine does, with the `kv_layers`
+  it reports, so `limits.kv_budget_bytes` may be below `kv_planned_bytes`, and a model the hard limit
+  leaves no KV for ends with `fatal` at load in place of a kernel kill;
+- vision: let the memory budget of the prefix cache alone bound its whole-cache snapshots (as
+  many entries as the budget holds 256-token snapshots; 32 entries with `fixed`);
+- vision, every model: shorten the prefill step so that half of what `M` leaves besides the
+  weights and the KV budget holds the activations of one step, never below 64 tokens and never
+  above 2048. A `vision_prefill_tokens` the user set (any number, 2048 included) is used as given.
+  The cost of a prompt token starts as an estimate from the model's shape:
+  `num_hidden_layers x hidden_size x 5 x 2 B` (the chat probe measured 1.52 MB on 36 layers of
+  4096), or `hc_count x hidden_size x 48 x 2 B` for a model with hyper-connections. The engine
+  then measures its own prefill steps (how far a step raised MLX's memory, less the KV it
+  appended, per prompt token; the first step and steps under 256 tokens are not counted), keeps
+  the highest value and re-derives the step from it, also for the rows being read at that moment.
+  The value in use is `activation_bytes_per_token` in `ready.memory` and in every `stats`;
+- vision: `kv_used_bytes` counts the KV of the decoding rows as allocated (the byte size of their
+  cache arrays); rows still reading their prompt are counted as estimated.
+
+`activation_bytes_per_token` in `load` (`--activation-bytes-per-token`) carries the highest value
+the gateway saw in `stats` on earlier runs: the vision engine starts from it in place of its
+estimate, the chat engine plans with the larger of it and its own load-time probe. The engines
+that hold no prompt cache accept and ignore it. It is a feature of its own: the gateway sends it,
+and the `auto` spelling of the two vision options, only to an engine whose probe lists
+`"activation"`.
+
+A model without a KV cache has no budget to fit: its `limits.kv_budget_bytes` is what the limit
+leaves, as before. An embedding or rerank engine with `--sizing auto` holds its forward passes to it: after
+measuring a pass (`ready.memory.pass_bytes`) it lowers the tokens one pass may hold from 16384 to what
+`kv_budget_bytes` holds at the measured bytes per token, and answers a larger request in several passes.
+
+The GGUF kinds (chat and embedding on llama.cpp) report `ready.memory` as well:
+`runtime_bytes` is the wrapper's footprint before llama-server starts, `baseline_bytes` the
+wrapper and the loaded, idle server together (`0` when either reading failed). llama-server
+allocates its whole context at start, so `kv_planned_bytes` equals the granted
+`limits.kv_budget_bytes` and the baseline already holds it; `reserve_bytes` is what the server's
+ceiling leaves of the hard limit for the wrapper; `kv_layers`, `activation_bytes_per_token` and
+`pass_reserve_bytes` are `0`. Their `stats` carry the lifetime maxima: `footprint_peak_bytes`
+(the wrapper plus the highest footprint the kernel recorded for the server, so a spike between two
+readings counts), `working_peak_bytes` (that peak less the baseline; `0` without a baseline) and
+`kv_peak_bytes` (the highest `kv_used_bytes`). They log `sizing_plan` at load and
+`sizing_summary` at exit, with both `sizing` values.
 
 ### `accepted`
 
@@ -375,13 +604,20 @@ streaming under the same id; preemption is invisible on the wire.
  "prefix_ram_bytes":900000000,"prefix_ram_entries":14,
  "prefix_disk_bytes":7300000000,"prefix_disk_entries":96,
  "prefix_queries_total":480,"prefix_hits_total":391,"prefix_cached_tokens_total":812345,
- "spills_total":40,"disk_loads_total":22,"preemptions_total":1,
+ "spills_total":40,"disk_loads_total":22,
+ "prefix_dropped_total":3,"prefix_deferred_total":9,"prefix_disk_full_total":0,"preemptions_total":1,
  "prompt_tokens_total":1203345,"generation_tokens_total":412004,
  "steps_total":88012,"last_step_ms":24.8,
  "draft_tokens_total":5400,"draft_accepted_total":3900,"draft_passes_total":1100}
 ```
 
 All `*_total` values are monotonically increasing counters since engine start.
+
+`prefix_dropped_total` counts prefix-cache entries discarded without being kept on disk (no room in
+RAM and the disk queue could not take them, or memory pressure); `prefix_deferred_total` counts
+entries that waited in RAM for room in the disk write queue instead of being dropped;
+`prefix_disk_full_total` counts writes skipped because the cache volume had less free space than
+its reserve (10 % of the volume).
 
 `draft_*` count draft decoding (`--draft lookup`, the default; `--draft off` turns it off): tokens
 proposed, tokens the model accepted, and verify passes. They stay `0` when it is off or nothing
@@ -401,7 +637,14 @@ system swap growth itself (baseline = swap used at gateway start, reset after ev
 and stops an engine when `memory.swap_limit` is exceeded. `ready.limits.hard_limit_bytes` is `0`
 when the kernel cap could not be installed.
 The four new fields (`hard_limit_bytes`, `swap_limit_bytes`, `footprint_bytes`, `swapped_bytes`)
-are absent in older engines and read as `0`. An engine the kernel kills at `--hard-limit-bytes`
+are absent in older engines and read as `0`. So are the lifetime maxima `footprint_peak_bytes`,
+`working_peak_bytes` (footprint less the loaded engine's baseline and the KV it holds: activations,
+copies in flight, buffers) and `kv_peak_bytes`, which every engine reports for the
+gateway's calibration, and `activation_bytes_per_token` (working memory per prompt token the
+engine plans with: measured by the chat and vision engines, `0` elsewhere). A non-chat engine reports `working_peak_bytes` only with `--sizing auto`
+(it needs the baseline); the vision engine takes its KV out of it and reports that KV as
+`kv_used_bytes` (rows in flight, padded to the longest of their batch) and `prefix_ram_bytes`
+(finished prompts), while the other kinds hold no KV and report `0` for both. An engine the kernel kills at `--hard-limit-bytes`
 dies from SIGKILL without a `fatal` event; the gateway recognises it as a kernel kill because it
 did not send the signal.
 
@@ -428,7 +671,7 @@ for MLX models. `ready.model.capabilities` is
 | `generate` | all fields are honoured except `priority` (ignored; llama-server queues FIFO), `add_generation_prompt:false` (`unsupported_feature`) and `grammar` in any syntax but `gbnf` (`unsupported_feature`). `response_format`, `grammar` and `tool_choice` are passed to llama-server, which enforces them with its own grammar engine (no `tool_calls` entry in `structured_output`: llama-server decides how a forced call is written). `sampling.logit_bias`, `seed`, `stop`, `logprobs` (with token ids), tools, `chat_template_kwargs`, `continue_final_message`, `echo` work as for MLX; reasoning arrives on the `reasoning` channel, tool calls in the closing delta |
 | `usage.cached_tokens` | tokens llama-server reused from the slot's cache (per-slot prompt reuse; the engine's own prefix-cache tiers do not apply) |
 | `cancel`, `shutdown` | closing the stream frees the slot; answered with `fin:"cancelled"` as for MLX |
-| `stats` | `running`, `waiting`, `lanes` (1), `kv_budget_bytes`, `footprint_bytes` (engine process plus llama-server), `prompt_tokens_total`, `generation_tokens_total`; the other fields stay `0` |
+| `stats` | `running`, `waiting`, `lanes` (1), `kv_budget_bytes`, `kv_used_bytes` (one sequence's share of the context while a request runs), `footprint_bytes` (engine process plus llama-server), `footprint_peak_bytes`, `working_peak_bytes`, `kv_peak_bytes` (see "Automatic sizing"), `prompt_tokens_total`, `generation_tokens_total`; the other fields stay `0` |
 | memory | llama-server runs under the same jail with `hard_limit_bytes - 256 MiB`; the kernel kills it at that ceiling and the engine then sends `fatal`. If the engine dies, a guard process ends the server within about a second |
 | binary | `--llama-server PATH`, else `$SILICA_LLAMA_SERVER`, else `PATH`, then `/opt/homebrew/bin`, `/usr/local/bin`. Missing: probe `supported:false`, reason `needs optional dependencies: llama-server (GGUF chat models); install it with brew install llama.cpp ...` |
 | probe | `capabilities` as above; `scratch_bytes` = llama.cpp compute buffers (calibrated live, see formulas) on top of weights and the KV budget |
@@ -531,6 +774,30 @@ The engine checks the same limits again and answers with the error code shown.
     [--vision-max-concurrency N]  vision: requests decoded together (default 4 for models checked
                                   for batching, today qwen3_vl; 1 for the others; 1 = one at a time)
     [--vision-prefill-rows 2]     vision: prompts prefilled together (fewer: the first answer sooner)
+    [--vision-prefill-plain true] vision, Qwen4: multiply the small gate projections of a long prompt
+                                  chunk (more than 16 tokens, one row) as a whole instead of row by
+                                  row; compared with mlx-vlm's multiplication at load, off on mismatch
+    [--vision-prefill-tokens auto|N] vision: prompt tokens read per prefill step. auto (default;
+                                  in `load`: absent, null or "auto"): at most 2048, fewer when the
+                                  working memory holds fewer (see "Automatic sizing"). A number
+                                  (64-32768) is the user's and is used as given, 2048 included. A
+                                  step is capped at 256 while another request decodes
+    [--vision-checkpoint-tokens auto|N] vision: spacing of prefix-cache checkpoints inside a prompt.
+                                  auto (default; in `load`: absent, null or "auto"): 2048; the
+                                  spacing costs no working memory, the cache's byte budget bounds
+                                  what the checkpoints hold. A number: 0 = only the end, otherwise
+                                  8-1048576, used as given
+    [--ngram-readahead true]      vision, Qwen4: read the n-gram rows of the next prompt chunk from the
+                                  checkpoint files while the GPU runs the current one (one request)
+    [--ngram-resident-scales auto] vision, Qwen4: auto, true or false (a bare flag is true,
+                                  `--no-ngram-resident-scales` is false; in a `load` frame a boolean or
+                                  the string "auto"). true keeps the n-gram table's scales and biases in
+                                  memory (2.56 GB on the 35B model), false reads them from the files.
+                                  auto keeps them when weights (with the scales) + the KV budget the
+                                  engine would plan + working space fit under the memory limit, else
+                                  reads them from the files; the decision is logged once
+                                  (`ngram_resident_scales`: setting, resident, reason, scales_bytes,
+                                  memory_limit_bytes)
     [--vision-dtype auto]         vision: auto (a matmul of each, measured at load), float16 or native
     [--compute-dtype auto]        text: auto (a matmul of each, measured at load), float16 or native; float16 gets its own cache directory
     [--moe-active-experts N]      text, MoE only, experimental: experts per token (default: trained)
@@ -538,6 +805,39 @@ The engine checks the same limits again and answers with the error code shown.
     [--vision-prefix-cache-share 0.25]  vision: share of kv_budget_bytes kept for finished prompts
                                   (0 = off); the rest bounds the rows in flight
     [--vision-image-cache-bytes 134217728]  vision: memory for encoded images (0 = off)
+    [--mtp-sampling speculative]  vision, MTP head, temperature > 0: speculative (guesses drawn from
+                                  the head's distribution, kept with probability min(1, p/q); the
+                                  answer keeps the model's distribution) or match (the guess is the
+                                  head's best token and stays only if the model draws it)
+    [--mtp-seeded true]           vision, MTP head: a request with a seed and temperature > 0 uses the
+                                  head too. Its guesses and their checks draw from the request's own
+                                  key chain, and its choice of guessing or not ignores the clock, so
+                                  the same seed, prompt and options give the same tokens in every run
+                                  (in both mtp-sampling modes); false decodes seeded requests without
+                                  the head. `=false` is accepted; so is `--no-mtp-seeded`
+    [--no-mtp-wide-verify]        vision, Qwen4 with an MTP head: off = a guessed block at long context
+                                  (from ~2000 tokens) is checked in pairs of positions, as mlx-vlm
+                                  does; on (default) = all positions in one pass of the indexed
+                                  attention kernel, compared with the pairs on the loaded weights
+                                  at start (left off, with a warning, above 2e-2)
+    [--no-qsa-prealloc-index]     vision, Qwen4: off = the indexer keys of each attention layer are
+                                  copied whole at every step (mlx-vlm); on (default) = written into
+                                  a buffer that grows by a quarter; outputs are identical
+    [--no-mtp-head-prefill]       vision, MTP head: off = the head starts every answer with an empty
+                                  cache; on (default) = it first reads the last 256 prompt tokens
+                                  (hidden states kept from the prompt's own forward pass, only the
+                                  unread end of a prompt served from the prefix cache); only the
+                                  guesses change, never the answer
+    [--no-mtp-cost-recovery]      vision, MTP head: off = the draft policy keeps its cost estimate for
+                                  deeper guesses as measured (the behaviour of 0.2.1); on (default) =
+                                  it forgets an estimate it no longer measures, so one slow pass
+                                  cannot hold the draft depth at one guess until the engine restarts;
+                                  only the guesses change, never the answer
+    [--mtp-draft-vocab full]      vision, MTP head, temperature 0: full (default) = every guess
+                                  multiplies the whole output matrix; short = only its first 65536
+                                  token ids, the ids seen in the last 2048 context tokens and the
+                                  stop tokens (the model still checks over the whole vocabulary:
+                                  the answer is unchanged, the acceptance of guesses may drop)
     [--max-audio-seconds 3600]    asr: duration of one request
     [--max-audio-bytes 104857600] asr: file size
     [--max-tts-chars 4096]        tts: characters per request
@@ -956,7 +1256,8 @@ a normal answer with `supported:false`.
 
 ```json
 {"kind":"tts","kind_source":"detected","capabilities":{"operations":["speak"],"max_concurrency":1,"tts":{…}},
- "weights_bytes":355320432,"scratch_bytes":543162368,"supported":true,"reason":""}
+ "weights_bytes":355320432,"scratch_bytes":543162368,"supported":true,"reason":"",
+ "features":["sizing","activation","offload"]}
 ```
 
 | field | meaning |
@@ -964,10 +1265,13 @@ a normal answer with `supported:false`.
 | `kind` | what `ready.model.kind` will be; same detection code as the engine |
 | `kind_source` | `"detected"` or `"override"` (`--kind` given) |
 | `capabilities` | exactly the object `ready.model.capabilities` will carry, including `backend` and `device` (default limits, or the `--max-*` values passed to the probe); `null` for `chat` and for unsupported folders |
-| `weights_bytes` | total size of `*.safetensors`, `*.gguf`, `*.bin` files in the folder tree |
+| `weights_bytes` | total size of `*.safetensors`, `*.gguf`, `*.bin` files in the folder tree; for a vision model, less the parts the engine reads from the files on demand (the n-gram table's weights) and counting the table's scales and biases as resident |
+| `ngram_scales_bytes` | optional integer, absent when the model has no n-gram table (read as 0): the scales and biases of the table, already inside `weights_bytes`. When `ngram_resident_scales` resolves to false, subtract it from `weights_bytes` |
+| `offload` | optional object, only for a `chat` or `vision` model whose experts are stored stacked per layer; read from the safetensors headers, no weights are loaded: `experts_bytes` (all experts, already inside `weights_bytes`), `expert_bytes` (one expert of one layer), `layers`, `experts` (per layer), `experts_per_token`. `weights_bytes − experts_bytes` is what stays in memory when the experts are on disk |
 | `scratch_bytes` | working memory on top of the weights with a request at the capability limits (formulas below); `0` for chat |
 | `supported` | `false` when no engine path serves the folder (GGUF weights, no `config.json`, an incomplete sharded checkpoint (an index naming shard files that are not there), a TTS, ASR or image family that is not wired in, a missing optional extra, an override that does not fit the folder) |
 | `reason` | empty when supported, otherwise one sentence |
+| `features` | what this engine understands beyond the first protocol; absent in older engines (read as empty). `"sizing"`: the engine of every kind accepts `sizing` and `working_reserve_bytes`. An unknown option is fatal to an engine, so the gateway sends these two only to an engine that lists the feature, and plans the others with `sizing: fixed`. `"activation"`: the engine of every kind accepts `activation_bytes_per_token`, reports it in `stats`, and reads `vision_prefill_tokens` / `vision_checkpoint_tokens` as `auto` (flag value `auto`; in `load` absent, null or `"auto"`) or a number that is used as given. To an engine without the feature the gateway sends neither the option nor the word `auto`. `"offload"`: the engine accepts `offload` and `offload_cache_bytes`, sends the `offload` object above for a model that has experts, and reports `ready.memory.offload` and `stats.offload` (see "Expert offload"); the gateway sends the two options only to an engine that lists the feature |
 
 `scratch_bytes` formulas (bf16 activations, constants in `modalities/probe.py`):
 

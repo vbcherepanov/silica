@@ -66,7 +66,7 @@ Other modalities against the nearest alternative: embeddings +11 to +354 % over 
 
 - **8B, one or two clients:** -9 % and -1 % against mlx-serve on the second round (first token 139 ms against 103 ms). The slowdown is limited to the first minutes after a start with a warm 36 GB disk cache.
 - **First token at one or two clients** is slower than mlx-serve on both models (35B: 105 ms against 95 ms).
-- **Long prompts on a cold cache, 8B:** vmlx is faster at 1 and 8 clients (46 and 119 tok/s against 17 and 19), because it serves a shared prefix from the first request on.
+- **Long prompts on the first round, 8B:** vmlx shows 46 and 119 tok/s at 1 and 8 clients against 17 and 19. The row is not like for like: vmlx keeps a disk cache between runs (`~/.cache/vmlx-engine`) that was already filled by earlier runs of the same prompts, while silica started with an empty cache. On its very first run vmlx gave 3.4 and 5.6 tok/s.
 - **Long prompts at 8 and 32 clients, 35B:** total throughput is higher, but the first token arrives later than with Ollama (27.5 s and 81 s against 17.0 s and 67 s).
 - **Small gaps:** vision generation speed is 7 % below mlx-vlm, text-to-speech on a paragraph 4 % below mlx-audio, switching to Qwen3-1.7B is slower than oMLX (1.91 s against 1.20 s).
 - One invalid tool-call answer cluster remains on the 35B model at 128 clients (6 of 128 on the second round).
@@ -200,12 +200,17 @@ Flags override a YAML config file. The full list is in [docs/gateway-spec.md](do
 | Address and port | `--host`, `--port` | `127.0.0.1`, `8000` |
 | API key | `--api-key` | none (open, loopback only) |
 | Memory for all engines | `--gpu-memory-utilization` or `--memory-limit` | 70 % of RAM |
-| Swap growth guard | `--swap-limit` | `1GiB` |
+| Byte amounts: derived or fixed | `--sizing` | `auto` (from the machine, the model and measurements; `fixed` keeps the fixed allowances) |
+| Swap growth guard | `--swap-limit` | `auto` (1/64 of RAM) |
+| Free disk kept by downloads | `hub.min_free` (config) | `auto` (1 % of the models volume) |
 | Concurrency per model | `--max-num-seqs` | `32` |
-| KV memory per model | `--kv-budget` | `min(8GiB, 25 % of the limit)` |
-| Prefix cache location and disk size | `--cache-dir`, `--cache-disk` | `~/.cache/silica`, `48GiB` |
+| KV memory per model | `--kv-budget` | derived per model, at most `25 % of the limit` |
+| Prefix cache location and disk size | `--cache-dir`, `--cache-disk` | `~/.cache/silica`, `auto` (from free disk; `auto` can also be set explicitly) |
 | Unload idle models | `--idle-ttl` | never |
 | Draft mode | `--draft` | `lookup` |
+| N-gram scales in memory | `--ngram-resident-scales` | `auto` (by memory) |
+| Experts of a mixture-of-experts model on disk | `--offload`, `--offload-cache` | `auto` (only for a model that does not fit the memory limit; cache sized from the room left) |
+| Vision prompt step and checkpoint spacing | `--vision-prefill-tokens`, `--vision-checkpoint-tokens` | `auto` (2048; the step is lowered to what the working memory holds) |
 
 Binding to anything but loopback requires HTTPS and keys; see "Network access" and "Tokens" in the spec.
 

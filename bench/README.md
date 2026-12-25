@@ -101,7 +101,7 @@ These are the measured weak spots as of 2026-12-14, none of them hidden in the t
 - 8B, plain chat, one or two clients: -9 % and -1 % against mlx-serve on the average of two rounds; round 2 is slower (58.0 tok/s, first token 185 ms against 93 ms). Only the first block after a start with a warm 36 GB disk cache is slow.
 - First token at one or two clients is slower than mlx-serve on both models (35B 105 / 203 ms against 95 / 142 ms; 8B 139 / 212 ms against 103 / 136 ms).
 - Long prompts on a second round are not always served from the disk cache: on 35B they are not (25.0 / 30.0 / 30.7 tok/s), on 8B at 32 clients they are not (24.4 tok/s).
-- 8B long prompts on the first round, empty cache: vmlx is faster (46.2 and 119 tok/s against 16.9 and 18.9 at 1 and 8 clients).
+- 8B long prompts on the first round: vmlx shows 46.2 and 119 tok/s against 16.9 and 18.9 at 1 and 8 clients. This row is not like for like: the prompts are the same on every run, vmlx keeps a disk cache between runs (`~/.cache/vmlx-engine`) and it was already filled, while silica started with an empty cache. The very first vmlx run gave 3.4 and 5.6 tok/s.
 - 35B long prompts at 8 and 32 clients: higher total throughput, but the first token comes later than with Ollama (27.5 s and 81 s against 17.0 s and 67 s).
 - 35B tool calls at 128 clients, second round: 6 invalid answers out of 128.
 - Smaller gaps: vision generation speed -7 % against mlx-vlm, text-to-speech on a paragraph -4 % against mlx-audio, Whisper MLX on 10 s of audio -3 %, switching to Qwen3-1.7B 1.91 s against 1.20 s with oMLX.
