@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from tiny_generic import HIDDEN, VOCAB, build_model
 
+from silica_engine.modalities import lm_pool
 from silica_engine.modalities.base import BoundsPass, Counters, JobCancelled, JobContext
 from silica_engine.modalities.embedding import QUERY_TEMPLATE, EmbeddingHandler
 from silica_engine.modalities.errors import InputTooLong, InvalidRequest, TooManyItems
@@ -445,17 +446,99 @@ def test_pass_budget_follows_the_cost_of_a_token() -> None:
         mx.eval(mx.zeros((len(batch) * len(batch[0]), 256), dtype=mx.float32) + 1)
 
     full = budget.measure(run, token_id=3)
-    (batch,) = seen
-    assert len(batch) * len(batch[0]) == 16384 // PASS_SAMPLE_DIVISOR
-    assert budget.bytes_per_token >= 256 * 4
-    assert full == budget.bytes_per_token * 16384
+    sizes = [len(batch) * len(batch[0]) for batch in seen]
+    assert sizes == sorted(sizes)
+    assert sizes[-1] == 16384 // PASS_SAMPLE_DIVISOR
+    assert not budget.capped
+    assert budget.bytes_per_token >= 256 * 2
+    assert full >= budget.bytes_per_token * sizes[-1]
     assert budget.tokens == 16384
-    budget.bind(full // 4)
+    budget.bind(budget.bytes_per_token * 4096)
     assert budget.tokens == 4096
     budget.bind(0)
     assert budget.tokens == 4096
     budget.bind(1)
     assert budget.tokens == 1
+
+
+class _Peak:
+    """Stands in for PassPeak: a pass costs a fixed part plus a part per token."""
+
+    fixed = 0
+    per_token = 0
+    batch_tokens = 0
+
+    def __enter__(self) -> _Peak:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.growth_bytes = self.fixed + self.per_token * _Peak.batch_tokens
+
+
+def _synthetic_budget(
+    monkeypatch: pytest.MonkeyPatch, fixed: int, per_token: int
+) -> tuple[PassBudget, Any]:
+    monkeypatch.setattr(lm_pool, "PassPeak", _Peak)
+    _Peak.fixed, _Peak.per_token = fixed, per_token
+
+    def run(batch: list[list[int]]) -> None:
+        _Peak.batch_tokens = len(batch) * len(batch[0])
+
+    return PassBudget(16384, max_rows=128, max_width=8192), run
+
+
+def test_pass_budget_separates_the_fixed_cost_from_the_cost_of_a_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget, run = _synthetic_budget(monkeypatch, fixed=400 << 20, per_token=100_000)
+    full = budget.measure(run, token_id=3)
+    assert abs(full - ((400 << 20) + 100_000 * 16384)) < 1 << 20
+    # Charging the fixed part to every token of the sample would ask for several times that.
+    assert full < budget.bytes_per_token * 16384 // 2
+
+
+def test_pass_budget_capped_by_headroom_demands_no_memory_and_only_bounds_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget, run = _synthetic_budget(monkeypatch, fixed=400 << 20, per_token=100_000)
+    assert budget.measure(run, token_id=3, headroom_bytes=500 << 20) == 0
+    assert budget.capped
+    assert budget.bytes_per_token > 0
+    budget.bind(100 << 20)
+    assert 1 <= budget.tokens < 16384
+
+
+def test_pass_budget_under_a_ceiling_never_runs_a_sample_the_headroom_cannot_hold() -> None:
+    row_bytes = 256 * 4
+    budget = PassBudget(16384, max_rows=128, max_width=8192)
+    seen: list[list[list[int]]] = []
+
+    def run(batch: list[list[int]]) -> None:
+        seen.append(batch)
+        mx.eval(mx.zeros((len(batch) * len(batch[0]), 256), dtype=mx.float32) + 1)
+
+    headroom = 600 * row_bytes
+    full = budget.measure(run, token_id=3, headroom_bytes=headroom)
+    sizes = [len(batch) * len(batch[0]) for batch in seen]
+    assert sizes == sorted(sizes)
+    assert len(seen) > 1
+    assert sizes[-1] < 16384 // PASS_SAMPLE_DIVISOR
+    assert sizes[-1] * row_bytes <= headroom
+    assert budget.bytes_per_token > 0
+    assert budget.capped
+    assert full == 0
+
+
+def test_pass_budget_under_a_roomy_ceiling_measures_the_whole_sample() -> None:
+    budget = PassBudget(16384, max_rows=128, max_width=8192)
+    seen: list[int] = []
+
+    def run(batch: list[list[int]]) -> None:
+        seen.append(len(batch) * len(batch[0]))
+        mx.eval(mx.zeros((len(batch) * len(batch[0]), 256), dtype=mx.float32) + 1)
+
+    budget.measure(run, token_id=3, headroom_bytes=1 << 40)
+    assert seen[-1] == 16384 // PASS_SAMPLE_DIVISOR
 
 
 def test_pass_budget_does_not_bind_before_it_is_measured() -> None:

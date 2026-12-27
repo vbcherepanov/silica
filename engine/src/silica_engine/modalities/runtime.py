@@ -38,6 +38,7 @@ from silica_engine.modalities.base import (
     MergingHandler,
     Prepared,
     ReportsMemory,
+    SessionHandler,
 )
 from silica_engine.modalities.errors import UnsupportedModality
 from silica_engine.modalities.media import remove_quietly
@@ -88,6 +89,7 @@ class JobQueue:
         self._heap: list[_Entry] = []
         self._ids: dict[str, _Entry] = {}
         self._cond = threading.Condition()
+        self._poked = False
         self._seq = itertools.count()
         self._front = itertools.count(1)
         self._clock = clock
@@ -102,6 +104,13 @@ class JobQueue:
             entry = _Entry(rank(job.priority, now, self._aging_s), next(self._seq), now, job)
             heapq.heappush(self._heap, entry)
             self._ids[job.id] = entry
+            self._cond.notify()
+
+    def poke(self) -> None:
+        """Wake a `get` that waits, or make the next one return at once: something other than a
+        job needs the engine thread (audio for a live session, a cancel). Any thread."""
+        with self._cond:
+            self._poked = True
             self._cond.notify()
 
     def requeue(self, job: Prepared[Any], waited_ms: float) -> None:
@@ -120,8 +129,9 @@ class JobQueue:
         """The next job (the first one `accept` allows) and how long it waited, in ms; None when
         nothing arrived in time."""
         with self._cond:
-            if not self._ids:
+            if not self._ids and not self._poked:
                 self._cond.wait(timeout)
+            self._poked = False
             if accept is not None:
                 for entry in sorted(self._heap):
                     if self._ids.get(entry.job.id) is entry and accept(entry.job):
@@ -214,6 +224,8 @@ class ModalityRuntime:
         self._parent_pid = parent_pid
         self._swap_watch = swap_watch or SwapWatch()
         self._queue = JobQueue(aging_s=priority_aging_s)
+        if isinstance(handler, SessionHandler):
+            handler.bind_wake(self._queue.poke)
         self._counters = Counters()
         self._stopped = threading.Event()
         self._admitting = threading.Event()
@@ -256,6 +268,11 @@ class ModalityRuntime:
             raise UnsupportedModality(
                 f"a {self._handler.kind.value} model does not serve {type(op).__name__}"
             )
+        handler = self._handler
+        if isinstance(handler, SessionHandler) and isinstance(op, handler.follow_ups):
+            # Input of a session that is open: it is neither queued nor refused for memory.
+            handler.follow_up(op)
+            return
         if not self._admitting.is_set() and not self._admit_after_release():
             raise Overloaded("the engine is at its memory ceiling; retry shortly")
         if len(self._queue) >= self._max_waiting:
@@ -324,9 +341,11 @@ class ModalityRuntime:
                 self._early_cancels.remember(job_id)
         if running is not None:
             running.cancel.set()
+            self._queue.poke()
 
     def stop(self) -> None:
         self._stopped.set()
+        self._queue.poke()
 
     # --- engine thread -------------------------------------------------------------------------
 
@@ -335,8 +354,9 @@ class ModalityRuntime:
         self._monitor.start()
         handler = self._handler
         self._warm_up()
-        if isinstance(handler, ContinuousHandler) and handler.continuous:
-            self._run_continuous(handler)
+        rows = _row_handler(handler)
+        if rows is not None:
+            self._run_continuous(rows)
         elif isinstance(handler, MergingHandler):
             self._run_merging(handler)
         else:
@@ -485,11 +505,21 @@ class ModalityRuntime:
 
     # --- continuous handlers -------------------------------------------------------------------
 
-    def _run_continuous(self, handler: ContinuousHandler) -> None:
+    @staticmethod
+    def _runnable(handler: ContinuousHandler | SessionHandler) -> int:
+        """Rows that can take a step now. A session that waits for audio is active but not
+        runnable; the engine thread then sleeps in the queue until the audio wakes it."""
+        return handler.runnable() if isinstance(handler, SessionHandler) else handler.active()
+
+    def _run_continuous(self, handler: ContinuousHandler | SessionHandler) -> None:
         """Admit at most one request per turn, so rows that already decode lose one step of
-        latency to an admission (an image takes tens of milliseconds to encode), not a burst."""
+        latency to an admission (an image takes tens of milliseconds to encode), not a burst.
+
+        Every turn is one queued request (a batch job or an admission) and then one step of the
+        rows, so neither starves the other: a queued job waits for one step at most, and the rows
+        wait for one job."""
         while not self._stopped.is_set():
-            idle = handler.active() == 0
+            idle = self._runnable(handler) == 0
             # A full batch still answers what is not a row (tokenize, detokenize) at once.
             accept = None if handler.has_room() else (lambda job: not handler.is_row(job))
             item = self._queue.get(WORKER_POLL_S if idle else 0.0, accept)
@@ -498,7 +528,7 @@ class ModalityRuntime:
                     self._admit(handler, *item)
                 else:
                     self._run_job(*item)
-            if handler.active() > 0:
+            if self._runnable(handler) > 0:
                 self._advance(handler)
             elif item is None:
                 self._keep_warm.tick()
@@ -510,7 +540,9 @@ class ModalityRuntime:
             while handler.active() > 0:
                 self._advance(handler)
 
-    def _admit(self, handler: ContinuousHandler, job: Prepared[Any], queue_ms: float) -> None:
+    def _admit(
+        self, handler: ContinuousHandler | SessionHandler, job: Prepared[Any], queue_ms: float
+    ) -> None:
         started = time.perf_counter()
         ctx = self._begin(job, queue_ms)
         try:
@@ -527,7 +559,7 @@ class ModalityRuntime:
         finally:
             self._counters.compute_ms += (time.perf_counter() - started) * 1000.0
 
-    def _advance(self, handler: ContinuousHandler) -> None:
+    def _advance(self, handler: ContinuousHandler | SessionHandler) -> None:
         started = time.perf_counter()
         try:
             done = handler.step()
@@ -699,6 +731,15 @@ class ModalityRuntime:
             modality=c.fields(self._handler.kind, busy=self.busy, queued=self.queued),
             offload=self._offload.frame() if self._offload is not None else None,
         )
+
+
+def _row_handler(handler: Handler) -> ContinuousHandler | SessionHandler | None:
+    """The handler as one that steps rows (a batch or live sessions), None when it runs jobs."""
+    if isinstance(handler, SessionHandler):
+        return handler
+    if isinstance(handler, ContinuousHandler) and handler.continuous:
+        return handler
+    return None
 
 
 def _alive(pid: int) -> bool:

@@ -90,10 +90,10 @@ class RerankHandler:
         hidden = pooled_states(self._model, [pair], self._bodies)
         mx.eval(project_to_vocab(self._model, hidden.astype(self._bodies.native_dtype)))
 
-    def measure_pass(self) -> int:
+    def measure_pass(self, headroom_bytes: int = 0) -> int:
         """Bytes a pass of BATCH_TOKEN_BUDGET tokens raises memory by, measured on a smaller one."""
         self.warm_up()
-        return self._pass.measure(self._score, self._yes)
+        return self._pass.measure(self._score, self._yes, headroom_bytes)
 
     def bind_pass_memory(self, budget_bytes: int) -> None:
         self._pass.bind(budget_bytes)

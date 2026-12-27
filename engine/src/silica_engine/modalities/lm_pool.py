@@ -35,6 +35,12 @@ HALF_TWIN_MAX_BYTES: Final = 1024**3
 # memory the measurement is for.
 PASS_SAMPLE_DIVISOR: Final = 8
 PASS_SAMPLE_ROWS: Final = 8
+# The sample grows in steps of PASS_SAMPLE_STEP in width from PASS_SAMPLE_MIN_WIDTH, and under a
+# memory ceiling stops before a step that would raise memory by more than PASS_HEADROOM_SHARE of
+# what is left below it: a sample that crosses a kernel ceiling is not a measurement but a SIGKILL.
+PASS_SAMPLE_STEP: Final = 2
+PASS_SAMPLE_MIN_WIDTH: Final = 16
+PASS_HEADROOM_SHARE: Final = 0.75
 
 
 class UnsupportedArchitecture(ValueError):
@@ -202,16 +208,53 @@ class PassBudget:
         self._width = max(1, min(max_width, full_tokens // (PASS_SAMPLE_DIVISOR * self._rows)))
         self.tokens = full_tokens
         self.bytes_per_token = 0
+        self.capped = False
 
-    def measure(self, run: Callable[[list[list[int]]], object], token_id: int) -> int:
-        """Run `run` on a sample batch, keep what a padded token cost and return what a pass of
-        the full budget costs, or 0 when the sample raised MLX's memory by nothing."""
-        sample = [[token_id] * self._width for _ in range(self._rows)]
-        with PassPeak() as peak:
-            run(sample)
-        tokens = self._rows * self._width
-        self.bytes_per_token = -(-peak.growth_bytes // tokens)
+    def measure(
+        self, run: Callable[[list[list[int]]], object], token_id: int, headroom_bytes: int = 0
+    ) -> int:
+        """Run `run` on samples of growing width and return what a pass of the full budget costs;
+        0 when the sample raised MLX's memory by nothing, and 0 when the headroom stopped the
+        samples short: a measurement that did not reach the full sample must not be scaled into a
+        demand for memory, it only bounds the passes (`bytes_per_token`, the cost of the last
+        sample per token, which small samples overstate: smaller passes, never larger).
+
+        `headroom_bytes` is the memory left below the ceiling the process runs under (0: no
+        ceiling). A sample whose cost, predicted from the one before at its cost per token, would
+        eat into the headroom is not run. The cost of the full budget is the fixed part of the
+        last sample plus the slope between the last two times the budget: a pass has a cost that
+        does not follow its tokens, and charging it to every token would overstate the budget by
+        the ratio of the budget to the sample."""
+        allowed = int(headroom_bytes * PASS_HEADROOM_SHARE)
+        self.capped = False
+        samples: list[tuple[int, int]] = []
+        for width in self._sample_widths():
+            tokens = self._rows * width
+            if samples and headroom_bytes > 0 and self.bytes_per_token * tokens > allowed:
+                self.capped = True
+                break
+            sample = [[token_id] * width for _ in range(self._rows)]
+            with PassPeak() as peak:
+                run(sample)
+            samples.append((tokens, peak.growth_bytes))
+            self.bytes_per_token = -(-peak.growth_bytes // tokens)
+        return 0 if self.capped else self._full_cost(samples)
+
+    def _full_cost(self, samples: list[tuple[int, int]]) -> int:
+        tokens, growth = samples[-1]
+        if len(samples) > 1:
+            before_tokens, before_growth = samples[-2]
+            slope = (growth - before_growth) / (tokens - before_tokens)
+            if slope > 0:
+                fixed = max(0.0, growth - slope * tokens)
+                return max(growth, int(fixed + slope * self._full))
         return self.bytes_per_token * self._full
+
+    def _sample_widths(self) -> list[int]:
+        widths = [self._width]
+        while widths[0] > PASS_SAMPLE_MIN_WIDTH:
+            widths.insert(0, max(PASS_SAMPLE_MIN_WIDTH, widths[0] // PASS_SAMPLE_STEP))
+        return widths
 
     def bind(self, budget_bytes: int) -> None:
         """Hold the passes to `budget_bytes`; 0, or a model not measured, keeps the full budget."""

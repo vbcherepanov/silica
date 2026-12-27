@@ -1,5 +1,10 @@
 """Where the time of a decode step with the MTP head goes, for diagnosis.
 
+With the switch on, the passes of the model are also broken down by component (hyper-connections,
+MoE, GatedDeltaNet, attention, n-gram block, head): see `component_timing`. They come with the
+same log line per answer, under `components` (verify passes by their number of guesses, plain
+steps under `plain`).
+
 Off unless `SILICA_STEP_TIMING` is set: to time a part of a step the decoder has to wait for the
 GPU where it otherwise lets the head's work overlap with sending tokens, so a timed engine
 decodes slower than an untimed one. The figures say how a pass divides, not how fast it is.
@@ -11,6 +16,8 @@ import os
 import time
 from collections import defaultdict
 from typing import Any, Final
+
+from silica_engine.modalities import component_timing
 
 ENV: Final = "SILICA_STEP_TIMING"
 OFF_VALUES: Final = ("", "0", "false", "off")
@@ -42,8 +49,11 @@ class StepTimer:
         self._seconds: dict[tuple[int, str], float] = defaultdict(float)
         self._plain_steps = 0
         self._plain_s = 0.0
+        # The recorder belongs to the newest timer: a new answer starts from nothing.
+        component_timing.RECORDER.reset()
 
     def start(self, guesses: int) -> None:
+        component_timing.RECORDER.key = str(guesses)
         now = time.perf_counter()
         if self._ended is not None:
             self._seconds[guesses, OUTSIDE] += now - self._ended
@@ -58,6 +68,7 @@ class StepTimer:
         self._passes[guesses] += 1
         self._tokens[guesses] += tokens
         self._ended = time.perf_counter()
+        component_timing.RECORDER.key = component_timing.PLAIN
 
     def plain(self, elapsed_s: float) -> None:
         self._plain_steps += 1
@@ -66,6 +77,7 @@ class StepTimer:
 
     def interrupted(self) -> None:
         self._ended = None
+        component_timing.RECORDER.key = component_timing.PLAIN
 
     def report(self) -> dict[str, Any]:
         """Means in milliseconds per pass, for every number of guesses seen."""
@@ -80,11 +92,16 @@ class StepTimer:
                 row[f"{part}_ms"] = round(self._seconds[guesses, part] * MS / count, 3)
             passes[str(guesses)] = row
         plain = self._plain_s * MS / self._plain_steps if self._plain_steps else 0.0
-        return {"plain_steps": self._plain_steps, "plain_ms": round(plain, 3), "by_guesses": passes}
+        return {
+            "plain_steps": self._plain_steps,
+            "plain_ms": round(plain, 3),
+            "by_guesses": passes,
+            "components": component_timing.RECORDER.report(),
+        }
 
     @property
     def empty(self) -> bool:
-        return not self._passes and not self._plain_steps
+        return not self._passes and not self._plain_steps and component_timing.RECORDER.empty
 
 
 class NoTimer(StepTimer):
@@ -109,4 +126,7 @@ class NoTimer(StepTimer):
 
 
 def timer() -> StepTimer:
-    return StepTimer() if enabled() else NoTimer()
+    if not enabled():
+        return NoTimer()
+    component_timing.install()
+    return StepTimer()

@@ -23,18 +23,21 @@ import mlx.core as mx
 
 from silica_engine import log
 from silica_engine.draft.stats import DraftStats
-from silica_engine.modalities import head_prefill, step_timing
+from silica_engine.modalities import head_prefill, mtp_warmup, step_timing
 from silica_engine.modalities.draft_vocab import RECENT_CONTEXT_TOKENS, SHORT_VOCAB_ROWS, ShortVocab
 from silica_engine.modalities.mtp_head import CONFIG_FILE, HeadSource
 from silica_engine.modalities.mtp_options import (
     DEFAULT_COST_RECOVERY,
+    DEFAULT_DEPTH_COST,
     DEFAULT_DRAFT_VOCAB,
     DEFAULT_HEAD_PREFILL,
     DEFAULT_SAMPLING,
+    DEPTH_COST_PER_WIDTH,
     DRAFT_VOCAB_SHORT,
     SAMPLING_SPECULATIVE,
 )
 from silica_engine.modalities.mtp_sampling import DraftRecorder, KeySource, verify_guesses
+from silica_engine.modalities.ngram_host import HostIds
 from silica_engine.offload import blocks as offload_blocks
 from silica_engine.sampling import SeededSampler, Transform
 from silica_engine.thinking import Budget, FirstToken
@@ -57,6 +60,47 @@ PLAIN_ALPHA: Final = 0.1
 PLAIN_WARMUP_STEPS: Final = 4
 # A sample this many times the estimate had other work in between (a prefill, another batch).
 OUTLIER: Final = 3.0
+# Per-width cost model (`--mtp-depth-cost per_width`).
+# A sample above this multiple of the estimate had other work in between. Honest passes of one
+# width vary by about 3% (26.7-28.4 ms), so 1.5 keeps all of them and drops a load burst, which
+# slows a pass by 2x and more.
+WIDTH_OUTLIER: Final = 1.5
+# The first sample of a width has no estimate yet; it is judged against the neighbours' guess,
+# which can be off by the whole extra cost of a guess, so the limit is looser (as in `OUTLIER`).
+FIRST_SAMPLE_OUTLIER: Final = 3.0
+# The floor follows the fastest recent samples: it falls to a faster sample at once and rises
+# by this fraction per rejected sample, so a lasting slowdown (a hot machine) is let through
+# after about 150 passes while a burst of a few seconds is not.
+FLOOR_DOWN_ALPHA: Final = 0.5
+FLOOR_DRIFT: Final = 0.003
+# A sample this close to the floor is the new normal, whatever the estimate says.
+FLOOR_SLACK: Final = 1.15
+# Each extra guess costs about the prior's share of a plain step; a slope measured from two
+# widths is kept within these multiples of it, so one noisy pair cannot make depth free or dear.
+SLOPE_MIN_RATIO: Final = 0.25
+SLOPE_MAX_RATIO: Final = 4.0
+# A plain step costs this share of a pass with one guess: learned when both are measured, kept
+# within these bounds. It prices plain steps while none run (a policy that guesses all the time).
+PLAIN_RATIO_ALPHA: Final = 0.2
+MIN_PLAIN_RATIO: Final = 0.4
+MAX_PLAIN_RATIO: Final = 0.95
+# A width is first priced from several samples that agree, never from one: a slow pass seeds
+# nothing. The lowest SEED_SAMPLES of the last SEED_WINDOW samples must lie within
+# SEED_AGREEMENT of each other (honest passes differ by about 3%); their median is the estimate.
+SEED_SAMPLES: Final = 3
+SEED_WINDOW: Final = 6
+SEED_AGREEMENT: Final = 1.25
+# An estimate falls toward a faster sample quicker than it rises: rising is guarded by the
+# outlier rule, falling needs no guard.
+FALL_ALPHA: Final = 0.5
+# A width narrower than the chosen one that has not been sampled for this many passes is tried
+# once: its price may be an old one that a wider width's measurement has since put in doubt.
+EXPLORE_PASSES: Final = 48
+# A pause may be extended only once this many cost samples of the new probe were taken.
+MIN_FRESH_SAMPLES: Final = 5
+# Widths are measured one by one and rejected samples never reach them, so a width that is not
+# in use needs a much slower drift back than the single extra-cost average does.
+WIDTH_RECOVERY_ALPHA: Final = 0.005
 # Guessing has to beat plain steps by this factor, or measurement noise would decide.
 MIN_SPEEDUP: Final = 1.03
 MIN_PASSES: Final = 8
@@ -101,6 +145,46 @@ def _embedded_head(model_dir: Path) -> Any:
     return Qwen4ExpMTPSplitter().load(model_dir, source_config=config)
 
 
+_WIDTHS: Final = tuple(range(1, MAX_GUESSES + 1))
+
+
+@dataclass(slots=True)
+class _Track:
+    """The running price of one kind of step: an average that ignores samples taken while the
+    machine did other work, and a floor that lets a lasting slowdown through."""
+
+    value: float = 0.0
+    floor: float = 0.0
+    pending: list[float] = field(default_factory=list)
+
+    def reset(self, sample: float) -> None:
+        self.value = self.floor = sample
+        self.pending.clear()
+
+    def seed(self, sample: float) -> bool:
+        """Collect a first sample; the track gets a value once several of them agree."""
+        self.pending.append(sample)
+        del self.pending[:-SEED_WINDOW]
+        ordered = sorted(self.pending)
+        for at in range(len(ordered) - SEED_SAMPLES + 1):
+            group = ordered[at : at + SEED_SAMPLES]
+            if group[-1] <= SEED_AGREEMENT * group[0]:
+                self.reset(group[SEED_SAMPLES // 2])
+                return True
+        return False
+
+    def offer(self, sample: float, outlier: float) -> bool:
+        """Take `sample` into the average unless it is an outlier; whether it was taken."""
+        if sample < self.floor:
+            self.floor += FLOOR_DOWN_ALPHA * (sample - self.floor)
+        else:
+            self.floor = min(self.floor * (1.0 + FLOOR_DRIFT), sample)
+        if sample > outlier * self.value and sample > FLOOR_SLACK * self.floor:
+            return False
+        self.value += (FALL_ALPHA if sample < self.value else COST_ALPHA) * (sample - self.value)
+        return True
+
+
 class MtpPolicy:
     """Whether to guess, and how many tokens, from what both ways cost and yield right now.
 
@@ -112,9 +196,25 @@ class MtpPolicy:
     get the same answer in every run.
     """
 
-    def __init__(self, *, timed: bool = True, cost_recovery: bool = DEFAULT_COST_RECOVERY) -> None:
+    def __init__(
+        self,
+        *,
+        timed: bool = True,
+        cost_recovery: bool = DEFAULT_COST_RECOVERY,
+        depth_cost: str = DEFAULT_DEPTH_COST,
+    ) -> None:
         self._timed = timed
         self._cost_recovery = cost_recovery
+        # An untimed policy has no measurements to model: it prices by the priors, as before.
+        self._per_width = timed and depth_cost == DEPTH_COST_PER_WIDTH
+        self._widths = [_Track() for _ in range(MAX_GUESSES)]
+        self._plain_track = _Track()
+        self._plain_ratio: float | None = None
+        self._cold: set[int] = set()
+        # Cost samples taken since the last pause.
+        self._fresh = 0
+        # Passes since each width was last sampled.
+        self._idle = [0] * MAX_GUESSES
         # Unit of the prior costs: an untimed policy counts a plain step as 1.
         self._plain_s = 0.0 if timed else 1.0
         self._plain_samples = 0 if timed else PLAIN_WARMUP_STEPS
@@ -146,6 +246,9 @@ class MtpPolicy:
         self._pause = max(self._pause - 1, 0)
         if not self._timed:
             return
+        if self._per_width:
+            self._record_plain_per_width(elapsed_s)
+            return
         if self._plain_samples < PLAIN_WARMUP_STEPS:
             self._plain_samples += 1
             self._plain_s = elapsed_s
@@ -164,6 +267,12 @@ class MtpPolicy:
             reached = rates[guesses - 1]
             untried = max(reached - rates[guesses], 0.0)
             rates[guesses] += ACCEPTANCE_ALPHA * untried
+        if self._per_width:
+            self._idle = [count + 1 for count in self._idle]
+            if elapsed_s is not None:
+                self._idle[guesses - 1] = 0
+                self._record_width(guesses, elapsed_s)
+            return
         if self._timed and elapsed_s is not None and elapsed_s < OUTLIER * self._cost(guesses):
             extra = guesses - 1
             error = COST_ALPHA * (elapsed_s - self._cost(guesses)) / (1 + extra * extra)
@@ -173,8 +282,100 @@ class MtpPolicy:
                 prior = PRIOR_EXTRA_COST * self._plain_s
                 self._extra_s += COST_RECOVERY_ALPHA * (prior - self._extra_s)
 
+    @property
+    def plain_cost(self) -> float:
+        """What the policy now takes a plain step to cost, in seconds."""
+        return self._plain_s
+
     def _cost(self, guesses: int) -> float:
+        if self._per_width:
+            return self.width_costs()[guesses - 1]
         return self._first_s + (guesses - 1) * self._extra_s
+
+    def _record_plain_per_width(self, elapsed_s: float) -> None:
+        track = self._plain_track
+        if self._plain_samples < PLAIN_WARMUP_STEPS:
+            self._plain_samples += 1
+            track.reset(elapsed_s)
+        elif not track.offer(elapsed_s, WIDTH_OUTLIER):
+            return
+        self._plain_s = track.value
+        one = self._widths[0]
+        if one.value > 0.0 and self._plain_samples >= PLAIN_WARMUP_STEPS:
+            seen = track.value / one.value
+            ratio = self._plain_ratio
+            ratio = seen if ratio is None else ratio + PLAIN_RATIO_ALPHA * (seen - ratio)
+            self._plain_ratio = min(max(ratio, MIN_PLAIN_RATIO), MAX_PLAIN_RATIO)
+
+    def _record_width(self, guesses: int, elapsed_s: float) -> None:
+        if guesses not in self._cold:
+            # Kernels are specialised per width: the first pass of one is a compile, not a cost.
+            self._cold.add(guesses)
+            return
+        track = self._widths[guesses - 1]
+        if track.value > 0.0:
+            if not track.offer(elapsed_s, WIDTH_OUTLIER):
+                return
+            self._fresh += 1
+        else:
+            if elapsed_s >= FIRST_SAMPLE_OUTLIER * self.width_costs()[guesses - 1]:
+                return
+            self._fresh += 1
+            if not track.seed(elapsed_s):
+                return
+        if guesses == 1 and self._plain_ratio is not None:
+            # No plain step may run for a long while; the pass of one guess keeps its price fresh.
+            self._plain_s = track.value * self._plain_ratio
+        if self._cost_recovery:
+            self._recover_wider(guesses)
+
+    def _recover_wider(self, guesses: int) -> None:
+        """Let a width that is not measured now drift to what its narrower neighbour implies, so
+        one slow spell cannot keep the depth below it for good."""
+        base = self._widths[guesses - 1].value
+        slope = PRIOR_EXTRA_COST * self._plain_s
+        for width in range(guesses + 1, MAX_GUESSES + 1):
+            track = self._widths[width - 1]
+            if track.value > 0.0:
+                implied = base + slope * (width - guesses)
+                track.value += WIDTH_RECOVERY_ALPHA * (implied - track.value)
+
+    def width_costs(self) -> list[float]:
+        """The price of a pass of 1..MAX_GUESSES guesses: measured, or worked out from the widths
+        that are; never falling as the width grows."""
+        plain = self._plain_s
+        prior_slope = PRIOR_EXTRA_COST * plain
+        measured = {w: self._widths[w - 1].value for w in range(1, MAX_GUESSES + 1)}
+        measured = {w: c for w, c in measured.items() if c > 0.0}
+        if not measured:
+            return [(PRIOR_FIRST_COST + (w - 1) * PRIOR_EXTRA_COST) * plain for w in _WIDTHS]
+        known = sorted(measured)
+
+        def slope(low: int, high: int) -> float:
+            found = (measured[high] - measured[low]) / (high - low)
+            return min(max(found, SLOPE_MIN_RATIO * prior_slope), SLOPE_MAX_RATIO * prior_slope)
+
+        costs: list[float] = []
+        for width in _WIDTHS:
+            if width in measured:
+                cost = measured[width]
+            else:
+                below = [w for w in known if w < width]
+                above = [w for w in known if w > width]
+                if below and above:
+                    cost = measured[below[-1]] + slope(below[-1], above[0]) * (width - below[-1])
+                elif below:
+                    step = slope(below[-2], below[-1]) if len(below) > 1 else prior_slope
+                    cost = measured[below[-1]] + step * (width - below[-1])
+                else:
+                    step = slope(above[0], above[1]) if len(above) > 1 else prior_slope
+                    cost = max(measured[above[0]] - step * (above[0] - width), plain)
+            costs.append(cost)
+        # A narrower pass never costs more than a wider one: where a measurement says otherwise
+        # the narrower price is the stale or inflated one, so it is the one that gives way.
+        for at in range(len(costs) - 2, -1, -1):
+            costs[at] = min(costs[at], costs[at + 1])
+        return costs
 
     def _speed(self, guesses: int) -> float:
         tokens = kept = 1.0
@@ -187,14 +388,35 @@ class MtpPolicy:
         """How many tokens to guess for the next pass; 0 asks for a plain step."""
         if self._plain_samples < PLAIN_WARMUP_STEPS or self._pause > 0:
             return 0
-        if self._first_s == 0.0:
+        if self._first_s == 0.0 and not self._per_width:
             self._first_s = PRIOR_FIRST_COST * self._plain_s
             self._extra_s = PRIOR_EXTRA_COST * self._plain_s
         best = max(range(1, MAX_GUESSES + 1), key=self._speed)
+        if self._per_width:
+            best = self._explore(best)
         if self._passes < MIN_PASSES or self._speed(best) * self._plain_s >= MIN_SPEEDUP:
+            return best
+        if self._per_width and self._fresh < MIN_FRESH_SAMPLES and self._passes < PAYING_PASSES:
+            # The prices are from before the pause: drafting goes on until fresh ones say it loses.
             return best
         self._stop()
         return 0
+
+    def _heal(self) -> None:
+        """Bring a measured price down to the cheapest wider one: a narrower pass cannot cost
+        more, so a higher figure was a slow sample's, and nothing else would correct it."""
+        costs = self.width_costs()
+        for track, cost in zip(self._widths, costs, strict=True):
+            if track.value > cost > 0.0:
+                track.value = track.floor = min(track.floor, cost) if track.floor else cost
+
+    def _explore(self, best: int) -> int:
+        """`best`, or a narrower width that has not been sampled for a long time."""
+        self._heal()
+        for width in range(1, best):
+            if self._idle[width - 1] >= EXPLORE_PASSES:
+                return width
+        return best
 
     def _stop(self) -> None:
         if self._passes >= PAYING_PASSES:
@@ -209,10 +431,14 @@ class MtpPolicy:
             plain_ms=round(self._plain_s * step_timing.MS, 3),
             first_ms=round(self._first_s * step_timing.MS, 3),
             extra_ms=round(self._extra_s * step_timing.MS, 3),
+            width_ms=[round(cost * step_timing.MS, 3) for cost in self.width_costs()]
+            if self._per_width
+            else None,
             pause_tokens=self._pause,
         )
         self._next_pause = min(self._next_pause * 2, MAX_PAUSE_TOKENS)
         self._passes = 0
+        self._fresh = 0
         # The text may have changed by then: the next try starts half way back to the prior.
         prior = SAMPLED_PRIOR_ACCEPTANCE if self._sampled else PRIOR_ACCEPTANCE
         self._acceptance[self._sampled] = [
@@ -277,12 +503,15 @@ class MtpDecoder:
         sampling: str = DEFAULT_SAMPLING,
         prefill_head: bool = DEFAULT_HEAD_PREFILL,
         cost_recovery: bool = DEFAULT_COST_RECOVERY,
+        depth_cost: str = DEFAULT_DEPTH_COST,
         draft_vocab: str = DEFAULT_DRAFT_VOCAB,
         stop_tokens: Iterable[int] = (),
         short_rows: int = SHORT_VOCAB_ROWS,
         seeded_policy: MtpPolicy | None = None,
+        host_ids: HostIds | None = None,
     ) -> None:
         self.prefill_head = prefill_head
+        self._host = host_ids
         self._stops = tuple(stop_tokens)
         self._recent: OrderedDict[int, deque[int]] = OrderedDict()
         self._short = (
@@ -298,13 +527,18 @@ class MtpDecoder:
         # one of them the waiting token.
         self._offload = offload_blocks.store_of(model)
         self._head = head
-        self._policy = policy or MtpPolicy(cost_recovery=cost_recovery)
+        self._policy = policy or MtpPolicy(cost_recovery=cost_recovery, depth_cost=depth_cost)
         self._seeded_policy = seeded_policy or MtpPolicy(timed=False)
         self._session: _Session | None = None
         self._answer: int | None = None
         self._clock = _Clock()
         self._timer = step_timing.timer()
         self.stats = DraftStats()
+
+    def warm_up(self) -> None:
+        """Compile the kernels of every verify width and of the head on a dummy prompt; the
+        decoder, its policies and its counters are as they were."""
+        mtp_warmup.warm_up(self._lm, self._head, self._widest())
 
     def prompt_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """The arguments of a prompt's forward pass with what the head needs of it."""
@@ -314,6 +548,8 @@ class MtpDecoder:
 
     def prompt_started(self, uid: int, ids: list[int]) -> None:
         """A request was admitted: its last tokens are the context the short vocabulary covers."""
+        if self._host is not None:
+            self._host.begin(uid, ids)
         if self._short is None:
             return
         self._recent[uid] = deque(ids[-RECENT_CONTEXT_TOKENS:], maxlen=RECENT_CONTEXT_TOKENS)
@@ -322,6 +558,8 @@ class MtpDecoder:
 
     def token_sent(self, uid: int, token: int) -> None:
         """A plain step sent `token` of the answer to `uid`."""
+        if self._host is not None:
+            self._host.commit(uid, (token,))
         recent = self._recent.get(uid)
         if recent is not None:
             recent.append(token)
@@ -329,6 +567,8 @@ class MtpDecoder:
 
     def forget(self, uid: int) -> None:
         """The request is over."""
+        if self._host is not None:
+            self._host.forget(uid)
         self._recent.pop(uid, None)
         head_prefill.TAILS.discard(uid)
         if not self._timer.empty:
@@ -355,6 +595,8 @@ class MtpDecoder:
         """Other work ran since the last step: its time is not the step's."""
         self._clock.reset()
         self._timer.interrupted()
+        if self._host is not None:
+            self._host.disarm()
 
     def _policy_of(self, batch: Any) -> MtpPolicy:
         """The policy that serves the row: a seeded row's choices must not depend on timing."""
@@ -368,6 +610,8 @@ class MtpDecoder:
 
     def plain_step(self, batch: Any) -> None:
         """A plain step of a lone row ended."""
+        if self._host is not None:
+            self._host.disarm()
         elapsed = self._clock.lap("plain")
         if elapsed is not None:
             self._policy_of(batch).record_plain(elapsed)
@@ -379,6 +623,8 @@ class MtpDecoder:
 
     def wants(self, batch: Any) -> bool:
         uid = int(batch.uids[0])
+        if self._host is not None:
+            self._host.arm(uid, int(batch._num_tokens[0]))
         if uid != self._answer:
             self._answer = uid
             self._session = None
@@ -416,9 +662,7 @@ class MtpDecoder:
         timer = self._timer
         width = int(inputs.shape[1]) - 1
         timer.start(width)
-        self._lm._rope_deltas = batch._rope_deltas
-        self._lm._position_ids = None
-        hidden, _, transaction = self._lm.speculative_verify_hidden(inputs, batch.prompt_cache)
+        hidden, transaction = self._forward(batch, inputs)
         try:
             targets, stays = self._targets(batch, hidden, inputs, session)
             mx.eval(targets, inputs, *(() if stays is None else (stays,)))
@@ -455,11 +699,27 @@ class MtpDecoder:
         timer.end(width, len(sent))
         return PassResult(sent, reason)
 
+    def _forward(self, batch: Any, inputs: mx.array) -> tuple[mx.array, Any]:
+        """Build the verify pass; returns the hidden states and the cache transaction."""
+        self._lm._rope_deltas = batch._rope_deltas
+        self._lm._position_ids = None
+        try:
+            hidden, _, transaction = self._lm.speculative_verify_hidden(inputs, batch.prompt_cache)
+        finally:
+            # The PLE layers are done with the history once the pass is built; the head's own
+            # layers must not be served from it.
+            if self._host is not None:
+                self._host.disarm()
+        return hidden, transaction
+
     def _advance(self, batch: Any, session: _Session, sent: list[int], following: int) -> None:
         """Leave the batch as a plain step would: `sent` is out, `following` waits."""
         batch._current_tokens = None
         batch._next_tokens = mx.array([following], dtype=batch._next_tokens.dtype)
         batch._num_tokens[0] += len(sent)
+        if self._host is not None:
+            self._host.commit(session.uid, sent)
+            self._host.expect(session.uid, following)
         recent = self._recent.get(session.uid)
         if recent is not None:
             recent.extend(sent)

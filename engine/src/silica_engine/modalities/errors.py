@@ -67,6 +67,29 @@ class UnsupportedLanguage(RequestRejected):
     status = HTTPStatus.BAD_REQUEST
 
 
+class UnsupportedSampleRate(RequestRejected):
+    code = "unsupported_sample_rate"
+    status = HTTPStatus.BAD_REQUEST
+
+
+class LiveProtocolError(RequestRejected):
+    """A live-session frame out of order: a sequence gap or repeat, a wrong turn number, input
+    after `transcribe_close`."""
+
+    code = "live_protocol_error"
+    status = HTTPStatus.BAD_REQUEST
+
+
+class LiveBacklogExceeded(RequestRejected):
+    code = "live_backlog_exceeded"
+    status = HTTPStatus.TOO_MANY_REQUESTS
+
+
+class UnknownSession(RequestRejected):
+    code = "unknown_session"
+    status = HTTPStatus.NOT_FOUND
+
+
 class UnknownVoice(RequestRejected):
     code = "unknown_voice"
     status = HTTPStatus.BAD_REQUEST
@@ -79,11 +102,15 @@ __all__ = [
     "InputTooLong",
     "InvalidMedia",
     "InvalidRequest",
+    "LiveBacklogExceeded",
+    "LiveProtocolError",
     "TooManyImages",
     "TooManyItems",
+    "UnknownSession",
     "UnknownVoice",
     "UnsupportedFeature",
     "UnsupportedLanguage",
     "UnsupportedMedia",
     "UnsupportedModality",
+    "UnsupportedSampleRate",
 ]

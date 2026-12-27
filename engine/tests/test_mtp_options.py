@@ -36,6 +36,9 @@ def test_the_defaults(model_dir: Path, tmp_path: Path) -> None:
     assert options.mtp_head_prefill is True
     assert options.mtp_cost_recovery is True
     assert options.mtp_draft_vocab == mtp_options.DRAFT_VOCAB_FULL
+    assert options.mtp_depth_cost == mtp_options.DEPTH_COST_PER_WIDTH
+    assert options.mtp_warmup is True
+    assert options.ngram_host_ids is True
     assert ModalityOptions() == options.__class__()
 
 
@@ -52,6 +55,10 @@ def test_the_flags(model_dir: Path, tmp_path: Path) -> None:
             "--no-mtp-cost-recovery",
             "--mtp-draft-vocab",
             "short",
+            "--mtp-depth-cost",
+            "legacy",
+            "--no-mtp-warmup",
+            "--no-ngram-host-ids",
         )
     ).modality
     assert options.mtp_sampling == mtp_options.SAMPLING_MATCH
@@ -60,6 +67,9 @@ def test_the_flags(model_dir: Path, tmp_path: Path) -> None:
     assert options.mtp_head_prefill is False
     assert options.mtp_cost_recovery is False
     assert options.mtp_draft_vocab == mtp_options.DRAFT_VOCAB_SHORT
+    assert options.mtp_depth_cost == mtp_options.DEPTH_COST_LEGACY
+    assert options.mtp_warmup is False
+    assert options.ngram_host_ids is False
 
 
 def test_an_unknown_sampling_mode_is_refused(model_dir: Path, tmp_path: Path) -> None:
@@ -71,6 +81,10 @@ def test_an_unknown_sampling_mode_is_refused(model_dir: Path, tmp_path: Path) ->
         parse_args(_argv(model_dir, tmp_path, "--mtp-draft-vocab", "tiny"))
     with pytest.raises(OptionsError, match="mtp_draft_vocab"):
         ModalityOptions(mtp_draft_vocab="tiny")
+    with pytest.raises(SystemExit):
+        parse_args(_argv(model_dir, tmp_path, "--mtp-depth-cost", "average"))
+    with pytest.raises(OptionsError, match="mtp_depth_cost"):
+        ModalityOptions(mtp_depth_cost="average")
 
 
 def test_the_load_frame_carries_them(model_dir: Path, tmp_path: Path) -> None:
@@ -83,6 +97,9 @@ def test_the_load_frame_carries_them(model_dir: Path, tmp_path: Path) -> None:
             "mtp_head_prefill": False,
             "mtp_cost_recovery": False,
             "mtp_draft_vocab": "short",
+            "mtp_depth_cost": "legacy",
+            "mtp_warmup": False,
+            "ngram_host_ids": False,
         },
         socket=tmp_path / "e.sock",
         parent_pid=None,
@@ -94,6 +111,9 @@ def test_the_load_frame_carries_them(model_dir: Path, tmp_path: Path) -> None:
     assert config.modality.mtp_head_prefill is False
     assert config.modality.mtp_cost_recovery is False
     assert config.modality.mtp_draft_vocab == "short"
+    assert config.modality.mtp_depth_cost == "legacy"
+    assert config.modality.mtp_warmup is False
+    assert config.modality.ngram_host_ids is False
     with pytest.raises(ConfigError, match="mtp-sampling"):
         config_from_load(
             {"model": str(model_dir), "mtp_sampling": "other"},
@@ -142,3 +162,25 @@ def test_other_models_are_left_alone(patches_off: None) -> None:
     assert loaders._decode_patches(_config(), SimpleNamespace(), guessing=True) is None
     assert not qwen4_decode.wide_verify_enabled()
     assert not qwen4_decode.index_buffer_enabled()
+
+
+def _decoder(backend: MlxVlmBackend, **changed: Any) -> Any:
+    return loaders._mtp_decoder(_config(**changed), backend._model, SimpleNamespace(), None, ())
+
+
+def test_the_loader_builds_the_decoder_from_the_switches(backend: MlxVlmBackend) -> None:
+    from silica_engine.modalities import ngram_host  # noqa: PLC0415
+
+    on = _decoder(backend)
+    assert on._host is not None
+    assert on._policy._per_width
+    off = _decoder(backend, ngram_host_ids=False, mtp_depth_cost="legacy")
+    assert off._host is None
+    assert not off._policy._per_width
+    assert (
+        getattr(
+            backend._model.language_model.model.layers[1].ple.ple_embedding,
+            ngram_host.HOST_ATTRIBUTE,
+        )
+        is None
+    )

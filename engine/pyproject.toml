@@ -1,6 +1,6 @@
 [project]
 name = "silica-engine"
-version = "0.2.3"
+version = "0.4.0"
 description = "Silica inference engine: continuous batching, length lanes and a two-tier prefix cache on MLX"
 authors = [
     { name = "Vitalii Cherepanov", email = "vbcherepanov@gmail.com" }
@@ -117,6 +117,7 @@ follow_imports = "skip"
 module = [
     "silica_engine.fastpath.*",
     "silica_engine.modalities.omni.*",
+    "silica_engine.modalities.sepformer",
     "silica_engine.offload.blocks",
 ]
 disallow_subclassing_any = false

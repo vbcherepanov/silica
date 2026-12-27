@@ -121,46 +121,86 @@ def share_hyper(module: Any, merged: HyperMerged) -> None:
     merged.projection.share_storage([module.input_mix_weight_down, module.block_inject_weight])
 
 
-def _experts(block: Any, merged: MoeMerged, x: mx.array, inds: mx.array) -> mx.array:
-    """The routed experts' outputs, one row per route: gate and up in one gather matmul."""
+def route_stage(block: Any, merged: MoeMerged, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    """Router logits (with the shared gate as the last column), the experts chosen, their scores."""
+    router_out = merged.router(x)
+    inds, scores = kernels.moe_route(
+        router_out,
+        num_experts=block.num_experts,
+        top_k=block.top_k,
+        norm_topk_prob=block.norm_topk_prob,
+    )
+    return router_out, inds, scores
+
+
+def shared_stage(block: Any, merged: MoeMerged, x: mx.array) -> mx.array:
+    """The shared expert's output: gate and up in one matmul, then down."""
+    gate, up = merged.shared_gate_up.project(x, merged=True)
+    shared: mx.array = block.shared_expert.down_proj(swiglu(gate, up))
+    return shared
+
+
+def rows_stage(
+    x: mx.array, inds: mx.array, do_sort: bool
+) -> tuple[mx.array, mx.array, mx.array | None]:
+    """The input shaped for the gather matmuls, one row per route, sorted by expert if asked."""
+    x = mx.expand_dims(x, (-2, -3))
+    if not do_sort:
+        return x, inds, None
+    return gather_sort(x, inds)
+
+
+def experts_stage(
+    block: Any, merged: MoeMerged, x: mx.array, idx: mx.array, do_sort: bool
+) -> mx.array:
+    """Gate and up of the routed experts in one gather matmul, then down."""
     switch = block.switch_mlp
+    assert merged.gate_up is not None  # callers route paged blocks elsewhere
+    gate, up = merged.gate_up.split(merged.gate_up(x, idx, sorted_indices=do_sort))
+    out: mx.array = switch.down_proj(switch.activation(up, gate), idx, sorted_indices=do_sort)
+    return out
+
+
+def restore_stage(out: mx.array, inv_order: mx.array | None, shape: tuple[int, ...]) -> mx.array:
+    """One row per route back in the order of the tokens."""
+    if inv_order is not None:
+        out = scatter_unsort(out, inv_order, shape)
+    return out.squeeze(-2)
+
+
+def combine_stage(
+    routed: mx.array,
+    scores: mx.array,
+    shared: mx.array,
+    router_out: mx.array,
+    num_experts: int,
+) -> mx.array:
+    return kernels.moe_combine(routed, scores, shared, router_out, None, num_experts=num_experts)
+
+
+def routed_rows(block: Any, merged: MoeMerged, x: mx.array, inds: mx.array) -> mx.array:
+    """The routed experts' outputs, one row per route."""
     do_sort = inds.size >= SWITCH_SORT_THRESHOLD
     if merged.gate_up is None:
-        routed: mx.array = switch.routed(x, inds, sort=do_sort)
+        routed: mx.array = block.switch_mlp.routed(x, inds, sort=do_sort)
         return routed
-    x = mx.expand_dims(x, (-2, -3))
-    idx = inds
-    inv_order = None
-    if do_sort:
-        x, idx, inv_order = gather_sort(x, inds)
-    gate, up = merged.gate_up.split(merged.gate_up(x, idx, sorted_indices=do_sort))
-    out = switch.down_proj(switch.activation(up, gate), idx, sorted_indices=do_sort)
-    if inv_order is not None:
-        out = scatter_unsort(out, inv_order, inds.shape)
-    return out.squeeze(-2)
+    rows, idx, inv_order = rows_stage(x, inds, do_sort)
+    out = experts_stage(block, merged, rows, idx, do_sort)
+    return restore_stage(out, inv_order, inds.shape)
+
+
+def moe_forward(block: Any, merged: MoeMerged, x: mx.array) -> mx.array:
+    """The merged-weight forward of a sparse MoE block, for any number of tokens."""
+    router_out, inds, scores = route_stage(block, merged, x)
+    shared = shared_stage(block, merged, x)
+    routed = routed_rows(block, merged, x, inds)
+    return combine_stage(routed, scores, shared, router_out, block.num_experts)
 
 
 @cache
 def fused_moe_class(base: type) -> type:
     def call(self: Any, x: mx.array) -> mx.array:
-        merged: MoeMerged = merged_state(self)
-        router_out = merged.router(x)
-        inds, scores = kernels.moe_route(
-            router_out,
-            num_experts=self.num_experts,
-            top_k=self.top_k,
-            norm_topk_prob=self.norm_topk_prob,
-        )
-        gate, up = merged.shared_gate_up.project(x, merged=True)
-        shared = self.shared_expert.down_proj(swiglu(gate, up))
-        return kernels.moe_combine(
-            _experts(self, merged, x, inds),
-            scores,
-            shared,
-            router_out,
-            None,
-            num_experts=self.num_experts,
-        )
+        return moe_forward(self, merged_state(self), x)
 
     return type(f"Fused{base.__name__}", (base,), {"__call__": call, FUSED_MARKER: True})
 

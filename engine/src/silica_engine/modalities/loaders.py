@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -27,6 +27,7 @@ from silica_engine.modalities import (
     head_prefill,
     mtp,
     mtp_head,
+    ngram_host,
     ngram_table,
     qwen4_decode,
     qwen4_layout,
@@ -130,19 +131,22 @@ def build_handler(
     ):
         match kind:
             case Kind.EMBEDDING:
-                return _embedding(cfg)
+                handler = _embedding(cfg)
             case Kind.RERANK:
-                return _rerank(cfg)
+                handler = _rerank(cfg)
             case Kind.VISION:
-                return _vision(cfg, table, offload)
+                handler = _vision(cfg, table, offload)
             case Kind.ASR:
-                return _asr(cfg)
+                handler = _asr(cfg)
             case Kind.TTS:
-                return _tts(cfg)
+                handler = _tts(cfg)
+            case Kind.SEPARATION:
+                handler = _separation(cfg)
             case Kind.IMAGE:
-                return _image(cfg)
+                handler = _image(cfg)
             case Kind.CHAT:
                 raise ValueError("chat models are served by the scheduler, not a modality handler")
+    return handler
 
 
 def _lm(cfg: EngineConfig) -> tuple[Any, Any, dict[str, Any]]:
@@ -327,6 +331,20 @@ def _decode_patches(cfg: EngineConfig, model: Any, *, guessing: bool) -> int | N
     return start
 
 
+def _decode_forward(cfg: EngineConfig, model: Any, tokenizer: Any) -> None:
+    """Apply the options of the decode forward pass (merged weights, eval stride) to a Qwen4
+    model; the merged weights are the prompt fast path's, so they need it."""
+    from silica_engine.fastpath.qwen4 import decode as qwen4_forward  # noqa: PLC0415
+
+    qwen4_forward.configure(
+        model,
+        fused=cfg.fast_path and cfg.modality.fast_path_decode,
+        hyper=cfg.fast_path and cfg.modality.fast_path_hyper,
+        eval_stride=cfg.modality.decode_eval_stride,
+        check_prompts=qwen4_forward.check_prompts(tokenizer),
+    )
+
+
 def held_model_bytes(model: Any, head: Any, mapped: ngram_table.MappedTable | None) -> int:
     """What the loaded model holds: its arrays, the head's, and the n-gram table's resident
     scales (numpy arrays, so `parameter_bytes` does not see them) that the plan must count."""
@@ -463,6 +481,8 @@ def _vision(
         _accelerate_vision(model)
     head = _mtp_head(cfg, model, model_type) if batched else None
     long_context = _decode_patches(cfg, model, guessing=head is not None) if batched else None
+    if long_context is not None:
+        _decode_forward(cfg, model, tokenizer)
     held = held_model_bytes(model, head, mapped)
     concurrency = vision_concurrency(cfg.modality, model_type)
     if installed is not None and offload is not None:
@@ -471,6 +491,11 @@ def _vision(
         offload_report = installed.store.report(held)
         held += installed.store.nbytes
         concurrency = min(concurrency, offload.rows_per_step)
+    decoder = (
+        _mtp_decoder(cfg, model, head, long_context, _stop_tokens(tokenizer))
+        if batched and head is not None
+        else None
+    )
     return VisionHandler(
         model=model,
         processor=processor,
@@ -487,21 +512,11 @@ def _vision(
             sizing=Sizing(cfg.sizing),
             activation_bytes_per_token=_prefill_activation(text_config),
             calibrated_activation_bytes_per_token=cfg.activation_bytes_per_token or 0,
-            mtp=mtp.MtpDecoder(
-                model,
-                head,
-                sampling=cfg.modality.mtp_sampling,
-                long_context_tokens=long_context,
-                prefill_head=cfg.modality.mtp_head_prefill,
-                cost_recovery=cfg.modality.mtp_cost_recovery,
-                draft_vocab=cfg.modality.mtp_draft_vocab,
-                stop_tokens=_stop_tokens(tokenizer),
-            )
-            if head is not None
-            else None,
+            mtp=decoder,
         )
         if batched
         else None,
+        warm_up=decoder.warm_up if decoder is not None and cfg.modality.mtp_warmup else None,
         concurrency=concurrency,
         kv_bytes_per_token=kv_bytes,
         kv_layers=_kv_layers(model),
@@ -518,8 +533,38 @@ def _vision(
     )
 
 
+def _mtp_decoder(
+    cfg: EngineConfig,
+    model: Any,
+    head: Any,
+    long_context: int | None,
+    stop_tokens: Iterable[int],
+) -> mtp.MtpDecoder:
+    """The decoder that guesses with `head`, with the speed options of the engine's settings."""
+    options = cfg.modality
+    if options.ngram_host_ids:
+        host_ids = ngram_host.install(model.language_model)
+    else:
+        ngram_host.remove(model.language_model)
+        host_ids = None
+    return mtp.MtpDecoder(
+        model,
+        head,
+        sampling=options.mtp_sampling,
+        long_context_tokens=long_context,
+        prefill_head=options.mtp_head_prefill,
+        cost_recovery=options.mtp_cost_recovery,
+        depth_cost=options.mtp_depth_cost,
+        draft_vocab=options.mtp_draft_vocab,
+        stop_tokens=stop_tokens,
+        host_ids=host_ids,
+    )
+
+
 def _asr(cfg: EngineConfig) -> Handler:
     from silica_engine.modalities.asr import AsrHandler  # noqa: PLC0415
+    from silica_engine.modalities.live_backends import live_backend_for  # noqa: PLC0415
+    from silica_engine.modalities.live_features import live_info  # noqa: PLC0415
 
     config = _read_config(cfg.model) if (cfg.model / "config.json").is_file() else {}
     family = asr_family(cfg.model, config)
@@ -534,6 +579,7 @@ def _asr(cfg: EngineConfig) -> Handler:
         media=MediaDir(_media_dir(cfg)),
         options=cfg.modality,
         model_bytes=weights_bytes(cfg.model),
+        live=live_backend_for(backend, live_info(family, config)),
     )
     return handler
 
@@ -684,6 +730,20 @@ def _tts(cfg: EngineConfig) -> Handler:
         model_bytes=parameter_bytes(model),
     )
     return handler
+
+
+def _separation(cfg: EngineConfig) -> Handler:
+    from silica_engine.modalities.separation import SeparationHandler  # noqa: PLC0415
+    from silica_engine.modalities.sepformer_backend import SepformerBackend  # noqa: PLC0415
+
+    with stage("weights"):
+        backend = SepformerBackend.load(cfg.model, cfg.modality.separation_window_bytes)
+    return SeparationHandler(
+        backend=backend,
+        media=MediaDir(_media_dir(cfg)),
+        options=cfg.modality,
+        model_bytes=weights_bytes(cfg.model),
+    )
 
 
 def _image(cfg: EngineConfig) -> Handler:

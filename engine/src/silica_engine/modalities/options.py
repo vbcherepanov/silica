@@ -11,15 +11,24 @@ from pathlib import Path
 from typing import Any, Final
 
 from silica_engine import compute_dtype
+from silica_engine.modalities.decode_options import (
+    DEFAULT_FAST_PATH_DECODE,
+    DEFAULT_FAST_PATH_HYPER,
+    MIN_EVAL_STRIDE,
+)
 from silica_engine.modalities.kinds import AUTO, KIND_CHOICES
 from silica_engine.modalities.mtp_options import (
     DEFAULT_COST_RECOVERY,
+    DEFAULT_DEPTH_COST,
     DEFAULT_DRAFT_VOCAB,
     DEFAULT_HEAD_PREFILL,
+    DEFAULT_HOST_IDS,
     DEFAULT_PREALLOC_INDEX,
     DEFAULT_SAMPLING,
     DEFAULT_SEEDED,
+    DEFAULT_WARMUP,
     DEFAULT_WIDE_VERIFY,
+    DEPTH_COST_MODES,
     DRAFT_VOCAB_MODES,
     SAMPLING_MODES,
 )
@@ -50,6 +59,7 @@ DEFAULT_MAX_AUDIO_SECONDS: Final = 3600.0
 DEFAULT_MAX_AUDIO_BYTES: Final = 100 * MIB
 DEFAULT_MAX_VIDEO_BYTES: Final = 512 * MIB
 DEFAULT_MAX_TTS_CHARS: Final = 4096
+DEFAULT_SEPARATION_WINDOW_BYTES: Final = 1024 * MIB
 DEFAULT_MIN_REFERENCE_SECONDS: Final = 1.0
 DEFAULT_MAX_REFERENCE_SECONDS: Final = 30.0
 DEFAULT_MAX_GEN_IMAGES: Final = 4
@@ -146,6 +156,7 @@ class ModalityOptions:
     max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES
     max_video_bytes: int = DEFAULT_MAX_VIDEO_BYTES
     max_tts_chars: int = DEFAULT_MAX_TTS_CHARS
+    separation_window_bytes: int = DEFAULT_SEPARATION_WINDOW_BYTES
     min_reference_seconds: float = DEFAULT_MIN_REFERENCE_SECONDS
     max_reference_seconds: float = DEFAULT_MAX_REFERENCE_SECONDS
     max_gen_images: int = DEFAULT_MAX_GEN_IMAGES
@@ -161,6 +172,16 @@ class ModalityOptions:
     mtp_cost_recovery: bool = DEFAULT_COST_RECOVERY
     mtp_draft_vocab: str = DEFAULT_DRAFT_VOCAB
     mtp_seeded: bool = DEFAULT_SEEDED
+    mtp_depth_cost: str = DEFAULT_DEPTH_COST
+    mtp_warmup: bool = DEFAULT_WARMUP
+    ngram_host_ids: bool = DEFAULT_HOST_IDS
+    fast_path_decode: bool = DEFAULT_FAST_PATH_DECODE
+    fast_path_hyper: bool = DEFAULT_FAST_PATH_HYPER
+    # None: auto, which is a stride of one layer (mlx-vlm's own) until a measurement picks one.
+    decode_eval_stride: int | None = None
+    # None: the engine derives the live-transcription limits (see live_features).
+    live_max_sessions: int | None = None
+    live_max_pending_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in KIND_CHOICES:
@@ -177,6 +198,7 @@ class ModalityOptions:
             "max_audio_bytes": self.max_audio_bytes,
             "max_video_bytes": self.max_video_bytes,
             "max_tts_chars": self.max_tts_chars,
+            "separation_window_bytes": self.separation_window_bytes,
             "min_reference_seconds": self.min_reference_seconds,
             "max_reference_seconds": self.max_reference_seconds,
             "max_gen_images": self.max_gen_images,
@@ -200,6 +222,7 @@ class ModalityOptions:
             "mtp_sampling": (self.mtp_sampling, SAMPLING_MODES),
             "ngram_resident_scales": (self.ngram_resident_scales, TRISTATE_CHOICES),
             "mtp_draft_vocab": (self.mtp_draft_vocab, DRAFT_VOCAB_MODES),
+            "mtp_depth_cost": (self.mtp_depth_cost, DEPTH_COST_MODES),
             "vision_dtype": (self.vision_dtype, compute_dtype.MODES),
         }
         for name, (chosen, allowed) in choices.items():
@@ -223,9 +246,23 @@ class ModalityOptions:
                 f"vision_checkpoint_tokens must be auto, 0 or in [{MIN_VISION_CHECKPOINT_TOKENS}, "
                 f"{MAX_VISION_CHECKPOINT_TOKENS}], got {checkpoint}"
             )
+        stride = self.decode_eval_stride
+        if stride is not None and stride < MIN_EVAL_STRIDE:
+            raise OptionsError(
+                f"decode_eval_stride must be auto or >= {MIN_EVAL_STRIDE}, got {stride}"
+            )
+        self._check_live()
         for name, value in positive.items():
             if value <= 0:
                 raise OptionsError(f"{name} must be > 0, got {value}")
+
+    def _check_live(self) -> None:
+        if self.live_max_sessions is not None and self.live_max_sessions < 1:
+            raise OptionsError(f"live_max_sessions must be >= 1, got {self.live_max_sessions}")
+        if self.live_max_pending_seconds is not None and self.live_max_pending_seconds <= 0:
+            raise OptionsError(
+                f"live_max_pending_seconds must be > 0, got {self.live_max_pending_seconds}"
+            )
 
 
 def check_media_dir(path: Path) -> Path:
@@ -388,6 +425,33 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "off decodes seeded requests without it",
     )
     group.add_argument(
+        "--mtp-depth-cost",
+        choices=DEPTH_COST_MODES,
+        default=DEFAULT_DEPTH_COST,
+        help="vision, MTP head: how the draft policy prices a pass. per_width (default) measures "
+        "each number of guesses on its own, ignores samples taken while the machine did other "
+        "work and keeps the price of a plain step fresh from the passes; legacy keeps one price "
+        "for the first guess and one for each further guess; only the guesses change",
+    )
+    group.add_argument(
+        "--mtp-warmup",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_WARMUP,
+        help="vision, MTP head: when the engine is ready, run a verify pass of every width and "
+        "the head once on a dummy prompt, so the first pass of a width does not compile its "
+        "kernel (82 ms seen against 27 ms); nothing of it is kept but the compiled kernels",
+    )
+    group.add_argument(
+        "--ngram-host-ids",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_HOST_IDS,
+        help="vision, Qwen4 with an MTP head: compute the n-gram table rows of a decode step on "
+        "the host from the token history instead of reading them back from the GPU inside the "
+        "first PLE layer of every step; compared with the model's own ids on the first calls "
+        "after load (every call with SILICA_NGRAM_HOST_IDS_CHECK=1), and switched off with a "
+        "warning at the first difference",
+    )
+    group.add_argument(
         "--mtp-draft-vocab",
         choices=DRAFT_VOCAB_MODES,
         default=DEFAULT_DRAFT_VOCAB,
@@ -396,10 +460,56 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "tokens of context and the stop tokens (the model still checks over the whole "
         "vocabulary: only the guesses can get worse); loses acceptance, gains time per guess",
     )
+    group.add_argument(
+        "--fast-path-decode",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_FAST_PATH_DECODE,
+        help="vision, Qwen4 (needs --fast-path): run the single-token step and the MTP verify "
+        "pass on the merged weights the prompt fast path built, with its fused MoE glue; "
+        "compared with mlx-vlm's own forward on the loaded weights at start, and left off with "
+        "a warning when the logits are further apart than the fast path's tolerance",
+    )
+    group.add_argument(
+        "--fast-path-hyper",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_FAST_PATH_HYPER,
+        help="vision, Qwen4 (needs --fast-path): run the hyper-connections of the decode step and "
+        "the MTP verify pass as two Metal kernels; each connection is compared with mlx-vlm's "
+        "ops on real inputs at start, and all stay stock with a warning when one is off",
+    )
+    group.add_argument(
+        "--decode-eval-stride",
+        type=_auto_or_tokens,
+        default=None,
+        metavar="auto|LAYERS",
+        help="vision, Qwen4: hand the GPU the queued work of a decode or verify pass every this "
+        "many layers (mlx-vlm does it after every layer). auto, the default, is 1, mlx-vlm's "
+        "own, until a measurement on the real model picks a better one; the answers do not "
+        "depend on it",
+    )
     group.add_argument("--max-audio-seconds", type=float, default=DEFAULT_MAX_AUDIO_SECONDS)
+    group.add_argument(
+        "--live-max-sessions",
+        type=int,
+        help="asr: live transcription sessions open at once (default: derived from the model, "
+        "8 for a streaming model and 4 for the others)",
+    )
+    group.add_argument(
+        "--live-max-pending-seconds",
+        type=float,
+        help="asr: audio a live session may hold that the engine has not processed yet; more is "
+        "a live_backlog_exceeded error (default: 60, twice the 30 s a client may replay)",
+    )
     group.add_argument("--max-audio-bytes", type=int, default=DEFAULT_MAX_AUDIO_BYTES)
     group.add_argument("--max-video-bytes", type=int, default=DEFAULT_MAX_VIDEO_BYTES)
     group.add_argument("--max-tts-chars", type=int, default=DEFAULT_MAX_TTS_CHARS)
+    group.add_argument(
+        "--separation-window-bytes",
+        type=int,
+        default=DEFAULT_SEPARATION_WINDOW_BYTES,
+        help="separation: working memory of one pass of the model; audio longer than the window "
+        "that fits is separated in overlapping windows (about 14 s of audio per GiB)",
+    )
     group.add_argument("--min-reference-seconds", type=float, default=DEFAULT_MIN_REFERENCE_SECONDS)
     group.add_argument("--max-reference-seconds", type=float, default=DEFAULT_MAX_REFERENCE_SECONDS)
     group.add_argument("--max-gen-images", type=int, default=DEFAULT_MAX_GEN_IMAGES)
@@ -436,6 +546,7 @@ def from_args(args: argparse.Namespace) -> ModalityOptions:
         max_audio_bytes=args.max_audio_bytes,
         max_video_bytes=args.max_video_bytes,
         max_tts_chars=args.max_tts_chars,
+        separation_window_bytes=args.separation_window_bytes,
         min_reference_seconds=args.min_reference_seconds,
         max_reference_seconds=args.max_reference_seconds,
         max_gen_images=args.max_gen_images,
@@ -448,4 +559,12 @@ def from_args(args: argparse.Namespace) -> ModalityOptions:
         mtp_cost_recovery=args.mtp_cost_recovery,
         mtp_draft_vocab=args.mtp_draft_vocab,
         mtp_seeded=args.mtp_seeded,
+        mtp_depth_cost=args.mtp_depth_cost,
+        mtp_warmup=args.mtp_warmup,
+        ngram_host_ids=args.ngram_host_ids,
+        fast_path_decode=args.fast_path_decode,
+        fast_path_hyper=args.fast_path_hyper,
+        decode_eval_stride=args.decode_eval_stride,
+        live_max_sessions=args.live_max_sessions,
+        live_max_pending_seconds=args.live_max_pending_seconds,
     )

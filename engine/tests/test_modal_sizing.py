@@ -666,8 +666,10 @@ class PassHandler(FakeHandler):
     def __init__(self) -> None:
         super().__init__()
         self.bound: list[int] = []
+        self.headrooms: list[int] = []
 
-    def measure_pass(self) -> int:
+    def measure_pass(self, headroom_bytes: int = 0) -> int:
+        self.headrooms.append(headroom_bytes)
         return 7 * MIB
 
     def bind_pass_memory(self, budget_bytes: int) -> None:
@@ -683,6 +685,7 @@ def test_an_auto_run_reports_the_load_peak_and_the_pass_and_holds_passes_to_the_
     assert ready.memory is not None
     assert (ready.memory.load_peak_bytes, ready.memory.pass_bytes) == (123456, 7 * MIB)
     assert handler.bound == [ready.memory.kv_planned_bytes]
+    assert len(handler.headrooms) == 1
     plan = next(line for line in logs if line["event"] == "sizing_plan")
     assert (plan["load_peak"], plan["pass_bytes"]) == (123456, 7 * MIB)
 
@@ -703,3 +706,13 @@ def test_a_handler_without_passes_reports_none(
     ready, _, _ = _serve(monkeypatch, model_dir, Sizing.AUTO)
     assert ready.memory is not None
     assert ready.memory.pass_bytes == 0
+
+
+def test_the_measuring_pass_gets_what_is_left_below_the_lowest_ceiling() -> None:
+    ceilings = Ceilings(hard_limit_bytes=1200 * MIB)
+    assert entry.pass_headroom_bytes(ceilings, 1300 * MIB, 700 * MIB) == 500 * MIB
+    assert entry.pass_headroom_bytes(ceilings, 1100 * MIB, 700 * MIB) == 400 * MIB
+    assert entry.pass_headroom_bytes(Ceilings(), 1100 * MIB, 700 * MIB) == 400 * MIB
+    assert entry.pass_headroom_bytes(Ceilings(), 0, 700 * MIB) == 0
+    assert entry.pass_headroom_bytes(ceilings, 0, 0) == 0
+    assert entry.pass_headroom_bytes(ceilings, 0, 1300 * MIB) == 1

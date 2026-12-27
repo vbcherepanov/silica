@@ -1,4 +1,4 @@
-"""What a model folder holds: chat, vision, embedding, rerank, asr or tts."""
+"""What a model folder holds: chat, vision, embedding, rerank, asr, tts, image or separation."""
 
 from __future__ import annotations
 
@@ -20,11 +20,12 @@ class Kind(StrEnum):
     ASR = "asr"
     TTS = "tts"
     IMAGE = "image"
+    SEPARATION = "separation"
 
 
 AUTO: Final = "auto"
 KIND_CHOICES: Final = (AUTO, *(k.value for k in Kind))
-MEDIA_KINDS: Final = frozenset({Kind.VISION, Kind.ASR, Kind.TTS, Kind.IMAGE})
+MEDIA_KINDS: Final = frozenset({Kind.VISION, Kind.ASR, Kind.TTS, Kind.IMAGE, Kind.SEPARATION})
 
 _README_HEAD_BYTES: Final = 8192
 _ASR_MODEL_TYPES: Final = frozenset({"whisper", "parakeet", "parakeet_tdt", "wav2vec2"})
@@ -36,6 +37,7 @@ _MLX_VLM_ONLY_MODEL_TYPES: Final = frozenset({"qwen4_moe"})
 _TTS_MODEL_TYPES: Final = frozenset(
     {"chatterbox", "qwen3_tts", "csm", "bark", "dia", "orpheus", "kugelaudio"}
 )
+_SEPARATION_MODEL_TYPES: Final = frozenset({"sepformer"})
 _TTS_CONFIG_KEYS: Final = frozenset({"istftnet", "plbert"})  # Kokoro has no model_type
 
 
@@ -77,6 +79,10 @@ def _gguf_is_asr(model_dir: Path) -> bool:
 def _looks_like_image_pipeline(model_dir: Path) -> bool:
     """A diffusion pipeline folder: separate transformer, VAE and text encoder directories."""
     return all((model_dir / name).is_dir() for name in ("transformer", "vae", "text_encoder"))
+
+
+def _is_separation(model_dir: Path, config: dict[str, Any], readme: str) -> bool:
+    return str(config.get("model_type", "")).lower() in _SEPARATION_MODEL_TYPES
 
 
 def _is_tts(model_dir: Path, config: dict[str, Any], readme: str) -> bool:
@@ -127,6 +133,7 @@ def _is_image(model_dir: Path, config: dict[str, Any], readme: str) -> bool:
 
 
 _DETECTORS: Final = (
+    (Kind.SEPARATION, _is_separation),
     (Kind.TTS, _is_tts),
     (Kind.ASR, _is_asr),
     (Kind.IMAGE, _is_image),

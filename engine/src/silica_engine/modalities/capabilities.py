@@ -10,6 +10,7 @@ import shutil
 from collections.abc import Sequence
 from typing import Any, Final
 
+from silica_engine.modalities.live_features import LiveFeatures
 from silica_engine.modalities.options import ModalityOptions
 
 IMAGE_FORMATS: Final = ("png", "jpeg", "webp", "gif", "bmp")
@@ -39,6 +40,12 @@ def accepted_audio_formats() -> tuple[str, ...]:
     return NATIVE_AUDIO_FORMATS + (FFMPEG_AUDIO_FORMATS if shutil.which("ffmpeg") else ())
 
 
+LIVE_OPERATIONS: Final = (
+    "transcribe_open",
+    "transcribe_append",
+    "transcribe_commit",
+    "transcribe_close",
+)
 MLX: Final = "mlx"
 LLAMA_CPP: Final = "llama.cpp"
 GPU: Final = "gpu"
@@ -139,9 +146,10 @@ def asr_capabilities(
     prompt: bool = False,
     backend: str = MLX,
     device: str = GPU,
+    live: LiveFeatures | None = None,
 ) -> dict[str, Any]:
     return {
-        **_base(["transcribe"], backend, device),
+        **_base(["transcribe", *(LIVE_OPERATIONS if live is not None else ())], backend, device),
         "asr": {
             "sample_rate": sample_rate,
             "max_audio_seconds": options.max_audio_seconds,
@@ -153,6 +161,36 @@ def asr_capabilities(
             "word_timestamps": word_timestamps,
             "tasks": list(tasks),
             "prompt": prompt,
+            **({"live": live.capabilities()} if live is not None else {}),
+        },
+    }
+
+
+OVERLAP_GATE_BASIS: Final = "stream_correlation"
+
+
+def separation_capabilities(
+    *,
+    sample_rate: int,
+    speakers: int,
+    window_seconds: float,
+    formats: Sequence[str],
+    options: ModalityOptions,
+    gate: dict[str, Any],
+    backend: str = MLX,
+    device: str = GPU,
+) -> dict[str, Any]:
+    return {
+        **_base(["separate"], backend, device),
+        "separation": {
+            "sample_rate": sample_rate,
+            "speakers": speakers,
+            "max_audio_seconds": options.max_audio_seconds,
+            "max_audio_bytes": options.max_audio_bytes,
+            "formats": list(formats),
+            "output_format": "wav",
+            "window_seconds": round(window_seconds, 3),
+            "overlap_gate": gate,
         },
     }
 

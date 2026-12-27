@@ -305,6 +305,18 @@ class NemotronBackend:
             int(model.preprocessor_config.sample_rate), tuple(sorted(prompt_keys))
         )
 
+    @property
+    def model(self) -> Any:
+        return self._model
+
+    @property
+    def prompt_keys(self) -> dict[str, str]:
+        return self._keys
+
+    @property
+    def default_language(self) -> str:
+        return self._default
+
     def warm_up(self) -> None:
         import mlx.core as mx  # noqa: PLC0415
 

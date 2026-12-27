@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import msgspec
+
+NonNegative = Annotated[int, msgspec.Meta(ge=0)]
 
 # --- gateway -> engine -------------------------------------------------------------------------
 
@@ -60,6 +64,34 @@ class Transcribe(msgspec.Struct, tag_field="op", tag="transcribe"):
     word_timestamps: bool = False
 
 
+class TranscribeOpen(msgspec.Struct, tag_field="op", tag="transcribe_open"):
+    """Opens a live (incremental-input) transcription session; see wire-protocol.md."""
+
+    id: str
+    sample_rate: int
+    language: str | None = None
+    delay_ms: int | None = None
+
+
+class TranscribeAppend(msgspec.Struct, tag_field="op", tag="transcribe_append"):
+    id: str
+    seq: NonNegative
+    audio: str
+
+
+class TranscribeCommit(msgspec.Struct, tag_field="op", tag="transcribe_commit"):
+    id: str
+    turn: NonNegative
+
+
+class TranscribeClose(msgspec.Struct, tag_field="op", tag="transcribe_close"):
+    id: str
+
+
+LiveOp = TranscribeOpen | TranscribeAppend | TranscribeCommit | TranscribeClose
+LIVE_FOLLOW_UP_TYPES = (TranscribeAppend, TranscribeCommit, TranscribeClose)
+
+
 class Speak(msgspec.Struct, tag_field="op", tag="speak"):
     id: str
     text: str
@@ -71,6 +103,12 @@ class Speak(msgspec.Struct, tag_field="op", tag="speak"):
     instruct: str | None = None
     reference_audio: str | None = None
     reference_text: str | None = None
+
+
+class Separate(msgspec.Struct, tag_field="op", tag="separate"):
+    id: str
+    path: str
+    speakers: int | None = None
 
 
 class GenerateImage(msgspec.Struct, tag_field="op", tag="generate_image"):
@@ -86,8 +124,19 @@ class GenerateImage(msgspec.Struct, tag_field="op", tag="generate_image"):
     format: str = "png"
 
 
-ModalityOp = Embed | Rerank | Transcribe | Speak | GenerateImage
-MODALITY_OP_TYPES = (Embed, Rerank, Transcribe, Speak, GenerateImage)
+ModalityOp = Embed | Rerank | Transcribe | LiveOp | Speak | Separate | GenerateImage
+MODALITY_OP_TYPES = (
+    Embed,
+    Rerank,
+    Transcribe,
+    TranscribeOpen,
+    TranscribeAppend,
+    TranscribeCommit,
+    TranscribeClose,
+    Speak,
+    Separate,
+    GenerateImage,
+)
 
 # --- engine -> gateway -------------------------------------------------------------------------
 
@@ -140,6 +189,42 @@ class Transcript(msgspec.Struct, tag_field="ev", tag="transcript"):
     timing: ComputeTiming
 
 
+class AudioUsage(msgspec.Struct):
+    audio_seconds: float
+
+
+class TranscriptReady(msgspec.Struct, tag_field="ev", tag="transcript_ready"):
+    id: str
+    sample_rate: int
+    delay_ms: int
+    incremental: bool
+    max_pending_seconds: float
+
+
+class TranscriptDelta(msgspec.Struct, tag_field="ev", tag="transcript_delta"):
+    id: str
+    turn: int
+    text: str
+
+
+class TranscriptTurn(msgspec.Struct, tag_field="ev", tag="transcript_turn"):
+    id: str
+    turn: int
+    text: str
+    language: str | None
+    duration_s: float
+    usage: AudioUsage
+    revised: bool = False
+
+
+class TranscriptEnd(msgspec.Struct, tag_field="ev", tag="transcript_end"):
+    id: str
+    turns: int
+    usage: AudioUsage
+    timing: ComputeTiming
+    uncommitted_audio_seconds: float = 0.0
+
+
 class AudioStart(msgspec.Struct, tag_field="ev", tag="audio_start"):
     id: str
     path: str
@@ -167,6 +252,44 @@ class AudioEnd(msgspec.Struct, tag_field="ev", tag="audio_end"):
     chars: int
     timing: ComputeTiming
     rtf: float
+
+
+class OverlapSpan(msgspec.Struct):
+    start: float
+    end: float
+
+
+class OverlapReport(msgspec.Struct):
+    """The overlap gate: `detected` is the verdict (None: audio too short or silent to judge);
+    the rest is what it was based on."""
+
+    detected: bool | None
+    basis: str
+    segments: list[OverlapSpan]
+    overlap_seconds: float
+    both_active_seconds: float
+    median_correlation: float | None
+
+
+class SeparatedSource(msgspec.Struct):
+    speaker: int
+    path: str
+    samples: int
+    bytes: int
+    rms: float
+    active_seconds: float
+
+
+class Separated(msgspec.Struct, tag_field="ev", tag="separated"):
+    id: str
+    sources: list[SeparatedSource]
+    sample_rate: int
+    format: str
+    duration_s: float
+    gain: float
+    overlap: OverlapReport
+    usage: AudioUsage
+    timing: ComputeTiming
 
 
 class ImageProgress(msgspec.Struct, tag_field="ev", tag="image_progress"):
@@ -198,9 +321,14 @@ ModalityEvent = (
     Embeddings
     | Scores
     | Transcript
+    | TranscriptReady
+    | TranscriptDelta
+    | TranscriptTurn
+    | TranscriptEnd
     | AudioStart
     | AudioChunk
     | AudioEnd
+    | Separated
     | ImageProgress
     | Images
     | Cancelled

@@ -4,7 +4,7 @@ What it rewrites is what the stock modules run for a pass of several tokens, whi
 being read. mlx-vlm decodes a single token, and verifies speculative tokens, through its own
 batch-invariant forward that reads the weights out of the modules instead of calling them, so
 nothing here changes those passes (they keep working: the stock attributes stay, as views of the
-merged weights).
+merged weights). `decode` is what points that forward at the merged weights.
 
 Not ported, and why:
 - the shared expert as one more expert of the routed gather: it pays only in a step of a few
@@ -12,6 +12,10 @@ Not ported, and why:
 - the GatedDeltaNet decode kernels: they normalise q and k with an RMS norm and a gate of the
   Qwen3.5 layout, Qwen4 adds the epsilon to the sum of squares and uses its own gated norm;
 - the 4-stream residual of the hyper-connections stays in mlx-vlm's compiled pointwise functions;
+  in the real checkpoints the merge of the mixing projection and the injection gate is refused
+  (`hyper_connection:unsupported_weights`): the first is quantized, the second a dense matrix, and
+  `MergedLinear` joins weights of one kind only. The decode forward runs them as two Metal kernels
+  that read the stock weights (see `decode` and `hyper_kernels`);
 - attention (q, k, v and the indexer projection): QSA selects blocks between the projections.
 """
 

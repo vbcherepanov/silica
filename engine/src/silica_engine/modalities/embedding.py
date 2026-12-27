@@ -89,11 +89,13 @@ class EmbeddingHandler:
         """Compile the kernels now, so the first request does not pay for it."""
         pooled_states(self._model, [[self._eos_id] * WARMUP_TOKENS], self._bodies)
 
-    def measure_pass(self) -> int:
+    def measure_pass(self, headroom_bytes: int = 0) -> int:
         """Bytes a pass of BATCH_TOKEN_BUDGET tokens raises memory by, measured on a smaller one."""
         self.warm_up()
         return self._pass.measure(
-            lambda batch: pooled_states(self._model, batch, self._bodies), self._eos_id
+            lambda batch: pooled_states(self._model, batch, self._bodies),
+            self._eos_id,
+            headroom_bytes,
         )
 
     def bind_pass_memory(self, budget_bytes: int) -> None:

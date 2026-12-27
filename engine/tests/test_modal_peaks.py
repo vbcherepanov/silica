@@ -32,6 +32,7 @@ from silica_engine.modalities.frames import (
     Embed,
     GenerateImage,
     Rerank,
+    Separate,
     Speak,
     Transcribe,
 )
@@ -59,6 +60,9 @@ REQUEST_TIMEOUT_S: Final = 3600.0
 # probe budget is the one for exactly this request. A CPU model decodes in about real time.
 ASR_SECONDS: Final = {"cpu": 600.0, "gpu": 3600.0}
 ASR_MAX_BYTES: Final = 300 * 1024**2
+# Separation runs the whole model over the audio (about 0.07 s per audio second), so its largest
+# request is ten minutes: the engine is started with this limit and the probe budgets for it.
+SEPARATION_SECONDS: Final = 600.0
 # Folders whose real-time factor makes a 4096-character request take minutes.
 # The 35B GGUF is never loaded on this machine (a standing rule of the owner); the llama.cpp
 # budget is the same formula and is checked on the smaller model.
@@ -237,6 +241,10 @@ def _requests(
         path = media / "long.wav"
         _tiled_wav(sample, path, seconds)
         return [run(Transcribe(id="a", path=str(path), word_timestamps=True, timestamps=True))]
+    if kind == "separation":
+        path = media / "mixture.wav"
+        _tiled_wav(sample, path, limits.max_audio_seconds)
+        return [run(Separate(id="p", path=str(path)))]
     if kind == "tts":
         tts = caps["tts"]
         text = (SPEECH_TEXT * (limits.max_tts_chars // len(SPEECH_TEXT) + 1))[
@@ -344,6 +352,9 @@ def test_measured_peak_fits_the_budget(name: str, media: Path, sample: Path) -> 
     if found.kind.value == "asr" and found.capabilities:
         seconds = ASR_SECONDS[found.capabilities["device"]]
         extra = ("--max-audio-seconds", str(seconds), "--max-audio-bytes", str(ASR_MAX_BYTES))
+        found = _probe(folder, extra)
+    if found.kind.value == "separation":
+        extra = ("--max-audio-seconds", str(SEPARATION_SECONDS))
         found = _probe(folder, extra)
     if found.kind.value == "chat":
         extra = (

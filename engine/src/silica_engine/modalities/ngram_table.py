@@ -270,6 +270,14 @@ class _Counters:
             calls, requested, unique, hits, ahead = self._values
             return TableStats(calls, requested, unique, hits, ahead, self._seconds)
 
+    def save(self) -> tuple[list[int], float]:
+        with self._lock:
+            return list(self._values), self._seconds
+
+    def restore(self, saved: tuple[list[int], float]) -> None:
+        with self._lock:
+            self._values, self._seconds = list(saved[0]), saved[1]
+
 
 def _read_exact(file: Path, offset: int, target: np.ndarray[Any, Any]) -> None:
     """Fill `target` (contiguous) with the bytes at `offset` of `file`."""
@@ -331,6 +339,8 @@ class MappedTable:
         self._cache_bytes = 0
         self._counters = _Counters()
         self._closed = False
+        # The ids of the last `__call__`, which a check of ids computed elsewhere compares with.
+        self.last_ids: np.ndarray[Any, Any] | None = None
 
     @property
     def head_sizes(self) -> tuple[int, ...]:
@@ -355,6 +365,17 @@ class MappedTable:
 
     def stats(self) -> TableStats:
         return self._counters.snapshot()
+
+    @contextlib.contextmanager
+    def uncounted(self) -> Iterator[None]:
+        """Lookups made inside are not counted and leave `last_ids` as it was: a warm-up is not
+        traffic."""
+        saved, last = self._counters.save(), self.last_ids
+        try:
+            yield
+        finally:
+            self._counters.restore(saved)
+            self.last_ids = last
 
     def _view(self, extent: Extent, dtype: str) -> np.ndarray[Any, Any]:
         mapped = self._maps.get(extent.file)
@@ -503,7 +524,9 @@ class MappedTable:
 
     def __call__(self, row_ids: mx.array) -> mx.array:
         """The rows of `row_ids`, an MLX array: this waits for the computation that made them."""
-        return self.lookup(np.asarray(row_ids))
+        ids = np.asarray(row_ids)
+        self.last_ids = ids
+        return self.lookup(ids)
 
     def lookup(self, ids: np.ndarray[Any, Any], *, ahead: bool = False) -> mx.array:
         """The dequantised rows of `ids`, in the shape of `ids` plus the row width.

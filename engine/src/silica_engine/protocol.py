@@ -20,9 +20,19 @@ from silica_engine.modalities.frames import (
     Images,
     Rerank,
     Scores,
+    Separate,
+    Separated,
     Speak,
     Transcribe,
+    TranscribeAppend,
+    TranscribeClose,
+    TranscribeCommit,
+    TranscribeOpen,
     Transcript,
+    TranscriptDelta,
+    TranscriptEnd,
+    TranscriptReady,
+    TranscriptTurn,
 )
 
 PROTOCOL_VERSION: Final = 1
@@ -140,7 +150,12 @@ Op = (
     | Embed
     | Rerank
     | Transcribe
+    | TranscribeOpen
+    | TranscribeAppend
+    | TranscribeCommit
+    | TranscribeClose
     | Speak
+    | Separate
     | GenerateImage
 )
 
@@ -424,9 +439,14 @@ Event = (
     | Embeddings
     | Scores
     | Transcript
+    | TranscriptReady
+    | TranscriptDelta
+    | TranscriptTurn
+    | TranscriptEnd
     | AudioStart
     | AudioChunk
     | AudioEnd
+    | Separated
     | ImageProgress
     | Images
     | Cancelled

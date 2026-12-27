@@ -471,3 +471,65 @@ def test_vision_scratch_and_concurrency_grow_with_the_batch(
     assert serial["capabilities"]["max_concurrency"] == 1
     assert wide["capabilities"]["max_concurrency"] == 8
     assert serial["scratch_bytes"] < auto["scratch_bytes"] < wide["scratch_bytes"]
+
+
+def _nemotron_folder(folder: Path, style: str = "chunked_limited") -> None:
+    folder.mkdir()
+    config = {
+        "model_type": "nemotron_asr",
+        "preprocessor": {"sample_rate": 16000},
+        "encoder": {
+            "att_context_style": style,
+            "att_context_size": [[56, 3], [56, 0], [56, 6], [56, 13]],
+        },
+        "prompt": {"prompt_dictionary": {"en-US": 0, "de-DE": 1}},
+    }
+    (folder / "config.json").write_text(json.dumps(config))
+    write(folder, "model.safetensors")
+
+
+def test_a_streaming_nemotron_announces_incremental_live_transcription(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / "nemotron"
+    _nemotron_folder(folder)
+    code, out = run_probe(capsys, folder)
+    assert code == 0
+    caps = out["capabilities"]
+    assert caps["operations"] == [
+        "transcribe",
+        "transcribe_open",
+        "transcribe_append",
+        "transcribe_commit",
+        "transcribe_close",
+    ]
+    assert caps["asr"]["live"] == {
+        "incremental": True,
+        "sample_rate": 16000,
+        "delays_ms": [80, 320, 560, 1120],
+        "default_delay_ms": 1120,
+        "max_sessions": 8,
+        "max_pending_seconds": 60.0,
+    }
+
+
+def test_a_buffered_nemotron_is_served_by_re_transcription(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / "nemotron-unified"
+    _nemotron_folder(folder, style="chunked_limited_with_rc")
+    _, out = run_probe(capsys, folder)
+    live = out["capabilities"]["asr"]["live"]
+    assert (live["incremental"], live["delays_ms"], live["max_sessions"]) == (False, [], 4)
+
+
+def test_live_limits_follow_the_options_and_the_scratch_estimate(tmp_path: Path) -> None:
+    folder = tmp_path / "nemotron"
+    _nemotron_folder(folder)
+    plain = probe.probe_model(folder, ModalityOptions())
+    wide = probe.probe_model(
+        folder, ModalityOptions(live_max_sessions=12, live_max_pending_seconds=120.0)
+    )
+    live = wide.capabilities["asr"]["live"]
+    assert (live["max_sessions"], live["max_pending_seconds"]) == (12, 120.0)
+    assert wide.scratch_bytes > plain.scratch_bytes

@@ -88,13 +88,22 @@ def measured_baseline_bytes(process: jail.ProcessMemory) -> int:
         return 0
 
 
-def measured_pass_bytes(handler: Handler, plan: MemoryPlan) -> int:
+def pass_headroom_bytes(ceilings: Ceilings, kernel_ceiling: int, baseline_bytes: int) -> int:
+    """Memory left between the idle footprint and the lowest ceiling the process is held to,
+    which a measuring pass must stay within; 0 when there is no ceiling or no footprint reading."""
+    limits = [limit for limit in (ceilings.hard_limit_bytes, kernel_ceiling) if limit]
+    if not limits or baseline_bytes <= 0:
+        return 0
+    return max(1, min(limits) - baseline_bytes)
+
+
+def measured_pass_bytes(handler: Handler, plan: MemoryPlan, headroom_bytes: int = 0) -> int:
     """What the largest pass of a handler that runs passes of a token budget raises memory by, and
     the passes held to the memory the plan grants them; 0 for any other handler. The cache the
     measuring pass leaves is returned, so that the idle footprint read before it stays true."""
     if not isinstance(handler, BoundsPass):
         return 0
-    pass_bytes = handler.measure_pass()
+    pass_bytes = handler.measure_pass(headroom_bytes)
     mx.clear_cache()
     handler.bind_pass_memory(plan.kv_budget_bytes)
     return pass_bytes
@@ -179,7 +188,13 @@ def serve(
     process = jail.ProcessMemory()
     baseline_bytes = measured_baseline_bytes(process) if mode is Sizing.AUTO else 0
     load_peak_bytes = peak_footprint_bytes(process) if mode is Sizing.AUTO else 0
-    pass_bytes = measured_pass_bytes(handler, plan) if mode is Sizing.AUTO else 0
+    pass_bytes = (
+        measured_pass_bytes(
+            handler, plan, pass_headroom_bytes(ceilings, kernel_ceiling, baseline_bytes)
+        )
+        if mode is Sizing.AUTO
+        else 0
+    )
     governor = build_governor(
         cfg,
         plan,

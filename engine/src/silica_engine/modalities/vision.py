@@ -170,7 +170,9 @@ class VisionHandler:
         thinking_budget: BudgetSetting = OFF,
         offload: offload_blocks.Installed | None = None,
         offload_report: OffloadReport | None = None,
+        warm_up: Callable[[], None] | None = None,
     ) -> None:
+        self._warm = warm_up
         self._thinking_budget = thinking_budget
         # The expert store of a model whose experts stay on disk, and what the ready frame says
         # of the experts either way.
@@ -212,6 +214,11 @@ class VisionHandler:
             if batch is not None
             else None
         )
+
+    def warm_up(self) -> None:
+        """Compile what the first request would: the MTP head's verify kernels, when it has one."""
+        if self._warm is not None:
+            self._warm()
 
     def describe(self) -> Description:
         options = self._options

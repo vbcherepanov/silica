@@ -30,3 +30,17 @@ DEFAULT_COST_RECOVERY: Final = True
 # A request with a seed may use the head: its guesses and their checks draw from the request's
 # own keys, and its choices of when to guess do not depend on timing.
 DEFAULT_SEEDED: Final = True
+# How the draft policy prices a pass: "per_width" keeps one measured cost for each number of
+# guesses (widths never seen are estimated from their neighbours) and keeps the price of a plain
+# step fresh from the passes of one guess; "legacy" keeps one price for the first guess and one
+# for each further guess, as before.
+DEPTH_COST_PER_WIDTH: Final = "per_width"
+DEPTH_COST_LEGACY: Final = "legacy"
+DEPTH_COST_MODES: Final = (DEPTH_COST_PER_WIDTH, DEPTH_COST_LEGACY)
+DEFAULT_DEPTH_COST: Final = DEPTH_COST_PER_WIDTH
+# Run a verify pass of every width and the head once on a dummy prompt when the model is loaded,
+# so the first real pass of a width does not compile its kernel.
+DEFAULT_WARMUP: Final = True
+# Compute the n-gram table rows of a decode step on the host from the token history, instead of
+# reading them back from the GPU inside the first PLE layer of every step.
+DEFAULT_HOST_IDS: Final = True

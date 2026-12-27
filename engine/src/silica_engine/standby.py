@@ -55,6 +55,7 @@ PREIMPORT: Final = {
     "vision": ("mlx_vlm",),
     "tts": ("misaki.en",),
     "speech": ("mlx_audio.stt.utils", "mlx_audio.tts.utils"),
+    "separation": ("mlx_audio.audio_io",),
 }
 # Work that does not depend on the model, run after the imports of the same stack.
 PREBUILD: Final = {"tts": ("silica_engine.modalities.tts_backends", "prebuild_g2p")}

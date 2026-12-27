@@ -33,6 +33,8 @@ from silica_engine.modalities.frames import (
     Embeddings,
     Rerank,
     Scores,
+    Separate,
+    Separated,
     Speak,
     Transcribe,
     Transcript,
@@ -117,7 +119,8 @@ class Client(EngineProcess):
                 continue
             seen.append(event)
             if isinstance(
-                event, protocol.RequestError | Embeddings | Scores | Transcript | AudioEnd
+                event,
+                protocol.RequestError | Embeddings | Scores | Transcript | AudioEnd | Separated,
             ):
                 return seen
             if isinstance(event, protocol.Step) and any(d.fin for d in event.d):
@@ -369,6 +372,36 @@ def test_asr_transcribes_what_tts_spoke(speech: Path, media: Path) -> None:
         (error,) = engine.request(Transcribe(id="a2", path=str(copy), language="xx"), "a2")
         assert isinstance(error, protocol.RequestError)
         assert error.code == "unsupported_language"
+        assert engine.shutdown() == 0
+    finally:
+        engine.close()
+
+
+def test_separation_splits_two_overlapping_voices(media: Path) -> None:
+    folder = _need("sepformer-whamr16k-mlx")
+    data = Path(os.environ.get("SILICA_SEPARATION_DATA") or "<set SILICA_SEPARATION_DATA>")
+    mixture = data / "data" / "p1_full_eq.wav"
+    if not mixture.is_file():
+        pytest.skip("set SILICA_SEPARATION_DATA to the sep-bench folder")
+    engine = Client(folder, media)
+    try:
+        info = engine.ready.model
+        assert info.kind == "separation"
+        assert info.capabilities["separation"]["speakers"] == 2
+        copy = media / "mixture.wav"
+        copy.write_bytes(mixture.read_bytes())
+        (frame,) = engine.request(Separate(id="s1", path=str(copy)), "s1")
+        assert isinstance(frame, Separated)
+        assert frame.overlap.detected is True
+        assert [source.speaker for source in frame.sources] == [0, 1]
+        for source in frame.sources:
+            assert Path(source.path).parent == media.resolve()
+            with wave.open(source.path, "rb") as stream:
+                assert stream.getframerate() == frame.sample_rate == 16000
+                assert stream.getnframes() == source.samples
+        (error,) = engine.request(Separate(id="s2", path=str(copy), speakers=3), "s2")
+        assert isinstance(error, protocol.RequestError)
+        assert error.code == "unsupported_feature"
         assert engine.shutdown() == 0
     finally:
         engine.close()

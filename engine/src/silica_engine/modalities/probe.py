@@ -67,10 +67,17 @@ from silica_engine.modalities.kinds import (
     detect_kind,
     readme_languages,
 )
+from silica_engine.modalities.live_features import live_features, live_info
 from silica_engine.modalities.omni.capabilities import omni_capabilities, omni_scratch_bytes
 from silica_engine.modalities.omni.config import OmniConfigError, is_omni_config, omni_config
 from silica_engine.modalities.omni.media import available_media
 from silica_engine.modalities.options import ModalityOptions
+from silica_engine.modalities.separation import (
+    scratch_bytes,
+    separation_capabilities_of,
+    sepformer_features,
+)
+from silica_engine.modalities.sepformer_config import SepformerConfig, SepformerConfigError
 from silica_engine.modalities.tts import REFERENCE_IGNORED, REFERENCE_REQUIRED
 from silica_engine.modalities.tts_backends import (
     CHATTERBOX_LANGUAGES,
@@ -154,6 +161,7 @@ REQUIRED_MODULES: Final = {
     Kind.ASR: ("audio", ("mlx_audio",)),
     Kind.TTS: ("audio", ("mlx_audio", "misaki")),
     Kind.IMAGE: ("image", ("mflux",)),
+    Kind.SEPARATION: ("audio", ("mlx_audio",)),  # decodes the upload
 }
 INSTALL_ALL: Final = "uv sync --extra media"  # also what a plain `uv sync` (dev group) installs
 # What this engine understands beyond the first protocol, for a gateway that must not send an
@@ -532,6 +540,7 @@ def _asr(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -> B
     if family is None:
         raise UnsupportedModel(_asr_refusal(model_dir, config))
     features = _asr_features(model_dir, config, family)
+    live = live_features(live_info(family, config), features.sample_rate, options)
     capabilities = asr_capabilities(
         sample_rate=features.sample_rate,
         languages=features.languages,
@@ -544,6 +553,7 @@ def _asr(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -> B
         options=options,
         backend=features.name,
         device=features.device,
+        live=live,
     )
     seconds = int(options.max_audio_seconds)
     pcm = seconds * features.sample_rate * PCM_BYTES_PER_SAMPLE
@@ -555,7 +565,7 @@ def _asr(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -> B
         working = ASR_WHISPER_MLX_WORKING_BYTES
     else:
         working = ASR_WHISPER_WORKING_BYTES
-    return capabilities, pcm + working + SLACK_BYTES
+    return capabilities, pcm + working + live.working_bytes + SLACK_BYTES
 
 
 def _asr_refusal(model_dir: Path, config: dict[str, Any]) -> str:
@@ -732,6 +742,17 @@ def _image(model_dir: Path, config: dict[str, Any], options: ModalityOptions) ->
     return capabilities, scratch
 
 
+def _separation(model_dir: Path, config: dict[str, Any], options: ModalityOptions) -> Built:
+    _need_safetensors(model_dir, config)
+    try:
+        cfg = SepformerConfig.from_dict(config)
+        features = sepformer_features(cfg, options.separation_window_bytes, MLX, GPU)
+        scratch = scratch_bytes(cfg, options)
+    except SepformerConfigError as exc:
+        raise UnsupportedModel(f"{model_dir.name}: {exc}") from exc
+    return separation_capabilities_of(features, options, accepted_audio_formats()), scratch
+
+
 _BUILDERS: Final[dict[Kind, Builder]] = {
     Kind.CHAT: _chat,
     Kind.EMBEDDING: _embedding,
@@ -740,6 +761,7 @@ _BUILDERS: Final[dict[Kind, Builder]] = {
     Kind.ASR: _asr,
     Kind.TTS: _tts,
     Kind.IMAGE: _image,
+    Kind.SEPARATION: _separation,
 }
 
 

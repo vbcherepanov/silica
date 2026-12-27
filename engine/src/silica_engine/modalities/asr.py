@@ -9,7 +9,7 @@ from typing import Any, ClassVar, Final, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from silica_engine.modalities.base import Description, JobContext, Prepared
+from silica_engine.modalities.base import Description, JobContext, Prepared, RowDone
 from silica_engine.modalities.capabilities import accepted_audio_formats, asr_capabilities
 from silica_engine.modalities.errors import (
     AudioTooLarge,
@@ -18,21 +18,30 @@ from silica_engine.modalities.errors import (
     InvalidRequest,
     UnsupportedFeature,
     UnsupportedLanguage,
+    UnsupportedSampleRate,
 )
 from silica_engine.modalities.frames import (
+    LIVE_FOLLOW_UP_TYPES,
     Cancelled,
     ComputeTiming,
     Segment,
     Transcribe,
+    TranscribeAppend,
+    TranscribeClose,
+    TranscribeCommit,
+    TranscribeOpen,
     Transcript,
 )
 from silica_engine.modalities.kinds import Kind
+from silica_engine.modalities.live import LiveBackend, LiveOpenJob, LiveOptions, LiveService
+from silica_engine.modalities.live_features import LiveFeatures, live_features
 from silica_engine.modalities.media import MediaDir, check_audio_bytes, require_format, sniff_audio
 from silica_engine.modalities.options import ModalityOptions
 
 MAX_PROMPT_CHARS: Final = 1000
 TASK_TRANSCRIBE: Final = "transcribe"
 TASK_TRANSLATE: Final = "translate"
+LANGUAGE_AUTO: Final = "auto"
 AudioReader = Callable[[str, int, float], NDArray[np.float32]]
 
 
@@ -100,7 +109,8 @@ class AsrJob:
 
 class AsrHandler:
     kind: ClassVar[Kind] = Kind.ASR
-    ops: ClassVar[tuple[type, ...]] = (Transcribe,)
+    ops: ClassVar[tuple[type, ...]] = (Transcribe, TranscribeOpen, *LIVE_FOLLOW_UP_TYPES)
+    follow_ups: ClassVar[tuple[type, ...]] = LIVE_FOLLOW_UP_TYPES
 
     def __init__(
         self,
@@ -111,6 +121,7 @@ class AsrHandler:
         model_bytes: int,
         read_audio: AudioReader = read_audio_file,
         formats: tuple[str, ...] | None = None,
+        live: LiveBackend | None = None,
     ) -> None:
         self._backend = backend
         self._media = media
@@ -118,6 +129,14 @@ class AsrHandler:
         self._model_bytes = model_bytes
         self._read_audio = read_audio
         self._formats = formats if formats is not None else accepted_audio_formats()
+        self._live: LiveService | None = None
+        if live is not None:
+            features = live_features(live.info, backend.features.sample_rate, options)
+            self._live = LiveService(live, features)
+
+    @property
+    def live_features(self) -> LiveFeatures | None:
+        return self._live.features if self._live is not None else None
 
     def describe(self) -> Description:
         f = self._backend.features
@@ -135,14 +154,19 @@ class AsrHandler:
                 options=self._options,
                 backend=f.name,
                 device=f.device,
+                live=self.live_features,
             ),
         )
 
     def warm_up(self) -> None:
         """Run the backend once on silence: the first real request is then fast."""
         self._backend.warm_up()
+        if self._live is not None:
+            self._live.warm_up()
 
-    def prepare(self, op: Transcribe) -> Prepared[AsrJob]:
+    def prepare(self, op: Transcribe | TranscribeOpen) -> Prepared[AsrJob | LiveOpenJob]:
+        if isinstance(op, TranscribeOpen):
+            return self._prepare_live(op)
         f = self._backend.features
         word = op.word_timestamps
         if word and not f.word_timestamps:
@@ -182,6 +206,41 @@ class AsrHandler:
         )
         return Prepared(id=op.id, data=AsrJob(str(file.path), request))
 
+    def _prepare_live(self, op: TranscribeOpen) -> Prepared[LiveOpenJob]:
+        live = self._live
+        if live is None:
+            raise UnsupportedFeature("this model does not serve live transcription")
+        features = live.features
+        if op.sample_rate != features.sample_rate:
+            raise UnsupportedSampleRate(
+                f"sample_rate {op.sample_rate} is not supported; live input must be "
+                f"{features.sample_rate} Hz mono PCM16"
+            )
+        language = self._live_language(op.language)
+        delay = op.delay_ms if op.delay_ms is not None else features.default_delay_ms
+        if op.delay_ms is not None and op.delay_ms not in features.delays_ms:
+            choice = (
+                f"one of {list(features.delays_ms)}"
+                if features.delays_ms
+                else "left out: this model has no selectable delay"
+            )
+            raise UnsupportedFeature(
+                f"delay_ms {op.delay_ms} is not available; it must be {choice}"
+            )
+        return live.prepare(op, LiveOptions(language=language, delay_ms=delay))
+
+    def _live_language(self, requested: str | None) -> str | None:
+        """The language code of a live session; `auto` and no language both ask for detection."""
+        if not requested or requested.strip().lower() == LANGUAGE_AUTO:
+            return None
+        code = requested.strip().lower().replace("_", "-").split("-")[0]
+        languages = self._backend.features.languages
+        if languages and code not in languages:
+            raise UnsupportedLanguage(
+                f"language {requested!r} is not served; supported: {', '.join(languages)}"
+            )
+        return code
+
     def execute(self, job: Prepared[AsrJob], ctx: JobContext) -> None:
         request = job.data.request
         rate = self._backend.features.sample_rate
@@ -209,4 +268,40 @@ class AsrHandler:
         )
 
     def cancelled(self, job: Prepared[Any]) -> Cancelled:
+        if isinstance(job.data, LiveOpenJob) and self._live is not None:
+            self._live.forget(job.id)
         return Cancelled(id=job.id)
+
+    # --- live sessions (SessionHandler) --------------------------------------------------------
+
+    def bind_wake(self, wake: Callable[[], None]) -> None:
+        if self._live is not None:
+            self._live.bind_wake(wake)
+
+    def follow_up(self, op: TranscribeAppend | TranscribeCommit | TranscribeClose) -> None:
+        if self._live is None:
+            raise UnsupportedFeature("this model does not serve live transcription")
+        self._live.follow_up(op)
+
+    def is_row(self, job: Prepared[Any]) -> bool:
+        return isinstance(job.data, LiveOpenJob)
+
+    def has_room(self) -> bool:
+        return self._live is not None and self._live.has_room()
+
+    def active(self) -> int:
+        return self._live.active() if self._live is not None else 0
+
+    def runnable(self) -> int:
+        return self._live.runnable() if self._live is not None else 0
+
+    def start(self, job: Prepared[Any], ctx: JobContext) -> bool:
+        if self._live is None:
+            raise UnsupportedFeature("this model does not serve live transcription")
+        return self._live.start(job, ctx)
+
+    def step(self) -> list[RowDone]:
+        return self._live.step() if self._live is not None else []
+
+    def abort(self) -> list[str]:
+        return self._live.abort() if self._live is not None else []

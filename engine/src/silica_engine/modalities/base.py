@@ -178,6 +178,42 @@ class ContinuousHandler(Handler, Protocol):
         ...
 
 
+@runtime_checkable
+class SessionHandler(Handler, Protocol):
+    """A handler whose requests are long-lived sessions fed by follow-up ops (live transcription).
+
+    The engine thread admits a session like a row (`start`), and steps the sessions in `step`,
+    one slice of one session per call, in round robin; ordinary requests of the same handler
+    (`is_row` false) still run through `execute` between those steps. `follow_up` is called on
+    the reader thread for the ops of `follow_ups`, which belong to a session that was opened
+    earlier. It must not block, and it calls the function given to `bind_wake` whenever the engine
+    thread has something to do that no queue entry announces. `runnable` counts the sessions
+    `step` would work on now: when it is 0 the engine thread sleeps until woken.
+    """
+
+    follow_ups: ClassVar[tuple[type, ...]]
+
+    def bind_wake(self, wake: Callable[[], None]) -> None: ...
+
+    def follow_up(self, op: Any) -> None:
+        """Validate and queue a follow-up op; raise RequestRejected for an unknown session."""
+        ...
+
+    def is_row(self, job: Prepared[Any]) -> bool: ...
+
+    def has_room(self) -> bool: ...
+
+    def active(self) -> int: ...
+
+    def runnable(self) -> int: ...
+
+    def start(self, job: Prepared[Any], ctx: JobContext) -> bool: ...
+
+    def step(self) -> list[RowDone]: ...
+
+    def abort(self) -> list[str]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryInUse:
     """KV a handler holds right now: for the rows it decodes, and for finished prompts."""
@@ -201,8 +237,10 @@ class BoundsPass(Protocol):
     """A handler whose forward pass is as large as a token budget: it measures what the largest
     pass costs and, given the memory the plan grants a pass, holds its passes to it."""
 
-    def measure_pass(self) -> int:
-        """Bytes the largest pass raises memory by, measured on a smaller one; 0 when unknown."""
+    def measure_pass(self, headroom_bytes: int = 0) -> int:
+        """Bytes the largest pass raises memory by, measured on a smaller one; 0 when unknown.
+        `headroom_bytes` is the memory left under the ceiling the engine runs under (0: none);
+        the measurement must not raise memory by more than that."""
         ...
 
     def bind_pass_memory(self, budget_bytes: int) -> None: ...
