@@ -1155,7 +1155,7 @@ request and session of the engine, and all later frames of the session carry it.
 | `asr.live` field | meaning |
 |---|---|
 | `incremental` | `true`: the model takes audio as it comes (Nemotron streaming checkpoints) and its text is final as soon as it is sent. `false`: the engine re-reads the growing turn with the model's batch decoder every half second or more and sends the text two passes later still agree on (Parakeet, Whisper in every backend, a Nemotron checkpoint of the buffered layout). The wire is the same; only the delay, the cost and `revised` (below) differ |
-| `sample_rate` | the only accepted `transcribe_open.sample_rate`; today 16000 for every model. Audio is mono PCM16 little-endian at that rate; the gateway resamples |
+| `sample_rate` | the only accepted `transcribe_open.sample_rate`; today 16000 for every model. Audio is mono PCM16 little-endian at that rate; the gateway does not resample and refuses another rate with `unsupported_sample_rate` |
 | `delays_ms` | the values `transcribe_open.delay_ms` may take, empty when the delay is not selectable (`incremental:false`). A streaming checkpoint offers one delay per right context it was trained with: `(right_context + 1) x 80 ms` |
 | `default_delay_ms` | the delay used when `delay_ms` is absent, and, when `delays_ms` is empty, the nominal delay (re-transcription: the text trails the audio by about 1.5 s and the first words come 2 to 5 s in) |
 | `max_sessions` | sessions open at once (`--live-max-sessions`); derived from the model: 8 for a streaming model, 4 otherwise |
