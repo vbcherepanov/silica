@@ -89,30 +89,41 @@ extension HubError: LocalizedError {
         case .unsupported:
             return Loc.tr("This server is too old for the model catalog. Update silica and restart the server.")
         case .noModelsDir:
-            return Loc.tr("The server has no models folder, so it cannot download models. Choose a folder in Settings, Server, then restart the server.")
+            return Loc.tr(
+                "The server has no models folder, so it cannot download models. Choose a folder in Settings, Server, then restart the server."
+            )
         case .authRequired:
             return Loc.tr("Hugging Face asks for an access token for this. Add one in Settings, Server.")
         case .gated:
-            return Loc.tr("This model is gated. Accept its licence on huggingface.co, then add an access token in Settings, Server.")
+            return Loc.tr(
+                "This model is gated. Accept its licence on huggingface.co, then add an access token in Settings, Server."
+            )
         case .invalidToken:
             return Loc.tr("This is not a valid Hugging Face token.")
         case .notFound:
             return Loc.tr("Hugging Face does not have this model or revision.")
         case .notFoundOrPrivate:
-            return Loc.tr("Hugging Face has no such model, or it is private. If it is private, add an access token in Settings, Server.")
+            return Loc.tr(
+                "Hugging Face has no such model, or it is private. If it is private, add an access token in Settings, Server."
+            )
         case .downloadNotFound:
             return Loc.tr("The server no longer knows this download.")
         case .insufficientDisk(let need, let free):
             if let need, let free {
-                return Loc.format("Not enough free disk space: %1$@ needed, %2$@ free.", Fmt.bytes(need), Fmt.bytes(free))
+                return Loc.format(
+                    "Not enough free disk space: %1$@ needed, %2$@ free.", Fmt.bytes(need), Fmt.bytes(free))
             }
             return Loc.tr("Not enough free disk space.")
         case .downloadInProgress:
             return Loc.tr("This model is already being downloaded.")
         case .alreadyInstalled:
-            return Loc.tr("A model with this folder name is already installed. Choose another folder name to install this one next to it.")
+            return Loc.tr(
+                "A model with this folder name is already installed. Choose another folder name to install this one next to it."
+            )
         case .unsupportedModel(let reason):
-            guard let reason, !reason.isEmpty else { return Loc.tr("silica cannot run this model, so the server refused to download it.") }
+            guard let reason, !reason.isEmpty else {
+                return Loc.tr("silica cannot run this model, so the server refused to download it.")
+            }
             return Loc.format("silica cannot run this model (%1$@), so the server refused to download it.", reason)
         case .conflict(let message):
             let reason = ServerReason.describe(message)
@@ -262,7 +273,8 @@ public struct HTTPHubClient: HubClient {
         try await perform(Self.request(method, path), routeMustExist: routeMustExist)
     }
 
-    private func send<T: Decodable, Body: Encodable>(_ method: HTTPMethod, _ path: String, body: Body) async throws -> T {
+    private func send<T: Decodable, Body: Encodable>(_ method: HTTPMethod, _ path: String, body: Body) async throws -> T
+    {
         var request = Self.request(method, path)
         request.body = try encoder.encode(body)
         request.headers.add("Content-Type", "application/json")
@@ -348,13 +360,15 @@ public struct HTTPHubClient: HubClient {
         case "hub_unavailable": return .hubUnavailable
         case "hub_bad_response": return .hubBadResponse
         case "hub_rate_limited":
-            let seconds = details?.retryAfterMs.map { $0 / 1000 }
+            let seconds =
+                details?.retryAfterMs.map { $0 / 1000 }
                 ?? head.headers.value(for: "Retry-After").flatMap { TimeInterval($0) }
             return .rateLimited(retryAfter: seconds)
         default: break
         }
         if head.status == 429 {
-            let seconds = details?.retryAfterMs.map { $0 / 1000 }
+            let seconds =
+                details?.retryAfterMs.map { $0 / 1000 }
                 ?? head.headers.value(for: "Retry-After").flatMap { TimeInterval($0) }
             return .rateLimited(retryAfter: seconds)
         }

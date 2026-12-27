@@ -54,20 +54,34 @@ private let known: [(raw: String, english: String)] = [
         "needs optional dependencies: some_module (GGUF chat models); install it",
         "Optional components are missing: some_module (GGUF chat models). Install them for the engine, then rescan."
     ),
-    ("no known weights in the model folder: the memory a model needs is derived from them",
-        "The model folder holds no weight files the server knows, so it cannot tell how much memory the model needs."),
-    ("qwen has no config.json; MLX loads Hugging Face folders",
-        "The model folder has no config.json. MLX loads Hugging Face folders."),
-    ("qwen is incomplete: shard files missing: model-2.safetensors, model-3.safetensors",
-        "The model is incomplete: weight files are missing (model-2.safetensors, model-3.safetensors)."),
-    ("qwen has no .safetensors weights in its root (found gguf weights)",
-        "The model folder has no .safetensors weights at its top level."),
-    ("qwen/config.json does not describe a vision model: KeyError('hidden_size')",
-        "The model's config.json does not describe a model of the kind “Vision”. Check the kind of the model."),
-    ("flux is not a FLUX folder in the mflux layout; no other image model is wired in",
-        "The engine cannot run this image model. It supports FLUX folders in the mflux layout."),
-    ("kokoro is not a Kokoro, Qwen3-TTS, Chatterbox or KugelAudio model; no other text-to-speech model has been validated",
-        "The engine cannot run this text-to-speech model. It supports Kokoro, Qwen3-TTS, Chatterbox and KugelAudio."),
+    (
+        "no known weights in the model folder: the memory a model needs is derived from them",
+        "The model folder holds no weight files the server knows, so it cannot tell how much memory the model needs."
+    ),
+    (
+        "qwen has no config.json; MLX loads Hugging Face folders",
+        "The model folder has no config.json. MLX loads Hugging Face folders."
+    ),
+    (
+        "qwen is incomplete: shard files missing: model-2.safetensors, model-3.safetensors",
+        "The model is incomplete: weight files are missing (model-2.safetensors, model-3.safetensors)."
+    ),
+    (
+        "qwen has no .safetensors weights in its root (found gguf weights)",
+        "The model folder has no .safetensors weights at its top level."
+    ),
+    (
+        "qwen/config.json does not describe a vision model: KeyError('hidden_size')",
+        "The model's config.json does not describe a model of the kind “Vision”. Check the kind of the model."
+    ),
+    (
+        "flux is not a FLUX folder in the mflux layout; no other image model is wired in",
+        "The engine cannot run this image model. It supports FLUX folders in the mflux layout."
+    ),
+    (
+        "kokoro is not a Kokoro, Qwen3-TTS, Chatterbox or KugelAudio model; no other text-to-speech model has been validated",
+        "The engine cannot run this text-to-speech model. It supports Kokoro, Qwen3-TTS, Chatterbox and KugelAudio."
+    ),
     ("probe failed: context deadline exceeded", "The engine could not inspect this model."),
     ("the engine does not support this model", "The engine does not support this model."),
     (
@@ -85,11 +99,15 @@ private let known: [(raw: String, english: String)] = [
     ("model failed to load: qwen: engine exited: exit status 2", "The engine stopped while loading the model."),
     ("model is unavailable: qwen: probe failed", "The engine could not inspect this model."),
     ("request queue is full: 512 requests waiting", "The request queue is full. Try again in a moment."),
-    ("timed out waiting for the model to become available",
-        "The request waited too long for the model to become available."),
+    (
+        "timed out waiting for the model to become available",
+        "The request waited too long for the model to become available."
+    ),
     ("engine crashed", "The engine process crashed. The next request starts it again."),
-    ("a non-loopback server.host needs TLS: run `silica tls init` or set server.tls.cert_file and key_file",
-        "The server is set to listen on the network but has no certificate. Set up the local CA on the Network screen or choose your own certificate files."),
+    (
+        "a non-loopback server.host needs TLS: run `silica tls init` or set server.tls.cert_file and key_file",
+        "The server is set to listen on the network but has no certificate. Set up the local CA on the Network screen or choose your own certificate files."
+    ),
     (
         "model is unavailable: flux: needs optional dependencies: mflux (extra 'image'); install with `uv sync --extra image` or everything with `uv sync --extra media`",
         "Image generation needs the engine's “image” extra (FLUX and torch), which the Python built into the app does not include. Install the engine with that extra into a Python of your own, choose it in the server settings, then rescan."
@@ -107,8 +125,10 @@ private let known: [(raw: String, english: String)] = [
         "The model needs the component “cv2”, which the Python built into the app does not include. Use your own Python with the full engine installed, chosen in the server settings."
     ),
     ("token not found", "No token with this id exists."),
-    ("invalid configuration: server.port: 0 is not a valid port",
-        "The server refused its settings as invalid. Check the server settings."),
+    (
+        "invalid configuration: server.port: 0 is not a valid port",
+        "The server refused its settings as invalid. Check the server settings."
+    ),
 ]
 
 @Suite(.english) struct ServerReasonTests {
@@ -126,7 +146,9 @@ private let known: [(raw: String, english: String)] = [
     @Test func otherMissingExtrasKeepTheGeneralSentence() {
         let reason = ServerReason.describe(
             "needs optional dependencies: mlx_audio (extra 'audio'); install with `uv sync --extra audio`")
-        #expect(reason.summary == "Optional components are missing: mlx_audio. Install the “audio” extra for the engine, then rescan.")
+        #expect(
+            reason.summary
+                == "Optional components are missing: mlx_audio. Install the “audio” extra for the engine, then rescan.")
     }
 
     @Test func onlyJapaneseAndChineseVoicesPointToTheLanguagePack() {
@@ -137,7 +159,8 @@ private let known: [(raw: String, english: String)] = [
 
     @Test func imageAndLanguageReasonsAreTranslated() {
         Loc.$scopedLanguage.withValue("ru") {
-            let image = ServerReason.describe("needs optional dependencies: mflux (extra 'image'); install with `uv sync --extra image`")
+            let image = ServerReason.describe(
+                "needs optional dependencies: mflux (extra 'image'); install with `uv sync --extra image`")
             #expect(image.summary.hasPrefix("Для генерации изображений нужен дополнительный набор «image»"))
             let voice = ServerReason.describe(#"voice "zf_xiaobei" is not available; use one of [af_heart]"#)
             #expect(voice.summary.hasPrefix("Для японских и китайских голосов нужен языковой пакет"))
@@ -229,19 +252,25 @@ private let known: [(raw: String, english: String)] = [
     @Test func everyKnownTextHasARussianSentence() {
         for item in known {
             let reason = ServerReason.describe(item.raw)
-            #expect(reason.summary.contains(where: { ("а"..."я").contains($0) || ("А"..."Я").contains($0) }), "\(item.raw)")
+            #expect(
+                reason.summary.contains(where: { ("а"..."я").contains($0) || ("А"..."Я").contains($0) }), "\(item.raw)")
             #expect(reason.detail == item.raw)
         }
     }
 
     @Test func sentenceIsGrammaticalWithNumbersAndTime() {
         let text = ServerReason.describe("model m failed to load 3 times in a row, not retrying for 10s: x").summary
-        #expect(text == "Модель не загрузилась 3 раз подряд. Сервер не будет пробовать снова в течение \(Fmt.duration(10_000)).")
+        #expect(
+            text
+                == "Модель не загрузилась 3 раз подряд. Сервер не будет пробовать снова в течение \(Fmt.duration(10_000))."
+        )
     }
 
     @Test func genericSentenceIsRussian() {
         let reason = ServerReason.describe("zzz")
-        #expect(reason.summary == "Сообщено о проблеме, которую приложение не может объяснить. Её собственные слова показаны ниже.")
+        #expect(
+            reason.summary
+                == "Сообщено о проблеме, которую приложение не может объяснить. Её собственные слова показаны ниже.")
     }
 }
 
@@ -252,14 +281,17 @@ private let known: [(raw: String, english: String)] = [
         }
         #expect(summary(NSCocoaErrorDomain, NSFileWriteOutOfSpaceError) == "The disk is full.")
         #expect(summary(NSPOSIXErrorDomain, Int(ENOSPC)) == "The disk is full.")
-        #expect(summary(NSCocoaErrorDomain, NSFileWriteNoPermissionError) == "The app has no permission for this file or folder.")
+        #expect(
+            summary(NSCocoaErrorDomain, NSFileWriteNoPermissionError)
+                == "The app has no permission for this file or folder.")
         #expect(summary(NSCocoaErrorDomain, NSFileNoSuchFileError) == "The file or folder does not exist.")
         #expect(summary(NSCocoaErrorDomain, NSFileWriteVolumeReadOnlyError) == "The disk is read-only.")
         #expect(summary("AVFoundationErrorDomain", -11814) == "The audio device is not connected.")
         #expect(summary("AVFoundationErrorDomain", -11815) == "Another application is using the audio device.")
         #expect(summary("AVFoundationErrorDomain", -11819) == "The audio system was reset. Try again.")
         #expect(summary(NSOSStatusErrorDomain, 1_954_115_647) == "The audio is not in a format the Mac can play.")
-        #expect(summary(NSURLErrorDomain, NSURLErrorNotConnectedToInternet) == "The Mac is not connected to the network.")
+        #expect(
+            summary(NSURLErrorDomain, NSURLErrorNotConnectedToInternet) == "The Mac is not connected to the network.")
         #expect(summary(NSURLErrorDomain, NSURLErrorCannotConnectToHost).hasPrefix("Nothing answers"))
     }
 
@@ -291,7 +323,6 @@ private let known: [(raw: String, english: String)] = [
         }
     }
 }
-
 
 @Suite(.english) struct LoadFailureCauseTests {
     @Test(arguments: [

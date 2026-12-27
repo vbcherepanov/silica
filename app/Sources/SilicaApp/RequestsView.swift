@@ -108,6 +108,13 @@ struct RequestsTable: View {
                     StateBadge(label: Strings.state(row.state), tone: ModelRules.tone(row.state))
                 }
                 .width(min: 80, ideal: 90)
+                TableColumn(Loc.tr("Cache")) { (row: RequestRecord) in
+                    if let text = Strings.cacheOutcome(row.cache, state: row.state) {
+                        Label(text, systemImage: row.isCacheHit ? "internaldrive.fill" : "internaldrive")
+                            .foregroundStyle(row.isCacheHit ? Color.accentColor : Color.secondary)
+                    }
+                }
+                .width(min: 80, ideal: 100)
                 TableColumn(Strings.requestsQueue) { (row: RequestRecord) in numeric(Fmt.ms(row.queueMs)) }
                     .width(min: 60, ideal: 70).alignment(.numeric)
                 TableColumn(Strings.requestsTTFT) { (row: RequestRecord) in numeric(Fmt.ms(row.ttftMs)) }

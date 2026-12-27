@@ -40,8 +40,9 @@ enum MenuBarGlyph {
     static var dieRects: [CGRect] {
         (-1...1).flatMap { row in
             (-1...1).map { col in
-                CGRect(x: centre.x + CGFloat(col) * diePitch - dieSide / 2,
-                       y: centre.y + CGFloat(row) * diePitch - dieSide / 2, width: dieSide, height: dieSide)
+                CGRect(
+                    x: centre.x + CGFloat(col) * diePitch - dieSide / 2,
+                    y: centre.y + CGFloat(row) * diePitch - dieSide / 2, width: dieSide, height: dieSide)
             }
         }
     }
@@ -67,7 +68,9 @@ enum MenuBarGlyph {
         ctx.setFillColor(NSColor.black.cgColor)
         ctx.setStrokeColor(NSColor.black.cgColor)
         let dies = CGMutablePath()
-        for rect in dieRects { dies.addPath(CGPath(roundedRect: rect, cornerWidth: dieCorner, cornerHeight: dieCorner, transform: nil)) }
+        for rect in dieRects {
+            dies.addPath(CGPath(roundedRect: rect, cornerWidth: dieCorner, cornerHeight: dieCorner, transform: nil))
+        }
         switch style {
         case .stopped:
             ctx.addPath(waferPath)

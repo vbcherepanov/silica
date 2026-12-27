@@ -131,6 +131,149 @@ public enum ImageEvent: Sendable, Equatable {
     case finished([GeneratedImage])
 }
 
+/// A stretch of the recording where two voices sound at once.
+public struct OverlapSegment: Sendable, Equatable, Decodable {
+    public var start: Double
+    public var end: Double
+
+    public init(start: Double, end: Double) {
+        self.start = start
+        self.end = end
+    }
+}
+
+/// The gateway's verdict on whether voices overlap in the recording.
+public struct OverlapVerdict: Sendable, Equatable, Decodable {
+    /// nil when the model could not tell.
+    public var detected: Bool?
+    public var basis: String
+    public var segments: [OverlapSegment]
+    public var overlapSeconds: Double
+    public var bothActiveSeconds: Double
+    public var medianCorrelation: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case detected, basis, segments
+        case overlapSeconds = "overlap_seconds"
+        case bothActiveSeconds = "both_active_seconds"
+        case medianCorrelation = "median_correlation"
+    }
+
+    public init(
+        detected: Bool?, basis: String = "", segments: [OverlapSegment] = [], overlapSeconds: Double = 0,
+        bothActiveSeconds: Double = 0, medianCorrelation: Double? = nil
+    ) {
+        self.detected = detected
+        self.basis = basis
+        self.segments = segments
+        self.overlapSeconds = overlapSeconds
+        self.bothActiveSeconds = bothActiveSeconds
+        self.medianCorrelation = medianCorrelation
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        detected = c.lenient(.detected, nil as Bool?)
+        basis = c.lenient(.basis, "")
+        segments = c.lenient(.segments, [])
+        overlapSeconds = c.lenient(.overlapSeconds, 0)
+        bothActiveSeconds = c.lenient(.bothActiveSeconds, 0)
+        medianCorrelation = c.lenient(.medianCorrelation, nil as Double?)
+    }
+}
+
+/// One voice of the recording as its own file.
+public struct SeparatedSource: Sendable, Equatable, Identifiable {
+    public var speaker: Int
+    /// A complete WAV file.
+    public var wav: Data
+    public var samples: Int
+    /// Level of the voice, 0...1 of full scale.
+    public var rms: Double
+    public var activeSeconds: Double
+    public var id: Int { speaker }
+
+    public init(speaker: Int, wav: Data, samples: Int = 0, rms: Double = 0, activeSeconds: Double = 0) {
+        self.speaker = speaker
+        self.wav = wav
+        self.samples = samples
+        self.rms = rms
+        self.activeSeconds = activeSeconds
+    }
+}
+
+public struct SeparationOutcome: Sendable, Equatable {
+    public var model: String
+    public var sampleRate: Int
+    /// Seconds of audio, from the answer.
+    public var audioSeconds: Double?
+    /// The factor the gateway applied to the voices so they do not clip.
+    public var gain: Double?
+    public var overlap: OverlapVerdict
+    public var sources: [SeparatedSource]
+
+    public init(
+        model: String, sampleRate: Int, audioSeconds: Double?, gain: Double?, overlap: OverlapVerdict,
+        sources: [SeparatedSource]
+    ) {
+        self.model = model
+        self.sampleRate = sampleRate
+        self.audioSeconds = audioSeconds
+        self.gain = gain
+        self.overlap = overlap
+        self.sources = sources
+    }
+}
+
+/// `POST /v1/audio/separations` as the gateway answers it; fields the app does not use are ignored.
+struct SeparationResponse: Decodable {
+    struct Source: Decodable {
+        var speaker: Int
+        var audio: String
+        var samples: Int?
+        var rms: Double?
+        var activeSeconds: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case speaker, audio, samples, rms
+            case activeSeconds = "active_seconds"
+        }
+    }
+
+    struct Usage: Decodable {
+        var audioSeconds: Double?
+
+        enum CodingKeys: String, CodingKey { case audioSeconds = "audio_seconds" }
+    }
+
+    var model: String?
+    var sampleRate: Int?
+    var duration: Double?
+    var gain: Double?
+    var overlap: OverlapVerdict?
+    var sources: [Source]
+    var usage: Usage?
+
+    enum CodingKeys: String, CodingKey {
+        case model, duration, gain, overlap, sources, usage
+        case sampleRate = "sample_rate"
+    }
+
+    /// Turns the base64 audio into WAV files; an answer whose audio is not base64 is invalid.
+    func outcome(requestedModel: String) throws -> SeparationOutcome {
+        let separated = try sources.map { source -> SeparatedSource in
+            guard let audio = Data(base64Encoded: source.audio) else { throw ChatError.invalidEvent }
+            return SeparatedSource(
+                speaker: source.speaker, wav: WAVFile.normalised(audio), samples: source.samples ?? 0,
+                rms: source.rms ?? 0, activeSeconds: source.activeSeconds ?? 0)
+        }
+        return SeparationOutcome(
+            model: model ?? requestedModel, sampleRate: sampleRate ?? 0,
+            audioSeconds: duration ?? usage?.audioSeconds, gain: gain,
+            overlap: overlap ?? OverlapVerdict(detected: nil), sources: separated.sorted { $0.speaker < $1.speaker })
+    }
+}
+
 /// The public `/v1` routes that are not chat, called with the same token and address as the built-in chat.
 public protocol ModalityClient: Sendable {
     func embed(model: String, inputs: [String]) async throws -> EmbeddingOutcome
@@ -138,6 +281,9 @@ public protocol ModalityClient: Sendable {
     func transcribe(
         model: String, audio: Data, fileExtension: String, language: String?, task: String?, segments: Bool
     ) async throws -> TranscriptOutcome
+    /// Splits the voices of one recording into a file per speaker; `speakers` nil leaves the count to the model.
+    func separate(model: String, audio: Data, fileExtension: String, speakers: Int?) async throws
+        -> SeparationOutcome
     func speak(
         model: String, text: String, voice: String?, language: String?, speed: Double?, reference: VoiceReference?
     ) async throws -> SpeechOutcome
@@ -226,6 +372,23 @@ public struct OpenAIModalityClient: ModalityClient {
             text: text, language: object["language"] as? String,
             audioSeconds: Self.number(object["duration"] as Any) ?? Self.number(usage?["seconds"] as Any),
             segments: parsed)
+    }
+
+    public func separate(model: String, audio: Data, fileExtension: String, speakers: Int?) async throws
+        -> SeparationOutcome
+    {
+        var form = MultipartForm()
+        form.addField("model", model)
+        if let speakers { form.addField("speakers", "\(speakers)") }
+        form.addFile("file", fileName: "audio.\(fileExtension)", contentType: "application/octet-stream", data: audio)
+        let data = try await send(path: "v1/audio/separations", body: form.encoded, contentType: form.contentType)
+        let response: SeparationResponse
+        do {
+            response = try JSONDecoder().decode(SeparationResponse.self, from: data)
+        } catch {
+            throw ChatError.invalidEvent
+        }
+        return try response.outcome(requestedModel: model)
     }
 
     public func speak(

@@ -93,7 +93,8 @@ public enum HubText {
     }
 
     /// Kinds in display order, for the shelf and the filter.
-    public static func groupedByKind(_ entries: [HubFeaturedEntry]) -> [(kind: ModelKind, entries: [HubFeaturedEntry])] {
+    public static func groupedByKind(_ entries: [HubFeaturedEntry]) -> [(kind: ModelKind, entries: [HubFeaturedEntry])]
+    {
         let groups = Dictionary(grouping: entries, by: { $0.model.kind })
         return groups.keys.sorted { $0.sortRank < $1.sortRank }.map { ($0, groups[$0] ?? []) }
     }
@@ -153,7 +154,9 @@ public struct DownloadGate: Equatable, Sendable {
         case .downloadsOff:
             return Loc.tr("The server has no models folder. Choose one in Settings, Server.")
         case .needsToken:
-            return Loc.tr("This model is gated. Add a Hugging Face token in Settings, Server and accept its licence on huggingface.co.")
+            return Loc.tr(
+                "This model is gated. Add a Hugging Face token in Settings, Server and accept its licence on huggingface.co."
+            )
         case .loading: return Loc.tr("Reading the file list…")
         case .detailFailed: return Loc.tr("The file list could not be read. Retry before downloading.")
         case .chooseVariant: return Loc.tr("Choose a quantization first.")
@@ -161,7 +164,8 @@ public struct DownloadGate: Equatable, Sendable {
             return Loc.format(
                 "Not enough free disk space: %1$@ needed, %2$@ free.", Fmt.bytes(need), Fmt.bytes(free))
         case .invalidName:
-            return Loc.tr("The folder name may use letters, digits, dots, dashes and underscores, and must not start with a dot.")
+            return Loc.tr(
+                "The folder name may use letters, digits, dots, dashes and underscores, and must not start with a dot.")
         case nil:
             if unsupported, !acknowledgedUnsupported {
                 if let why = unsupportedReason, !why.isEmpty {
@@ -185,7 +189,8 @@ public enum DownloadGating {
         reserved: Int, memory: MemoryInfo?, detailFailed: Bool = false, nameValid: Bool = true
     ) -> DownloadGate {
         let hasVariants = (detail?.variants.isEmpty == false) || model.variantCount > 1
-        let need = variant?.sizeBytes ?? (hasVariants && variant == nil ? nil : (detail?.model.sizeBytes ?? model.sizeBytes))
+        let need =
+            variant?.sizeBytes ?? (hasVariants && variant == nil ? nil : (detail?.model.sizeBytes ?? model.sizeBytes))
         let fit = (variant?.fit ?? detail?.model.fit ?? model.fit)?.modelFit(memory: memory) ?? .unknown
         var exceeds = false
         if case .tooLarge = fit { exceeds = true }
@@ -301,7 +306,8 @@ public enum DownloadText {
         guard let error else { return Loc.tr("The download failed.") }
         switch error.code {
         case "insufficient_disk": return Loc.tr("Not enough free disk space.")
-        case "checksum_mismatch": return Loc.tr("A downloaded file did not match its checksum. Retrying fetches it again.")
+        case "checksum_mismatch":
+            return Loc.tr("A downloaded file did not match its checksum. Retrying fetches it again.")
         case "gated_repo": return HubError.gated.errorDescription ?? error.message
         case "hub_auth_required": return HubError.authRequired.errorDescription ?? error.message
         case "not_found": return HubError.notFound(message: error.message).errorDescription ?? error.message
@@ -371,7 +377,9 @@ public struct ReserveBreakdown: Equatable, Sendable {
         total: Int?, weights: Int?, context: Int?, overhead: Int?, sequences: Int?
     ) {
         guard let total, total > 0, let weights, let context, let overhead else { return nil }
-        self.init(totalBytes: total, weightsBytes: weights, contextBytes: context, overheadBytes: overhead, sequences: sequences)
+        self.init(
+            totalBytes: total, weightsBytes: weights, contextBytes: context, overheadBytes: overhead,
+            sequences: sequences)
     }
 
     public init?(_ model: Model) {

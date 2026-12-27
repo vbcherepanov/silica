@@ -94,6 +94,9 @@ struct UnavailableClient: AdminClient {
     func setModelLimits(id: String, _ patch: ModelLimitsPatch) async throws -> ModelLimitsChange { throw error }
     func resetModelLimits(id: String) async throws -> ModelLimitsChange { throw error }
     func resetCalibration() async throws -> LimitsSnapshot { throw error }
+    func responseCache() async throws -> ResponseCacheStats { throw error }
+    func setResponseCacheSettings(_ patch: ResponseCachePatch) async throws -> ResponseCacheSettings { throw error }
+    func clearResponseCache(kind: String?, model: String?) async throws -> ResponseCacheCleared { throw error }
     func events() -> AsyncThrowingStream<AdminStreamEvent, any Error> {
         AsyncThrowingStream { $0.finish(throwing: error) }
     }
@@ -178,6 +181,7 @@ public final class AppModel {
     /// The models folder the connected server reports; the library reads it when the app has none of its own.
     public private(set) var serverModelsDir: String?
     public private(set) var limits: LimitsViewModel!
+    public private(set) var responseCache: ResponseCacheViewModel!
     public private(set) var menuPanel: MenuPanelViewModel!
     /// Set by the SwiftUI layer: opens (or raises) the main window.
     public var windowOpener: (@MainActor () -> Void)?
@@ -317,6 +321,8 @@ public final class AppModel {
                 _ = try await model.client.unload(modelID: id, force: false)
                 _ = try await model.client.load(modelID: id)
             })
+        responseCache = ResponseCacheViewModel(
+            client: { holder.model?.client ?? UnavailableClient(error: .configuration(Loc.tr("Not connected"))) })
         menuPanel = MenuPanelViewModel(environment: Self.panelEnvironment(holder: holder, store: store))
         updater?.control = UpdateServerControl(
             isRunning: { [weak self] in

@@ -541,6 +541,152 @@ public final class TranscribeTryViewModel {
     }
 }
 
+// MARK: - Voice separation
+
+/// What the overlap check said about the recording.
+public enum OverlapOutcome: Equatable, Sendable {
+    case detected, notDetected, unknown
+
+    public init(_ detected: Bool?) {
+        switch detected {
+        case .some(true): self = .detected
+        case .some(false): self = .notDetected
+        case .none: self = .unknown
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .detected: Loc.tr("Overlap detected")
+        case .notDetected: Loc.tr("No overlap detected")
+        case .unknown: Loc.tr("Overlap unknown")
+        }
+    }
+}
+
+public struct SeparationTryResult: Equatable, Sendable {
+    public var model: String
+    public var audioSeconds: Double?
+    public var seconds: Double
+    public var gain: Double?
+    public var overlap: OverlapVerdict
+    public var sources: [SeparatedSource]
+
+    public var verdict: OverlapOutcome { OverlapOutcome(overlap.detected) }
+
+    /// Processing time divided by audio time; below 1 is faster than real time.
+    public var realTimeFactor: Double? {
+        guard let audioSeconds, audioSeconds > 0 else { return nil }
+        return seconds / audioSeconds
+    }
+
+    /// Level of a voice in dB below full scale; nil for silence.
+    public static func decibels(rms: Double) -> Double? {
+        guard rms > 0 else { return nil }
+        return 20 * log10(rms)
+    }
+}
+
+@MainActor
+@Observable
+public final class SeparateTryViewModel {
+    public var model = "auto"
+    public private(set) var audioName: String?
+    public private(set) var audioDuration: Double?
+    public private(set) var status = TryStatus()
+    public func clearTokenError() { status.clearTokenError() }
+    public private(set) var result: SeparationTryResult?
+    /// The speaker whose voice is playing now.
+    public private(set) var playingSpeaker: Int?
+
+    private var audio: Data?
+    private var fileExtension = "wav"
+    private let context: TryContext
+    private let player: any AudioPlayback
+
+    public init(context: TryContext, player: any AudioPlayback) {
+        self.context = context
+        self.player = player
+    }
+
+    public var choices: [Model] { context.choices(for: .separation) }
+    public var limits: SpeechSeparationLimits? { context.resolve(model, kind: .separation)?.modality?.separation }
+    public var hasAudio: Bool { audio != nil }
+    public var canRun: Bool { !status.sending && audio != nil }
+
+    /// Takes a chosen file; limits are checked when it is sent, so a change of model is honoured.
+    public func setAudio(_ data: Data, name: String, fileExtension: String, duration: Double?) {
+        stopPlayback()
+        audio = data
+        audioName = name
+        self.fileExtension = fileExtension.isEmpty ? "wav" : fileExtension.lowercased()
+        audioDuration = duration
+        result = nil
+        status = TryStatus()
+    }
+
+    public func clearAudio() {
+        audio = nil
+        audioName = nil
+        audioDuration = nil
+    }
+
+    public func run() async {
+        guard !status.sending else { return }
+        guard let audio else {
+            status.fail(TryError.noAudio)
+            return
+        }
+        if let limits {
+            if limits.maxAudioBytes > 0, audio.count > limits.maxAudioBytes {
+                status.fail(TryError.audioBytes(size: audio.count, limit: limits.maxAudioBytes))
+                return
+            }
+            if limits.maxAudioSeconds > 0, let audioDuration, audioDuration > limits.maxAudioSeconds {
+                status.fail(TryError.audioSeconds(seconds: audioDuration, limit: limits.maxAudioSeconds))
+                return
+            }
+        }
+        stopPlayback()
+        status.begin()
+        do {
+            let model = model
+            let fileExtension = fileExtension
+            let (outcome, elapsed) = try await context.perform {
+                try await $0.separate(model: model, audio: audio, fileExtension: fileExtension, speakers: nil)
+            }
+            result = SeparationTryResult(
+                model: outcome.model, audioSeconds: outcome.audioSeconds ?? audioDuration, seconds: elapsed,
+                gain: outcome.gain, overlap: outcome.overlap, sources: outcome.sources)
+            status.end()
+        } catch is CancellationError {
+            status.end()
+        } catch {
+            status.fail(error)
+        }
+    }
+
+    /// Plays one voice; whatever played before stops.
+    public func play(speaker: Int) {
+        guard let source = result?.sources.first(where: { $0.speaker == speaker }) else { return }
+        stopPlayback()
+        do {
+            try player.play(source.wav) { [weak self] in
+                if self?.playingSpeaker == speaker { self?.playingSpeaker = nil }
+            }
+            playingSpeaker = speaker
+        } catch {
+            status.fail(error)
+        }
+    }
+
+    public func stopPlayback() {
+        guard playingSpeaker != nil else { return }
+        player.stop()
+        playingSpeaker = nil
+    }
+}
+
 // MARK: - Text to speech
 
 public struct SpeechTryResult: Equatable, Sendable {
@@ -1152,7 +1298,8 @@ public final class ImageTryViewModel {
             let size = request.width.flatMap { width in request.height.map { (width, $0) } }
             result = ImageTryResult(
                 images: images, prompt: request.prompt, seconds: elapsed,
-                model: context.resolve(model, kind: .image)?.id ?? model, size: size.map { (width: $0.0, height: $0.1) })
+                model: context.resolve(model, kind: .image)?.id ?? model, size: size.map { (width: $0.0, height: $0.1) }
+            )
             status.end()
         } catch is CancellationError {
             status.end()
@@ -1177,6 +1324,7 @@ public final class TryViewModel {
     public let transcribe: TranscribeTryViewModel
     public let speech: SpeechTryViewModel
     public let image: ImageTryViewModel
+    public let separate: SeparateTryViewModel
     private let models: @MainActor () -> [Model]
 
     public init(
@@ -1187,6 +1335,7 @@ public final class TryViewModel {
         transcribe = TranscribeTryViewModel(context: context, recorder: recorder)
         speech = SpeechTryViewModel(context: context, player: player, recorder: recorder)
         image = ImageTryViewModel(context: context)
+        separate = SeparateTryViewModel(context: context, player: player)
         models = context.models
     }
 
@@ -1205,10 +1354,12 @@ public final class TryViewModel {
         transcribe.clearTokenError()
         speech.clearTokenError()
         image.clearTokenError()
+        separate.clearTokenError()
     }
 
     public func leave() {
         speech.stopPlayback()
+        separate.stopPlayback()
         transcribe.cancelRecording()
         speech.cancelSampleRecording()
     }

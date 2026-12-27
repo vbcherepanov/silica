@@ -17,11 +17,17 @@ struct CatalogDetailSheet: View {
                     VStack(alignment: .leading, spacing: 14) {
                         facts(detail.model)
                         switch detail.phase {
-                        case .loading: HStack { ProgressView().controlSize(.small); Text(Loc.tr("Reading the file list…")) }
+                        case .loading:
+                            HStack {
+                                ProgressView().controlSize(.small); Text(Loc.tr("Reading the file list…"))
+                            }
                         case .failed(let problem):
                             Banner(
                                 text: Loc.format("%1$@. %2$@", problem.title, problem.detail), tone: .danger,
-                                action: (Strings.retry, { Task { await catalog.open(detail.model, featured: detail.featured) } }))
+                                action: (
+                                    Strings.retry,
+                                    { Task { await catalog.open(detail.model, featured: detail.featured) } }
+                                ))
                         case .loaded(let loaded): loadedContent(detail, loaded)
                         }
                     }
@@ -59,13 +65,16 @@ struct CatalogDetailSheet: View {
     }
 
     private func facts(_ model: HubModel) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), alignment: .topLeading)], alignment: .leading, spacing: 8) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), alignment: .topLeading)], alignment: .leading, spacing: 8)
+        {
             if let quantization = model.quantization { FactRow(title: Loc.tr("Quantization"), value: quantization) }
             if let license = model.license { FactRow(title: Loc.tr("License"), value: license) }
             FactRow(title: Loc.tr("Downloads"), value: HubText.count(model.downloads))
             FactRow(title: Loc.tr("Likes"), value: HubText.count(model.likes))
             FactRow(title: Loc.tr("Last updated"), value: Fmt.relative(model.lastModified, now: Date()))
-            if let name = app.catalog.installedName(model) { FactRow(title: Loc.tr("Installed as"), value: name, monospaced: true) }
+            if let name = app.catalog.installedName(model) {
+                FactRow(title: Loc.tr("Installed as"), value: name, monospaced: true)
+            }
         }
     }
 
@@ -96,8 +105,12 @@ struct CatalogDetailSheet: View {
             }
             .padding(.top, 4)
         } label: {
-            Text(Loc.format("Files to download: %1$lld, %2$@", files.count, Fmt.bytes(files.reduce(0) { $0 + ($1.sizeBytes ?? 0) })))
-                .font(.headline)
+            Text(
+                Loc.format(
+                    "Files to download: %1$lld, %2$@", files.count,
+                    Fmt.bytes(files.reduce(0) { $0 + ($1.sizeBytes ?? 0) }))
+            )
+            .font(.headline)
         }
         folderName(detail)
         capacity(detail)
@@ -122,11 +135,16 @@ struct CatalogDetailSheet: View {
         if let gate = app.catalog.gate {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 24) {
-                    FactRow(title: Loc.tr("Download size"), value: gate.needBytes.map { Fmt.bytes($0) } ?? Loc.tr("unknown"))
-                    FactRow(title: Loc.tr("Free disk space"), value: gate.freeBytes.map { Fmt.bytes($0) } ?? Loc.tr("unknown"))
+                    FactRow(
+                        title: Loc.tr("Download size"), value: gate.needBytes.map { Fmt.bytes($0) } ?? Loc.tr("unknown")
+                    )
+                    FactRow(
+                        title: Loc.tr("Free disk space"),
+                        value: gate.freeBytes.map { Fmt.bytes($0) } ?? Loc.tr("unknown"))
                 }
                 if case .insufficientDisk = gate.block {
-                    Label(Loc.tr("Not enough room for this download."), systemImage: "xmark.octagon").foregroundStyle(.red)
+                    Label(Loc.tr("Not enough room for this download."), systemImage: "xmark.octagon").foregroundStyle(
+                        .red)
                 }
                 HubFitLine(
                     fit: detail.variant?.fit ?? detail.loadedDetail?.model.fit ?? detail.model.fit, detailed: true,
@@ -153,8 +171,12 @@ struct CatalogDetailSheet: View {
                     isOn: Binding(get: { acknowledged }, set: { catalog.setAcknowledgedMemory($0) }))
             }
             if let reason {
-                Label(reason, systemImage: (gate?.exceedsMemory == true || gate?.unsupported == true) && gate?.block == nil ? "exclamationmark.triangle" : "info.circle")
-                    .font(.callout).foregroundStyle(gate?.block == nil ? Color.orange : Color.secondary)
+                Label(
+                    reason,
+                    systemImage: (gate?.exceedsMemory == true || gate?.unsupported == true) && gate?.block == nil
+                        ? "exclamationmark.triangle" : "info.circle"
+                )
+                .font(.callout).foregroundStyle(gate?.block == nil ? Color.orange : Color.secondary)
                 if gate?.block == .downloadsOff || gate?.block == .needsToken {
                     Button(Loc.tr("Open Settings")) {
                         app.settingsTab = .server
@@ -171,7 +193,11 @@ struct CatalogDetailSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(Loc.tr("Download")) { Task { await catalog.startDownload() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(gate?.canStart(acknowledgedMemory: acknowledged, acknowledgedUnsupported: acknowledgedUnsupported) != true || detail.starting)
+                    .disabled(
+                        gate?.canStart(
+                            acknowledgedMemory: acknowledged, acknowledgedUnsupported: acknowledgedUnsupported) != true
+                            || detail.starting
+                    )
                     .help(reason ?? Loc.tr("Download this model to the server's models folder"))
                     .accessibilityHint(reason ?? "")
             }
@@ -199,13 +225,17 @@ private struct VariantRow: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(selected ? Color.accentColor : Color.secondary.opacity(0.3)))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8).stroke(selected ? Color.accentColor : Color.secondary.opacity(0.3))
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
-            Loc.format("%1$@, %2$@, %3$@", variant.quantization ?? variant.id, Fmt.bytes(variant.sizeBytes), verdict(fit)))
+            Loc.format(
+                "%1$@, %2$@, %3$@", variant.quantization ?? variant.id, Fmt.bytes(variant.sizeBytes), verdict(fit))
+        )
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 

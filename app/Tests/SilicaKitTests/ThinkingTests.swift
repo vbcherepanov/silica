@@ -69,7 +69,8 @@ import Testing
         var settings = ServeSettings()
         settings.setThinking(choice, for: "qwen", path: "/m/qwen")
         let entries = try decoded(try ModelsConfigFile.content(for: settings, folderExists: { _ in true }))
-        #expect(entries.count == 1 && entries[0]["id"] as? String == "qwen" && entries[0]["path"] as? String == "/m/qwen")
+        #expect(
+            entries.count == 1 && entries[0]["id"] as? String == "qwen" && entries[0]["path"] as? String == "/m/qwen")
         let kwargs = try #require(entries[0]["chat_template_kwargs"] as? [String: Any])
         let expected = try #require(
             try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])

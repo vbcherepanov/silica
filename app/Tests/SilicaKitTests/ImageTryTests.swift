@@ -30,13 +30,14 @@ private let imageCaps =
 private func imageModel(
     _ id: String = "flux", state: String = "ready", caps: String? = imageCaps, kind: String = "image"
 ) throws -> Model {
-    let fields = [
-        #""id":"\#(id)""#, #""path":"/m/\#(id)""#, #""aliases":[]"#, #""source":"discovered""#,
-        #""state":"\#(state)""#, #""pinned":false"#, #""is_default":false"#, #""error":null"#,
-        #""weights_bytes":1000"#, #""footprint_bytes":2000"#, #""kv_budget_bytes":0"#, #""max_model_len":0"#,
-        #""max_num_seqs":1"#, #""inflight":0"#, #""waiting":0"#, #""tokens_per_second":0"#, #""capabilities":{}"#,
-        #""kind":"\#(kind)""#,
-    ] + (caps.map { [#""modality":\#($0)"#] } ?? [])
+    let fields =
+        [
+            #""id":"\#(id)""#, #""path":"/m/\#(id)""#, #""aliases":[]"#, #""source":"discovered""#,
+            #""state":"\#(state)""#, #""pinned":false"#, #""is_default":false"#, #""error":null"#,
+            #""weights_bytes":1000"#, #""footprint_bytes":2000"#, #""kv_budget_bytes":0"#, #""max_model_len":0"#,
+            #""max_num_seqs":1"#, #""inflight":0"#, #""waiting":0"#, #""tokens_per_second":0"#, #""capabilities":{}"#,
+            #""kind":"\#(kind)""#,
+        ] + (caps.map { [#""modality":\#($0)"#] } ?? [])
     return try decode(Model.self, "{" + fields.joined(separator: ",") + "}")
 }
 
@@ -74,7 +75,9 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
         #expect(
             events == [
                 .progress(image: 0, step: 1, steps: 2), .progress(image: 0, step: 2, steps: 2),
-                .finished([GeneratedImage(id: 0, png: pngBytes, seed: 7), GeneratedImage(id: 1, png: pngBytes, seed: 8)]),
+                .finished([
+                    GeneratedImage(id: 0, png: pngBytes, seed: 7), GeneratedImage(id: 1, png: pngBytes, seed: 8),
+                ]),
             ])
         let request = try #require(StubURLProtocol.lastRequest(port: 18301))
         #expect(request.url?.path == "/v1/images/generations" && request.httpMethod == "POST")
@@ -102,7 +105,8 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
         let request = try #require(StubURLProtocol.lastRequest(port: 18302))
         let object = try JSONSerialization.jsonObject(with: body(of: request))
         let sent = try #require(object as? [String: Any])
-        #expect(sent["prompt"] as? String == "a cat" && sent["size"] as? String == "640x480" && sent["seed"] as? Int == 5)
+        #expect(
+            sent["prompt"] as? String == "a cat" && sent["size"] as? String == "640x480" && sent["seed"] as? Int == 5)
     }
 
     @Test func errorEventAfterTheStreamStartedIsReported() async throws {
@@ -116,7 +120,9 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
     @Test func refusalBeforeTheStreamCarriesTheStatus() async throws {
         StubURLProtocol.set(
             port: 18304,
-            .init(status: 400, chunks: [#"{"error":{"message":"n is 9, the model makes at most 4 images per request"}}"#]))
+            .init(
+                status: 400, chunks: [#"{"error":{"message":"n is 9, the model makes at most 4 images per request"}}"#])
+        )
         await #expect(
             throws: ChatError.http(status: 400, message: "n is 9, the model makes at most 4 images per request")
         ) { _ = try await collect(try client(port: 18304), ImageRequest(model: "m", prompt: "p", count: 9)) }
@@ -159,7 +165,8 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
     }
 
     private func make(
-        models: [Model]? = nil, client: StubModality = StubModality(), recover: @escaping @MainActor () async -> String? = { "no" }
+        models: [Model]? = nil, client: StubModality = StubModality(),
+        recover: @escaping @MainActor () async -> String? = { "no" }
     ) throws -> (ImageTryViewModel, StubModality) {
         let list = try models ?? [imageModel()]
         return (ImageTryViewModel(context: context(client, models: list, recover: recover)), client)
@@ -214,9 +221,11 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
         let sent = try #require(captured.value)
         // This model takes no negative prompt, so it is not sent.
         #expect(
-            sent == ImageRequest(
-                model: "auto", prompt: "p", negativePrompt: "", width: 512, height: 768, count: 2, steps: 30, seed: 42,
-                guidance: 5))
+            sent
+                == ImageRequest(
+                    model: "auto", prompt: "p", negativePrompt: "", width: 512, height: 768, count: 2, steps: 30,
+                    seed: 42,
+                    guidance: 5))
         #expect(vm.result?.size?.width == 512 && vm.result?.size?.height == 768)
     }
 
@@ -275,7 +284,10 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
         #expect(failure { vm.width = 128 } == .imageSide(min: 256, max: 2048))
         #expect(failure { vm.width = 4096 } == .imageSide(min: 256, max: 2048))
         #expect(failure { vm.width = 1000 } == .imageMultiple(16))
-        #expect(failure { vm.width = 2048; vm.height = 2048 } == .imagePixels(max: 2_097_152))
+        #expect(
+            failure {
+                vm.width = 2048; vm.height = 2048
+            } == .imagePixels(max: 2_097_152))
         vm.customSize = false
         vm.customSteps = true
         #expect(failure { vm.steps = 51 } == .imageSteps(max: 50))
@@ -309,11 +321,15 @@ private func sse(_ objects: [String]) -> [String] { objects.map { "data: \($0)\n
     @Test func serverFailureShowsTheTranslatedReasonAndTheOriginal() async throws {
         let (vm, client) = try make()
         client.onImages = { _ in
-            AsyncThrowingStream { $0.finish(throwing: ChatError.http(status: 503, message: "request queue is full: 3 requests waiting")) }
+            AsyncThrowingStream {
+                $0.finish(throwing: ChatError.http(status: 503, message: "request queue is full: 3 requests waiting"))
+            }
         }
         vm.prompt = "p"
         await vm.run()
-        #expect(vm.status.error == "The request queue is full. Try again in a moment.\nrequest queue is full: 3 requests waiting")
+        #expect(
+            vm.status.error
+                == "The request queue is full. Try again in a moment.\nrequest queue is full: 3 requests waiting")
         #expect(vm.result == nil && !vm.status.sending && vm.progress == nil)
     }
 

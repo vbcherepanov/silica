@@ -324,10 +324,17 @@ private func makeDownloads(_ hub: FakeHub, sleeper: InstantSleeper = InstantSlee
     }
 
     @Test(arguments: [
-        ("insufficient_disk", "Not enough free disk space."), ("io_error", "The server could not write the files to the models folder."),
-        ("gated_repo", "This model is gated. Accept its licence on huggingface.co, then add an access token in Settings, Server."),
+        ("insufficient_disk", "Not enough free disk space."),
+        ("io_error", "The server could not write the files to the models folder."),
+        (
+            "gated_repo",
+            "This model is gated. Accept its licence on huggingface.co, then add an access token in Settings, Server."
+        ),
         ("hub_unavailable", "Hugging Face cannot be reached. Check the network connection and try again."),
-        ("target_exists", "A model with this folder name is already installed. Choose another folder name to install this one next to it."),
+        (
+            "target_exists",
+            "A model with this folder name is already installed. Choose another folder name to install this one next to it."
+        ),
     ])
     func failuresAreLocalised(code: String, text: String) {
         #expect(DownloadText.failure(DownloadError(code: code, message: "raw")) == text)
@@ -422,9 +429,13 @@ private func makeDownloads(_ hub: FakeHub, sleeper: InstantSleeper = InstantSlee
         client.onEvents = {
             AsyncThrowingStream { continuation in
                 continuation.yield(.opened)
-                continuation.yield(.downloads([hubDownload("a", repo: "acme/model", state: .running, total: 100, done: 60)]))
                 continuation.yield(
-                    .downloads([hubDownload("a", repo: "acme/model", state: .completed, total: 100, done: 100, installedAs: "model-dir")]))
+                    .downloads([hubDownload("a", repo: "acme/model", state: .running, total: 100, done: 60)]))
+                continuation.yield(
+                    .downloads([
+                        hubDownload(
+                            "a", repo: "acme/model", state: .completed, total: 100, done: 100, installedAs: "model-dir")
+                    ]))
             }
         }
         let app = AppModel(

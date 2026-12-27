@@ -17,7 +17,9 @@ struct HubTokenSection: View {
             .font(.caption).foregroundStyle(.secondary)
             switch model.phase {
             case .unknown, .loading:
-                HStack { ProgressView().controlSize(.small); Text(Loc.tr("Reading the token state…")) }
+                HStack {
+                    ProgressView().controlSize(.small); Text(Loc.tr("Reading the token state…"))
+                }
             case .unsupported:
                 Text(HubError.unsupported.errorDescription ?? "").foregroundStyle(.secondary)
             case .unreachable:
@@ -47,8 +49,12 @@ struct HubTokenSection: View {
                     if model.saving { ProgressView().controlSize(.small) }
                 }
                 if model.status?.source == .env {
-                    Text(Loc.tr("The server got a token from the SILICA_HUB_TOKEN variable. A token saved here takes priority over it."))
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(
+                        Loc.tr(
+                            "The server got a token from the SILICA_HUB_TOKEN variable. A token saved here takes priority over it."
+                        )
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
                 }
                 if let error = model.error { Text(error).foregroundStyle(.red).font(.callout) }
             }

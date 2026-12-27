@@ -405,8 +405,10 @@ public final class CatalogViewModel {
     /// Asks the gateway to start the download of the open sheet. Returns true when it accepted.
     @discardableResult
     public func startDownload() async -> Bool {
-        guard let current = detail, !current.starting, let gate, gate.canStart(
-                acknowledgedMemory: current.acknowledgedMemory, acknowledgedUnsupported: current.acknowledgedUnsupported)
+        guard let current = detail, !current.starting, let gate,
+            gate.canStart(
+                acknowledgedMemory: current.acknowledgedMemory, acknowledgedUnsupported: current.acknowledgedUnsupported
+            )
         else { return false }
         detail?.starting = true
         detail?.startError = nil

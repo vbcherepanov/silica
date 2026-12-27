@@ -130,7 +130,8 @@ public enum ServerReason {
         Rule(#"address already in use|only one usage of each socket"#) { _, port in
             if let port {
                 return Loc.format(
-                    "Port %1$@ is already used by another program. Stop that program or choose another port.", String(port))
+                    "Port %1$@ is already used by another program. Stop that program or choose another port.",
+                    String(port))
             }
             return Loc.tr("The port is already used by another program. Stop that program or choose another port.")
         },
@@ -241,7 +242,9 @@ public enum ServerReason {
                 groups[1].trimmingCharacters(in: .whitespaces))
         },
         Rule(#"no known weights in the model folder"#) { _, _ in
-            Loc.tr("The model folder holds no weight files the server knows, so it cannot tell how much memory the model needs.")
+            Loc.tr(
+                "The model folder holds no weight files the server knows, so it cannot tell how much memory the model needs."
+            )
         },
         Rule(#"has no config\.json"#) { _, _ in
             Loc.tr("The model folder has no config.json. MLX loads Hugging Face folders.")
@@ -264,7 +267,9 @@ public enum ServerReason {
             Loc.tr("The folder holds no ggml Whisper model file (ggml-*.bin).")
         },
         Rule(#"is not a Kokoro, Qwen3-TTS, Chatterbox or KugelAudio model"#) { _, _ in
-            Loc.tr("The engine cannot run this text-to-speech model. It supports Kokoro, Qwen3-TTS, Chatterbox and KugelAudio.")
+            Loc.tr(
+                "The engine cannot run this text-to-speech model. It supports Kokoro, Qwen3-TTS, Chatterbox and KugelAudio."
+            )
         },
         Rule(#"English-only Chatterbox"#) { _, _ in
             Loc.tr("Only the multilingual Chatterbox is supported; this one speaks English only.")

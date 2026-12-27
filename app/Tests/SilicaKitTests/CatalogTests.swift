@@ -18,15 +18,21 @@ final class FakeHub: HubClient, @unchecked Sendable {
     var onDetail: @Sendable (String) async throws -> HubModelDetail = { _ in
         throw HubError.badRequest(message: "detail unstubbed")
     }
-    var onFeatured: @Sendable () async throws -> HubFeatured = { throw HubError.badRequest(message: "featured unstubbed") }
-    var onDownloads: @Sendable () async throws -> [Download] = { throw HubError.badRequest(message: "downloads unstubbed") }
+    var onFeatured: @Sendable () async throws -> HubFeatured = {
+        throw HubError.badRequest(message: "featured unstubbed")
+    }
+    var onDownloads: @Sendable () async throws -> [Download] = {
+        throw HubError.badRequest(message: "downloads unstubbed")
+    }
     var onStart: @Sendable (DownloadRequest) async throws -> Download = { _ in
         throw HubError.badRequest(message: "start unstubbed")
     }
     var onAction: @Sendable (String, String) async throws -> Download = { _, _ in
         throw HubError.badRequest(message: "action unstubbed")
     }
-    var onRemove: @Sendable (String) async throws -> Void = { _ in throw HubError.badRequest(message: "remove unstubbed") }
+    var onRemove: @Sendable (String) async throws -> Void = { _ in
+        throw HubError.badRequest(message: "remove unstubbed")
+    }
     var onClear: @Sendable () async throws -> Int = { throw HubError.badRequest(message: "clear unstubbed") }
     var onTokenStatus: @Sendable () async throws -> HubTokenStatus = {
         throw HubError.badRequest(message: "token unstubbed")
@@ -305,7 +311,9 @@ func readyHub(
             }
             return HubSearchPage(results: [hubModel("new/answer")])
         }
-        let first = Task { catalog.text = "slow"; await catalog.runSearch() }
+        let first = Task {
+            catalog.text = "slow"; await catalog.runSearch()
+        }
         #expect(await waitUntil { hub.searched.contains { $0.text == "slow" } })
         catalog.text = "fast"
         await catalog.runSearch()
@@ -400,7 +408,8 @@ func readyHub(
     @Test func pageLinkUsesTheHubAddressOfTheServer() async throws {
         let hub = try readyHub()
         let catalog = await loaded(hub)
-        #expect(catalog.pageURL(for: hubModel("Qwen/Qwen3-8B"))?.absoluteString == "https://huggingface.co/Qwen/Qwen3-8B")
+        #expect(
+            catalog.pageURL(for: hubModel("Qwen/Qwen3-8B"))?.absoluteString == "https://huggingface.co/Qwen/Qwen3-8B")
         #expect(catalog.pageURL(for: hubModel("broken")) == nil)
     }
 }
@@ -596,14 +605,21 @@ func readyHub(
         }
         #expect(gate(free: 4 << 30, reserved: 0, minFree: 1 << 30).block == nil)
         #expect(gate(free: 3 << 30, reserved: 0, minFree: 1 << 30).block == nil)
-        #expect(gate(free: 3 << 30, reserved: 1, minFree: 1 << 30).block == .insufficientDisk(need: 2 << 30, free: (2 << 30) - 1))
-        #expect(gate(free: 3 << 30, reserved: 1 << 30, minFree: 1 << 30).block == .insufficientDisk(need: 2 << 30, free: 1 << 30))
+        #expect(
+            gate(free: 3 << 30, reserved: 1, minFree: 1 << 30).block
+                == .insufficientDisk(need: 2 << 30, free: (2 << 30) - 1))
+        #expect(
+            gate(free: 3 << 30, reserved: 1 << 30, minFree: 1 << 30).block
+                == .insufficientDisk(need: 2 << 30, free: 1 << 30))
     }
 
     @Test func filesOfAVariantAreItsOwnPlusTheRepositoryFiles() throws {
         let detail = try decode(HubModelDetail.self, HubFixtures.detail)
         let q4 = try #require(detail.variants.first)
-        #expect(DownloadGating.filesToFetch(detail: detail, variant: q4).map(\.path) == ["Qwen3-8B-Q4_K_M.gguf", "README.md"])
+        #expect(
+            DownloadGating.filesToFetch(detail: detail, variant: q4).map(\.path) == [
+                "Qwen3-8B-Q4_K_M.gguf", "README.md",
+            ])
         #expect(DownloadGating.filesToFetch(detail: detail, variant: nil).count == 3)
     }
 }
@@ -622,15 +638,23 @@ func readyHub(
 
     @Test func withoutLiveMemoryTheVerdictStands() {
         #expect(HubFit(verdict: .fits).modelFit(memory: nil) == .fitsNow)
-        #expect(HubFit(verdict: .exceedsLimit, footprintBytes: 12, limitBytes: 10).modelFit(memory: nil) == .tooLarge(overBy: 2))
+        #expect(
+            HubFit(verdict: .exceedsLimit, footprintBytes: 12, limitBytes: 10).modelFit(memory: nil)
+                == .tooLarge(overBy: 2))
         #expect(HubFit(verdict: .fitsAfterUnloading).modelFit(memory: nil) == .unknown)
     }
 
     @Test func theGatewaysOwnFreeFigureDecidesWhenTheOverviewIsAbsent() throws {
-        let fit = HubFit(verdict: .fitsAfterUnloading, footprintBytes: 8 << 30, limitBytes: 10 << 30, freeBytes: 3 << 30)
+        let fit = HubFit(
+            verdict: .fitsAfterUnloading, footprintBytes: 8 << 30, limitBytes: 10 << 30, freeBytes: 3 << 30)
         #expect(fit.modelFit(memory: nil) == .needsUnloading(shortBy: 5 << 30))
-        #expect(HubFit(verdict: .fits, footprintBytes: 2 << 30, limitBytes: 10 << 30, freeBytes: 9 << 30).modelFit(memory: nil) == .fitsNow)
-        #expect(try decode(HubFit.self, #"{"verdict":"fits_after_unloading","footprint_bytes":5,"limit_bytes":9,"free_bytes":3}"#).freeBytes == 3)
+        #expect(
+            HubFit(verdict: .fits, footprintBytes: 2 << 30, limitBytes: 10 << 30, freeBytes: 9 << 30).modelFit(
+                memory: nil) == .fitsNow)
+        #expect(
+            try decode(
+                HubFit.self, #"{"verdict":"fits_after_unloading","footprint_bytes":5,"limit_bytes":9,"free_bytes":3}"#
+            ).freeBytes == 3)
     }
 
     @Test func rowTextNamesTheModelAndItsFacts() {
@@ -691,7 +715,9 @@ func readyHub(
 @MainActor @Suite(.english) struct UnsupportedDownloadTests {
     @Test func theServersFlagAndReasonDecode() throws {
         let model = try decode(
-            HubModel.self, #"{"id":"a/t5","kind":"chat","format":"mlx","supported":false,"unsupported_reason":"not an MLX or GGUF model"}"#)
+            HubModel.self,
+            #"{"id":"a/t5","kind":"chat","format":"mlx","supported":false,"unsupported_reason":"not an MLX or GGUF model"}"#
+        )
         #expect(!model.isSupported && model.unsupportedReason == "not an MLX or GGUF model")
         let ok = try decode(HubModel.self, #"{"id":"a/ok","format":"other","kind":"asr","supported":true}"#)
         #expect(ok.isSupported)
@@ -748,7 +774,8 @@ func readyHub(
     @Test func hubFitDecodesTheParts() throws {
         let fit = try decode(
             HubFit.self,
-            #"{"verdict":"fits","footprint_bytes":10556,"weights_bytes":335,"kv_budget_bytes":8192,"overhead_bytes":2029,"kv_sequences":32}"#)
+            #"{"verdict":"fits","footprint_bytes":10556,"weights_bytes":335,"kv_budget_bytes":8192,"overhead_bytes":2029,"kv_sequences":32}"#
+        )
         let parts = try #require(ReserveBreakdown(fit))
         #expect(parts.sequences == 32 && parts.contextBytes == 8192 && parts.totalBytes == 10556)
     }
@@ -762,7 +789,8 @@ func readyHub(
     @Test func nullPartsWhenTheFootprintIsUnknown() throws {
         let fit = try decode(
             HubFit.self,
-            #"{"verdict":"unknown","footprint_bytes":null,"weights_bytes":null,"kv_budget_bytes":null,"overhead_bytes":null,"kv_sequences":null}"#)
+            #"{"verdict":"unknown","footprint_bytes":null,"weights_bytes":null,"kv_budget_bytes":null,"overhead_bytes":null,"kv_sequences":null}"#
+        )
         #expect(ReserveBreakdown(fit) == nil)
     }
 
@@ -776,7 +804,8 @@ func readyHub(
 
     @Test func sentenceSaysReservesAndNamesTheConversations() {
         let parts = ReserveBreakdown(
-            totalBytes: 10 * gib, weightsBytes: gib / 3, contextBytes: 8 * gib, overheadBytes: gib * 3 / 2, sequences: 32)
+            totalBytes: 10 * gib, weightsBytes: gib / 3, contextBytes: 8 * gib, overheadBytes: gib * 3 / 2,
+            sequences: 32)
         #expect(parts.sentence.hasPrefix("Reserves "))
         #expect(parts.sentence.contains("for 32 parallel conversations"))
         #expect(parts.sentence.contains("weights") && parts.sentence.hasSuffix("overhead"))
@@ -784,7 +813,9 @@ func readyHub(
         #expect(!parts.sentence.contains("needs"))
         let one = ReserveBreakdown(totalBytes: gib, weightsBytes: 1, contextBytes: 1, overheadBytes: 1, sequences: 1)
         #expect(one.sentence.contains("for 1 parallel conversation") && !one.contextIsLowerable)
-        #expect(ReserveBreakdown(totalBytes: gib, weightsBytes: 1, contextBytes: 1, overheadBytes: 1, sequences: nil).sentence.contains("context"))
+        #expect(
+            ReserveBreakdown(totalBytes: gib, weightsBytes: 1, contextBytes: 1, overheadBytes: 1, sequences: nil)
+                .sentence.contains("context"))
     }
 
     @Test func fitSentenceUsesReserves() {

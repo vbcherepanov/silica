@@ -8,7 +8,8 @@ import Testing
     @Test func statusCarriesTheDiskRule() throws {
         let status = try decode(
             HubStatus.self,
-            #"{"base_url":"https://huggingface.co","downloads_enabled":true,"models_dir":"/m","token":{"configured":false,"source":"none"},"free_bytes":157604900864,"min_free_bytes":1073741824,"reserved_bytes":5}"#)
+            #"{"base_url":"https://huggingface.co","downloads_enabled":true,"models_dir":"/m","token":{"configured":false,"source":"none"},"free_bytes":157604900864,"min_free_bytes":1073741824,"reserved_bytes":5}"#
+        )
         #expect(status.freeBytes == 157_604_900_864 && status.minFreeBytes == 1 << 30 && status.reservedBytes == 5)
         #expect(try decode(HubStatus.self, HubFixtures.statusNoDir).freeBytes == nil)
     }
@@ -93,7 +94,8 @@ import Testing
 
     @Test func downloadsEnvelope() throws {
         let list = try decode(
-            DownloadsEnvelope.self, #"{"downloads":[\#(HubFixtures.download(id: "a")),\#(HubFixtures.download(id: "b"))]}"#)
+            DownloadsEnvelope.self,
+            #"{"downloads":[\#(HubFixtures.download(id: "a")),\#(HubFixtures.download(id: "b"))]}"#)
         #expect(list.downloads.map(\.id) == ["a", "b"])
         #expect(try decode(DownloadsEnvelope.self, "{}").downloads.isEmpty)
     }
@@ -187,7 +189,9 @@ import Testing
         let request = try #require(transport.requests.first)
         #expect(request.method == .post && request.target == "/admin/api/hub/downloads")
         #expect(request.headers.value(for: "Content-Type") == "application/json")
-        #expect(String(decoding: request.body ?? Data(), as: UTF8.self) == #"{"files":["*.json"],"repo":"a\/b","variant":"Q4_K_M"}"#)
+        #expect(
+            String(decoding: request.body ?? Data(), as: UTF8.self)
+                == #"{"files":["*.json"],"repo":"a\/b","variant":"Q4_K_M"}"#)
     }
 
     @Test func tokenGoesInTheBodyOnlyAndIsNeverEchoedInErrors() async throws {
@@ -243,7 +247,9 @@ import Testing
 }
 
 @Suite(.english) struct HubErrorMappingTests {
-    private func map(_ status: Int, _ body: String, headers: [(String, String)] = [], mustExist: Bool = false) -> HubError {
+    private func map(_ status: Int, _ body: String, headers: [(String, String)] = [], mustExist: Bool = false)
+        -> HubError
+    {
         let response = StubTransport.json(status, body, headers: headers)
         return HTTPHubClient.failure(for: response.head, body: response.body, routeMustExist: mustExist)
     }
@@ -296,7 +302,9 @@ import Testing
     }
 
     @Test func otherAdminErrorsStayAdminErrors() {
-        #expect(map(401, HubFixtures.error("unauthorized", "invalid admin key")) == .admin(.unauthorized(message: "invalid admin key")))
+        #expect(
+            map(401, HubFixtures.error("unauthorized", "invalid admin key"))
+                == .admin(.unauthorized(message: "invalid admin key")))
         #expect(map(500, "boom") == .admin(.server(status: 500, code: "http", message: "HTTP 500: boom")))
     }
 
@@ -316,7 +324,8 @@ import Testing
 @Suite(.english) struct DownloadEventTests {
     @Test func downloadsEventIsDecodedAndOtherEventsStillWork() async throws {
         let transport = StubTransport { _ in StubTransport.json(200, "{}") }
-        let list = #"{"downloads":[\#(HubFixtures.download(id: "a")),\#(HubFixtures.download(id: "b", state: "paused"))]}"#
+        let list =
+            #"{"downloads":[\#(HubFixtures.download(id: "a")),\#(HubFixtures.download(id: "b", state: "paused"))]}"#
         let wire = "event: downloads\ndata: \(list.replacingOccurrences(of: "\n", with: " "))\n\n"
         transport.streamHandler = { _ in
             let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()

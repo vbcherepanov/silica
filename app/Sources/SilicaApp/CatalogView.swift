@@ -57,7 +57,7 @@ private struct CatalogContent: View {
     @Environment(AppModel.self) private var app
     @Environment(\.openSettings) private var openSettings
 
-    private static let kinds: [ModelKind] = [.chat, .vision, .embedding, .rerank, .asr, .tts, .image]
+    private static let kinds: [ModelKind] = [.chat, .vision, .embedding, .rerank, .asr, .tts, .image, .separation]
 
     var body: some View {
         let catalog = app.catalog
@@ -296,7 +296,8 @@ struct HubModelRow: View {
                         Task { await catalog.open(model, featured: entry) }
                     }
                     .controlSize(.small)
-                    .accessibilityLabel(Loc.format("%1$@: %2$@", installed ? Loc.tr("Details") : Loc.tr("Download…"), model.name))
+                    .accessibilityLabel(
+                        Loc.format("%1$@: %2$@", installed ? Loc.tr("Details") : Loc.tr("Download…"), model.name))
                 }
             }
         }

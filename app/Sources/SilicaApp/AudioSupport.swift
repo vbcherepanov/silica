@@ -227,10 +227,10 @@ enum AudioFileReader {
 
 enum WAVSaver {
     /// Asks where to save and writes the file; returns an error text, or nil when saved or cancelled.
-    @MainActor static func save(_ wav: Data) -> String? {
+    @MainActor static func save(_ wav: Data, suggestedName: String = "speech.wav") -> String? {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.wav]
-        panel.nameFieldStringValue = "speech.wav"
+        panel.nameFieldStringValue = suggestedName
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         do {
             try wav.write(to: url, options: .atomic)

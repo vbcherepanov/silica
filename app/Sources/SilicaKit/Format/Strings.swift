@@ -51,9 +51,20 @@ public enum Strings {
         case .queued: Loc.tr("Queued")
         case .running: Loc.tr("Running")
         case .done: Loc.tr("Done")
+        case .cached: Loc.tr("Cached")
         case .error: Loc.tr("Error")
         case .cancelled: Loc.tr("Cancelled")
         case .unknown: Loc.tr("Unknown")
+        }
+    }
+
+    /// What the response cache did with a request, for the table; nil when it took no part.
+    public static func cacheOutcome(_ outcome: RequestCacheOutcome?, state: RequestState) -> String? {
+        if outcome == .hit || state == .cached { return Loc.tr("From cache") }
+        switch outcome {
+        case .stored: return Loc.tr("Stored")
+        case .bypass: return Loc.tr("Not cached")
+        case .hit, .absent, .unknown, nil: return nil
         }
     }
 
@@ -69,6 +80,7 @@ public enum Strings {
         case .rerank: Loc.tr("rerank")
         case .transcription: Loc.tr("transcription")
         case .speech: Loc.tr("speech")
+        case .separation: Loc.tr("separation")
         case .unknown: Loc.tr("unknown")
         }
     }

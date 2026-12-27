@@ -84,7 +84,10 @@ import Testing
         let several = try plan(s).arguments
         let tail = Array(several.suffix(6))
         #expect(
-            tail == ["-allowed-hosts", "host.docker.internal", "-allowed-hosts", "mac.local", "-allowed-hosts", "192.168.1.5"])
+            tail == [
+                "-allowed-hosts", "host.docker.internal", "-allowed-hosts", "mac.local", "-allowed-hosts",
+                "192.168.1.5",
+            ])
     }
 
     @Test func allowedHostsSurviveARoundTripAndOldSettingsDecodeWithout() throws {
@@ -104,7 +107,8 @@ import Testing
     }
 
     @Test(arguments: [
-        "http://host", "host:8080", "host/path", "*.local", "*", "-bad.test", "bad-.test", "a..b", "host.", "under_score",
+        "http://host", "host:8080", "host/path", "*.local", "*", "-bad.test", "bad-.test", "a..b", "host.",
+        "under_score",
         "[::1]", "münchen.test", "1.2.3.4:80", "a?b",
     ])
     func badAllowedHostsNameTheFirstBadValue(_ bad: String) {

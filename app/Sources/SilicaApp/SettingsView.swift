@@ -10,8 +10,10 @@ struct SettingsTabs: View {
                 .tag(SettingsTab.general)
             SettingsView(model: app.settings).tabItem { Label("Connection", systemImage: "network") }
                 .tag(SettingsTab.connection)
-            ServerSettingsView(model: app.serverSettings, hubToken: app.hubToken).tabItem { Label("Server", systemImage: "server.rack") }
-                .tag(SettingsTab.server)
+            ServerSettingsView(model: app.serverSettings, hubToken: app.hubToken).tabItem {
+                Label("Server", systemImage: "server.rack")
+            }
+            .tag(SettingsTab.server)
             AboutView(app: app).tabItem { Label("About", systemImage: "info.circle") }
                 .tag(SettingsTab.about)
         }

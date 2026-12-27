@@ -360,7 +360,11 @@ private struct PanelDownloads: View {
                     Spacer()
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                 }
-                if let ratio = summary.ratio { ProgressView(value: ratio) } else { ProgressView().progressViewStyle(.linear) }
+                if let ratio = summary.ratio {
+                    ProgressView(value: ratio)
+                } else {
+                    ProgressView().progressViewStyle(.linear)
+                }
                 if !summary.detail.isEmpty {
                     Text(summary.detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -369,7 +373,10 @@ private struct PanelDownloads: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([summary.title, summary.ratio.map { Fmt.percent($0) }, summary.detail.isEmpty ? nil : summary.detail].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel(
+            [summary.title, summary.ratio.map { Fmt.percent($0) }, summary.detail.isEmpty ? nil : summary.detail]
+                .compactMap { $0 }.joined(separator: ", ")
+        )
         .accessibilityHint(Loc.tr("Opens the downloads"))
     }
 }

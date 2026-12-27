@@ -2,7 +2,7 @@ import Foundation
 
 /// What a model does (docs/gateway-spec.md, "Modalities"). Kinds the app does not know decode to `.unknown`.
 public enum ModelKind: String, Sendable, Codable, CaseIterable, Hashable {
-    case chat, vision, embedding, rerank, asr, tts, image, unknown
+    case chat, vision, embedding, rerank, asr, tts, image, separation, unknown
 
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -14,7 +14,7 @@ public enum ModelKind: String, Sendable, Codable, CaseIterable, Hashable {
     public var servesChat: Bool { self == .chat || self == .vision || self == .unknown }
 
     /// Kinds that have a try-out tab in the app.
-    public static let tryable: [ModelKind] = [.chat, .embedding, .rerank, .asr, .tts, .image]
+    public static let tryable: [ModelKind] = [.chat, .embedding, .rerank, .asr, .tts, .image, .separation]
 
     public var title: String {
         switch self {
@@ -25,6 +25,7 @@ public enum ModelKind: String, Sendable, Codable, CaseIterable, Hashable {
         case .asr: Loc.tr("Speech to text")
         case .tts: Loc.tr("Text to speech")
         case .image: Loc.tr("Image generation")
+        case .separation: Loc.tr("Voice separation")
         case .unknown: Loc.tr("Unknown")
         }
     }
@@ -38,6 +39,7 @@ public enum ModelKind: String, Sendable, Codable, CaseIterable, Hashable {
         case .asr: "waveform"
         case .tts: "speaker.wave.2"
         case .image: "photo"
+        case .separation: "person.2.wave.2"
         case .unknown: "questionmark.circle"
         }
     }
@@ -52,7 +54,8 @@ public enum ModelKind: String, Sendable, Codable, CaseIterable, Hashable {
         case .asr: 4
         case .tts: 5
         case .image: 6
-        case .unknown: 7
+        case .separation: 7
+        case .unknown: 8
         }
     }
 
@@ -82,7 +85,7 @@ public enum ModelBackend {
 
 extension KeyedDecodingContainer {
     /// One malformed or missing field must not break the whole model list.
-    fileprivate func lenient<T: Decodable>(_ key: Key, _ fallback: T) -> T {
+    func lenient<T: Decodable>(_ key: Key, _ fallback: T) -> T {
         ((try? decodeIfPresent(T.self, forKey: key)) ?? nil) ?? fallback
     }
 }
@@ -331,6 +334,72 @@ public struct ImageGenerationLimits: Sendable, Codable, Equatable {
     }
 }
 
+public struct OverlapGateLimits: Sendable, Codable, Equatable {
+    /// What the verdict is measured on (for example `sources`).
+    public var basis = ""
+    public var frameSeconds = 0.0
+    public var activeDb = 0.0
+    public var maxCorrelation = 0.0
+    public var minRunSeconds = 0.0
+
+    enum CodingKeys: String, CodingKey {
+        case basis
+        case frameSeconds = "frame_seconds"
+        case activeDb = "active_db"
+        case maxCorrelation = "max_correlation"
+        case minRunSeconds = "min_run_seconds"
+    }
+
+    public init() {}
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        basis = c.lenient(.basis, "")
+        frameSeconds = c.lenient(.frameSeconds, 0)
+        activeDb = c.lenient(.activeDb, 0)
+        maxCorrelation = c.lenient(.maxCorrelation, 0)
+        minRunSeconds = c.lenient(.minRunSeconds, 0)
+    }
+}
+
+public struct SpeechSeparationLimits: Sendable, Codable, Equatable {
+    public var sampleRate = 0
+    /// How many voices the model splits a recording into.
+    public var speakers = 0
+    public var maxAudioSeconds = 0.0
+    public var maxAudioBytes = 0
+    public var formats: [String] = []
+    public var outputFormat = ""
+    /// Length of the piece the model works on at a time.
+    public var windowSeconds = 0.0
+    public var overlapGate: OverlapGateLimits?
+
+    enum CodingKeys: String, CodingKey {
+        case sampleRate = "sample_rate"
+        case speakers
+        case maxAudioSeconds = "max_audio_seconds"
+        case maxAudioBytes = "max_audio_bytes"
+        case formats
+        case outputFormat = "output_format"
+        case windowSeconds = "window_seconds"
+        case overlapGate = "overlap_gate"
+    }
+
+    public init() {}
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sampleRate = c.lenient(.sampleRate, 0)
+        speakers = c.lenient(.speakers, 0)
+        maxAudioSeconds = c.lenient(.maxAudioSeconds, 0)
+        maxAudioBytes = c.lenient(.maxAudioBytes, 0)
+        formats = c.lenient(.formats, [])
+        outputFormat = c.lenient(.outputFormat, "")
+        windowSeconds = c.lenient(.windowSeconds, 0)
+        overlapGate = c.lenient(.overlapGate, nil as OverlapGateLimits?)
+    }
+}
+
 /// The capability object of a loaded or probed model (`modality` of the admin model view). Exactly one of the
 /// kind blocks is present; fields the gateway adds later are ignored.
 public struct ModalityCaps: Sendable, Codable, Equatable {
@@ -346,11 +415,12 @@ public struct ModalityCaps: Sendable, Codable, Equatable {
     public var asr: SpeechRecognitionLimits?
     public var tts: SpeechSynthesisLimits?
     public var image: ImageGenerationLimits?
+    public var separation: SpeechSeparationLimits?
 
     enum CodingKeys: String, CodingKey {
         case operations
         case maxConcurrency = "max_concurrency"
-        case backend, device, vision, embedding, rerank, asr, tts, image
+        case backend, device, vision, embedding, rerank, asr, tts, image, separation
     }
 
     public init() {}
@@ -367,6 +437,7 @@ public struct ModalityCaps: Sendable, Codable, Equatable {
         asr = c.lenient(.asr, nil as SpeechRecognitionLimits?)
         tts = c.lenient(.tts, nil as SpeechSynthesisLimits?)
         image = c.lenient(.image, nil as ImageGenerationLimits?)
+        separation = c.lenient(.separation, nil as SpeechSeparationLimits?)
     }
 }
 
@@ -425,6 +496,15 @@ extension Model {
         case .image:
             guard let limits = modality.image, limits.maxImages > 0 else { return [] }
             return [Loc.format("Images: up to %lld", limits.maxImages)]
+        case .separation:
+            guard let limits = modality.separation else { return [] }
+            var parts: [String] = []
+            if limits.speakers > 0 { parts.append(Loc.format("%lld speakers", limits.speakers)) }
+            if limits.overlapGate != nil { parts.append(Loc.tr("overlap check")) }
+            if limits.maxAudioSeconds > 0 {
+                parts.append(Loc.format("Audio: up to %1$@", Fmt.duration(limits.maxAudioSeconds * 1000)))
+            }
+            return parts
         case .chat, .unknown:
             return []
         }

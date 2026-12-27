@@ -32,6 +32,7 @@ struct TryView: View {
                 case .asr: TranscribePanel(model: tryOut.transcribe)
                 case .tts: SpeechPanel(model: tryOut.speech)
                 case .image: ImagePanel(model: tryOut.image)
+                case .separation: SeparatePanel(model: tryOut.separate)
                 default: ChatView()
                 }
             }
@@ -420,6 +421,175 @@ private struct TranscriptView: View {
             if factor > 0 { list.append((Loc.tr("Faster than real time"), Loc.format("%1$@×", fixed(1 / factor, 1)))) }
         }
         list.append((Loc.tr("Language"), result.language.map(LanguageCode.nameWithCode) ?? Strings.none))
+        return list
+    }
+}
+
+// MARK: - Voice separation
+
+private struct SeparatePanel: View {
+    @Bindable var model: SeparateTryViewModel
+    @State private var dropTargeted = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                TryModelPicker(choices: model.choices, selection: $model.model)
+                if let limits = model.limits { limitLine(summary(limits)) }
+                Text(
+                    "Choose an audio file or drop one here. The model splits the voices into one recording per speaker and checks whether they overlap. The sound goes to this server only."
+                )
+                .font(.callout).foregroundStyle(.secondary)
+                Button {
+                    if let url = AudioFileReader.choose() { load(url) }
+                } label: {
+                    Label("Choose a file…", systemImage: "doc.badge.plus")
+                }
+                if let name = model.audioName {
+                    HStack {
+                        Image(systemName: "waveform")
+                        Text(name).lineLimit(1).truncationMode(.middle)
+                        if let duration = model.audioDuration {
+                            Text(timeText(duration)).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Button {
+                            model.clearAudio()
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                        }
+                        .buttonStyle(.borderless).accessibilityLabel(Loc.tr("Remove the audio"))
+                    }
+                    .padding(8)
+                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+                }
+                TryRunBar(title: Loc.tr("Separate"), status: model.status, canRun: model.canRun) {
+                    Task { await model.run() }
+                }
+                if let result = model.result {
+                    SeparationResultView(result: result, model: model)
+                }
+            }
+            .padding(16)
+        }
+        .overlay {
+            if dropTargeted { RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: 3).padding(6) }
+        }
+        .dropDestination(
+            for: URL.self,
+            action: { urls, _ in
+                guard let url = urls.first else { return false }
+                load(url)
+                return true
+            }, isTargeted: { dropTargeted = $0 })
+    }
+
+    private func load(_ url: URL) {
+        Task {
+            if let loaded = await AudioFileReader.load(url) {
+                model.setAudio(
+                    loaded.data, name: loaded.name, fileExtension: loaded.fileExtension, duration: loaded.duration)
+            }
+        }
+    }
+
+    private func summary(_ limits: SpeechSeparationLimits) -> [String] {
+        var parts: [String] = []
+        if limits.speakers > 0 { parts.append(Loc.format("%lld speakers", limits.speakers)) }
+        if limits.maxAudioSeconds > 0 {
+            parts.append(Loc.format("Audio: up to %1$@", timeText(limits.maxAudioSeconds)))
+        }
+        if limits.maxAudioBytes > 0 { parts.append(Loc.format("File: up to %1$@", Fmt.bytes(limits.maxAudioBytes))) }
+        if !limits.formats.isEmpty { parts.append(limits.formats.joined(separator: ", ")) }
+        return parts
+    }
+}
+
+private struct SeparationResultView: View {
+    let result: SeparationTryResult
+    @Bindable var model: SeparateTryViewModel
+    @State private var saveError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Panel {
+                VStack(alignment: .leading, spacing: 10) {
+                    TryFacts(facts: facts)
+                    if result.sources.isEmpty {
+                        Text("(no voices were separated)").foregroundStyle(.secondary)
+                    }
+                    ForEach(result.sources) { source in sourceRow(source) }
+                    if let saveError { Banner(text: saveError, tone: .danger) }
+                }
+            }
+            overlapPanel
+        }
+    }
+
+    private func sourceRow(_ source: SeparatedSource) -> some View {
+        HStack {
+            Text(Loc.format("Speaker %1$lld", source.speaker + 1)).frame(minWidth: 90, alignment: .leading)
+            if model.playingSpeaker == source.speaker {
+                Button {
+                    model.stopPlayback()
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }
+            } else {
+                Button {
+                    model.play(speaker: source.speaker)
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                }
+            }
+            Button {
+                saveError = WAVSaver.save(source.wav, suggestedName: "speaker-\(source.speaker + 1).wav")
+            } label: {
+                Label("Save as WAV…", systemImage: "square.and.arrow.down")
+            }
+            Text(Loc.format("Speaking: %1$@", timeText(source.activeSeconds))).foregroundStyle(.secondary)
+                .monospacedDigit()
+            if let decibels = SeparationTryResult.decibels(rms: source.rms) {
+                Text(Loc.format("Level: %1$@ dB", fixed(decibels, 1))).foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+    }
+
+    private var overlapPanel: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(
+                    result.verdict.title,
+                    systemImage: result.verdict == .detected ? "exclamationmark.triangle" : "checkmark.circle")
+                if result.verdict != .unknown {
+                    TryFacts(facts: overlapFacts)
+                }
+                ForEach(result.overlap.segments.indices, id: \.self) { index in
+                    let segment = result.overlap.segments[index]
+                    Text(verbatim: "\(timeText(segment.start)) – \(timeText(segment.end))")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var overlapFacts: [(String, String)] {
+        var list: [(String, String)] = [
+            (Loc.tr("Overlap"), timeText(result.overlap.overlapSeconds)),
+            (Loc.tr("Both speaking"), timeText(result.overlap.bothActiveSeconds)),
+        ]
+        if let correlation = result.overlap.medianCorrelation {
+            list.append((Loc.tr("Median correlation"), fixed(correlation)))
+        }
+        return list
+    }
+
+    private var facts: [(String, String)] {
+        var list: [(String, String)] = [
+            (Loc.tr("Audio"), result.audioSeconds.map(timeText) ?? Strings.none),
+            (Loc.tr("Time"), timeText(result.seconds)),
+        ]
+        if let factor = result.realTimeFactor { list.append((Loc.tr("Real-time factor"), fixed(factor, 3))) }
+        if let gain = result.gain { list.append((Loc.tr("Gain"), Loc.format("%1$@×", fixed(gain)))) }
         return list
     }
 }
@@ -835,11 +1005,19 @@ private struct ImagePanel: View {
     private var runBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button { model.start() } label: { Label(Loc.tr("Generate"), systemImage: "play.fill") }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!model.canRun)
+                Button {
+                    model.start()
+                } label: {
+                    Label(Loc.tr("Generate"), systemImage: "play.fill")
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!model.canRun)
                 if model.status.sending {
-                    Button(role: .cancel) { model.cancel() } label: { Label(Loc.tr("Stop"), systemImage: "stop.fill") }
+                    Button(role: .cancel) {
+                        model.cancel()
+                    } label: {
+                        Label(Loc.tr("Stop"), systemImage: "stop.fill")
+                    }
                 }
             }
             if model.status.sending, let progress = model.progress {

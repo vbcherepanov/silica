@@ -19,6 +19,7 @@ struct LimitsView: View {
                     GlobalLimitsCard(limits: limits)
                     ModelLimitsTable(limits: limits)
                 }
+                if let cache = app.responseCache { ResponseCacheCard(cache: cache) }
             }
             .padding(16)
         }
@@ -29,8 +30,14 @@ struct LimitsView: View {
             ModelLimitsEditor(limits: limits).appLocale()
         }
         .inspectorColumnWidth(min: 280, ideal: 320, max: 420)
-        .onAppear { limits.start() }
-        .onDisappear { limits.stop() }
+        .onAppear {
+            limits.start()
+            app.responseCache.start()
+        }
+        .onDisappear {
+            limits.stop()
+            app.responseCache.stop()
+        }
         .confirmationDialog(
             Text(Loc.format("Reload %1$@?", limits.pendingReload ?? "")),
             isPresented: Binding(get: { limits.pendingReload != nil }, set: { if !$0 { limits.cancelReload() } }),

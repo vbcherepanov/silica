@@ -30,6 +30,10 @@ public protocol AdminClient: Sendable {
     func resetModelLimits(id: String) async throws -> ModelLimitsChange
     /// Forgets what the engines measured; models are planned from their weights again.
     func resetCalibration() async throws -> LimitsSnapshot
+    func responseCache() async throws -> ResponseCacheStats
+    func setResponseCacheSettings(_ patch: ResponseCachePatch) async throws -> ResponseCacheSettings
+    /// Removes stored answers; `kind` and `model` together narrow what goes, neither removes everything.
+    func clearResponseCache(kind: String?, model: String?) async throws -> ResponseCacheCleared
     /// Event stream: `.opened`, then `snapshot` / `model` events until it fails or is cancelled.
     func events() -> AsyncThrowingStream<AdminStreamEvent, any Error>
     /// The model-hub routes of the same gateway.
@@ -178,6 +182,18 @@ public struct HTTPAdminClient: AdminClient {
 
     public func resetCalibration() async throws -> LimitsSnapshot {
         try await delete("/limits/calibration")
+    }
+
+    public func responseCache() async throws -> ResponseCacheStats {
+        try await get("/response-cache")
+    }
+
+    public func setResponseCacheSettings(_ patch: ResponseCachePatch) async throws -> ResponseCacheSettings {
+        try await send(.put, "/response-cache/settings", body: patch)
+    }
+
+    public func clearResponseCache(kind: String?, model: String?) async throws -> ResponseCacheCleared {
+        try await send(.post, "/response-cache/clear", body: ResponseCacheClearRequest(kind: kind, model: model))
     }
 
     private func delete<T: Decodable>(_ path: String) async throws -> T {

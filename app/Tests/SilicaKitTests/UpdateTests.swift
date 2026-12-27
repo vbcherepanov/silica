@@ -149,8 +149,9 @@ private final class ServerSpy {
             isRunning: { self.running }, activeModel: { self.model },
             stop: {
                 self.events.append("stop")
-                self.versionWhenStopped = NSDictionary(
-                    contentsOf: self.installed.appending(path: "Contents/Info.plist"))?[
+                self.versionWhenStopped =
+                    NSDictionary(
+                        contentsOf: self.installed.appending(path: "Contents/Info.plist"))?[
                         "CFBundleShortVersionString"] as? String
             },
             start: { self.events.append("start \($0 ?? "-")") })
@@ -237,7 +238,10 @@ struct UpdateTests {
         #expect(updater.state == .installed(release))
         #expect(site.version(of: installed) == "1.1.0")
         try run("/usr/bin/codesign", "--verify", "--strict", installed.path)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: installed.deletingLastPathComponent().path) == ["Silica.app"])
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: installed.deletingLastPathComponent().path) == [
+                "Silica.app"
+            ])
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
         #expect(updater.downloaded > 0)
     }
@@ -310,7 +314,8 @@ struct UpdateTests {
     @Test func imageOutsideTheAllowedPlaceIsRefused() async throws {
         let outside = [
             "https://example.com/Silica.dmg", "//example.com/Silica.dmg", "/Silica.dmg", "file:///etc/hosts",
-            "http://127.0.0.1:1/Silica.dmg", site.base + "../Silica.dmg", site.base.replacingOccurrences(of: "http://", with: "http://user@") + "x.dmg",
+            "http://127.0.0.1:1/Silica.dmg", site.base + "../Silica.dmg",
+            site.base.replacingOccurrences(of: "http://", with: "http://user@") + "x.dmg",
         ]
         for url in outside {
             try site.publish("1.1.0", url: url, size: 100)
@@ -413,7 +418,10 @@ struct UpdateTests {
         #expect(spy.events == ["stop", "start m1"])
         #expect(updater.settings.consumeRestart() == nil)
         #expect(updater.isAvailable)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: installed.deletingLastPathComponent().path) == ["Silica.app"])
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: installed.deletingLastPathComponent().path) == [
+                "Silica.app"
+            ])
     }
 
     @Test func serverStartsAgainWhenTheSwapFails() async throws {
@@ -476,7 +484,9 @@ struct UpdateTests {
 }
 
 @Suite struct UpdateSettingsTests {
-    private func settings(_ defaults: UserDefaults, at date: Date = Date(timeIntervalSince1970: 1_000_000)) -> UpdateSettings {
+    private func settings(_ defaults: UserDefaults, at date: Date = Date(timeIntervalSince1970: 1_000_000))
+        -> UpdateSettings
+    {
         UpdateSettings(defaults: defaults, now: { date })
     }
 

@@ -6,7 +6,8 @@ import Testing
 /// Runs against a real gateway that has the hub routes; skipped unless SILICA_E2E_HUB_SOCKET is set. The gateway's
 /// models folder must be a scratch folder: the test installs one tiny public repository (a few MB) into it.
 private let hubSocket = ProcessInfo.processInfo.environment["SILICA_E2E_HUB_SOCKET"]
-private let tinyRepo = ProcessInfo.processInfo.environment["SILICA_E2E_HUB_REPO"] ?? "HuggingFaceM4/tiny-random-LlamaForCausalLM"
+private let tinyRepo =
+    ProcessInfo.processInfo.environment["SILICA_E2E_HUB_REPO"] ?? "HuggingFaceM4/tiny-random-LlamaForCausalLM"
 
 @Suite(.enabled(if: hubSocket != nil), .serialized, .english) struct LiveHubTests {
     func client() throws -> any AdminClient {

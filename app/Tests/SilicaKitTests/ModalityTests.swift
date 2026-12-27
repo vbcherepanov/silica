@@ -582,6 +582,11 @@ final class StubModality: ModalityClient, @unchecked Sendable {
         _, _, _, _, _ in
         TranscriptOutcome(text: "", language: nil, audioSeconds: nil, segments: [])
     }
+    var onSeparate: @Sendable (String, Data, String, Int?) async throws -> SeparationOutcome = { model, _, _, _ in
+        SeparationOutcome(
+            model: model, sampleRate: 0, audioSeconds: nil, gain: nil, overlap: OverlapVerdict(detected: nil),
+            sources: [])
+    }
     var onSpeakReference: @Sendable (VoiceReference?) -> Void = { _ in }
     var onVoices: @Sendable () async throws -> [StoredVoice] = { [] }
     var onCreateVoice: @Sendable (String, Data, String?) async throws -> StoredVoice = { name, _, _ in
@@ -599,6 +604,9 @@ final class StubModality: ModalityClient, @unchecked Sendable {
     func transcribe(
         model: String, audio: Data, fileExtension: String, language: String?, task: String?, segments: Bool
     ) async throws -> TranscriptOutcome { try await onTranscribe(audio, fileExtension, language, task, segments) }
+    func separate(model: String, audio: Data, fileExtension: String, speakers: Int?) async throws
+        -> SeparationOutcome
+    { try await onSeparate(model, audio, fileExtension, speakers) }
     func speak(
         model: String, text: String, voice: String?, language: String?, speed: Double?, reference: VoiceReference?
     ) async throws -> SpeechOutcome {

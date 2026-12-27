@@ -28,12 +28,15 @@ private struct ThrowingRunner: CommandRunner {
 @Suite(.english) struct EngineInterpreterTests {
     @Test func settingWinsThenEnvironment() {
         let env = [EngineInterpreter.environmentVariable: "/env/python"]
-        #expect(EngineInterpreter.resolve(setting: "/set/python", environment: env)
-            == EngineInterpreter(path: "/set/python", source: .setting))
-        #expect(EngineInterpreter.resolve(setting: "  ", environment: env)
-            == EngineInterpreter(path: "/env/python", source: .environment))
+        #expect(
+            EngineInterpreter.resolve(setting: "/set/python", environment: env)
+                == EngineInterpreter(path: "/set/python", source: .setting))
+        #expect(
+            EngineInterpreter.resolve(setting: "  ", environment: env)
+                == EngineInterpreter(path: "/env/python", source: .environment))
         #expect(EngineInterpreter.resolve(setting: "", environment: [:]) == nil)
-        #expect(EngineInterpreter.resolve(setting: "", environment: [EngineInterpreter.environmentVariable: " "]) == nil)
+        #expect(
+            EngineInterpreter.resolve(setting: "", environment: [EngineInterpreter.environmentVariable: " "]) == nil)
     }
 
     @Test func homeIsExpanded() throws {
@@ -89,7 +92,8 @@ private struct ThrowingRunner: CommandRunner {
     @Test func missingPackageShowsTheLastLineOfTheTraceback() async throws {
         defer { cleanup() }
         let path = try script("py", "exit 0")
-        let trace = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nModuleNotFoundError: No module named 'silica_engine'\n"
+        let trace =
+            "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nModuleNotFoundError: No module named 'silica_engine'\n"
         let runner = FakeCommandRunner(results: [CommandResult(status: 1, stderr: trace)])
         let problem = await ProcessEngineVerifier(runner: runner).verify(interpreter: path)
         #expect(problem == .cannotImport(path: path, detail: "ModuleNotFoundError: No module named 'silica_engine'"))
@@ -505,7 +509,8 @@ private final class ScriptedFolders: FolderAccess, @unchecked Sendable {
         settings.port = 0
         let app = AppModel(
             settingsStore: InMemorySettingsStore(), secrets: InMemorySecretStore(),
-            factory: RecordingFactory(client: StubClient()), dependencies: testDependencies(store: InMemoryServeStore(settings)),
+            factory: RecordingFactory(client: StubClient()),
+            dependencies: testDependencies(store: InMemoryServeStore(settings)),
             socketOverride: socket)
         #expect(app.chooseEnginePython("/p") == false)
         #expect(app.serverSettings.error != nil)

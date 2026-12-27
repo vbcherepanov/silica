@@ -41,7 +41,7 @@ public enum ModelRules {
     public static let stateOrder: [ModelState] = [
         .failed, .unavailable, .loading, .ready, .draining, .stopping, .unloaded, .unknown,
     ]
-    public static let requestStates: [RequestState] = [.queued, .running, .done, .error, .cancelled]
+    public static let requestStates: [RequestState] = [.queued, .running, .done, .cached, .error, .cancelled]
 
     public static func isResident(_ state: ModelState) -> Bool {
         state == .loading || state == .ready || state == .draining || state == .stopping
@@ -66,6 +66,7 @@ public enum ModelRules {
         case .queued: .warn
         case .running: .info
         case .done: .ok
+        case .cached: .info
         case .error: .danger
         case .cancelled, .unknown: .neutral
         }

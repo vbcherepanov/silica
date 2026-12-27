@@ -488,7 +488,9 @@ public struct HubStatus: Sendable, Codable, Equatable {
         downloadsEnabled = try c.decodeIfPresent(Bool.self, forKey: .downloadsEnabled) ?? false
         let dir = try c.decodeIfPresent(String.self, forKey: .modelsDir)
         modelsDir = dir?.isEmpty == false ? dir : nil
-        token = try c.decodeIfPresent(HubTokenStatus.self, forKey: .token) ?? HubTokenStatus(configured: false, source: .none)
+        token =
+            try c.decodeIfPresent(HubTokenStatus.self, forKey: .token)
+            ?? HubTokenStatus(configured: false, source: .none)
         freeBytes = try c.decodeIfPresent(Int.self, forKey: .freeBytes)
         minFreeBytes = try c.decodeIfPresent(Int.self, forKey: .minFreeBytes)
         reservedBytes = try c.decodeIfPresent(Int.self, forKey: .reservedBytes)
@@ -659,7 +661,9 @@ public struct Download: Sendable, Codable, Equatable, Identifiable {
         repo = try c.decode(String.self, forKey: .repo)
         revision = try c.decodeIfPresent(String.self, forKey: .revision)
         commit = try c.decodeIfPresent(String.self, forKey: .commit)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? repo.split(separator: "/").last.map(String.init) ?? repo
+        name =
+            try c.decodeIfPresent(String.self, forKey: .name) ?? repo.split(separator: "/").last.map(String.init)
+            ?? repo
         variant = try c.decodeIfPresent(String.self, forKey: .variant)
         state = try c.decodeIfPresent(DownloadState.self, forKey: .state) ?? .unknown
         phase = try c.decodeIfPresent(DownloadPhase.self, forKey: .phase)
@@ -715,7 +719,8 @@ public struct DownloadRequest: Sendable, Codable, Equatable {
         self.name = name
     }
 
-    enum CodingKeys: String, CodingKey { case repo, revision, variant, files, name
+    enum CodingKeys: String, CodingKey {
+        case repo, revision, variant, files, name
         case allowUnsupported = "allow_unsupported"
     }
 

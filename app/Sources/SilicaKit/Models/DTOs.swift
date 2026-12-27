@@ -20,7 +20,10 @@ public enum ModelSource: String, Sendable, Codable {
 }
 
 public enum RequestState: String, Sendable, Codable, CaseIterable {
-    case queued, running, done, error, cancelled, unknown
+    case queued, running, done, error, cancelled
+    /// Answered from the response cache: no model ran.
+    case cached
+    case unknown
 
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -28,8 +31,18 @@ public enum RequestState: String, Sendable, Codable, CaseIterable {
     }
 }
 
+/// What the response cache did with a request (`cache` of a journal entry); `absent` when it took no part.
+public enum RequestCacheOutcome: String, Sendable, Codable, Equatable {
+    case hit, stored, bypass, absent, unknown
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = raw.isEmpty ? .absent : (RequestCacheOutcome(rawValue: raw) ?? .unknown)
+    }
+}
+
 public enum RequestRoute: String, Sendable, Codable {
-    case chat, completion, completions, embeddings, rerank, transcription, speech, unknown
+    case chat, completion, completions, embeddings, rerank, transcription, speech, separation, unknown
 
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -404,6 +417,11 @@ public struct RequestRecord: Sendable, Codable, Equatable, Identifiable {
     public var audioInSeconds: Double?
     public var audioOutSeconds: Double?
     public var chars: Int?
+    /// What the response cache did; nil on gateways without the cache.
+    public var cache: RequestCacheOutcome?
+
+    /// True when the answer came from the response cache.
+    public var isCacheHit: Bool { cache == .hit || state == .cached }
 
     /// Kind of the request for display and filtering: the reported one, or the route's when the gateway sent none.
     public var kind: ModelKind {
@@ -413,13 +431,14 @@ public struct RequestRecord: Sendable, Codable, Equatable, Identifiable {
         case .rerank: return .rerank
         case .transcription: return .asr
         case .speech: return .tts
+        case .separation: return .separation
         case .chat, .completion, .completions: return modality ?? .chat
         case .unknown: return modality ?? .unknown
         }
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, model, route, stream, state, error, rule, client, modality, items, chars
+        case id, model, route, stream, state, error, rule, client, modality, items, chars, cache
         case audioInSeconds = "audio_in_seconds"
         case audioOutSeconds = "audio_out_seconds"
         case tokenID = "token_id"
@@ -442,8 +461,9 @@ public struct RequestRecord: Sendable, Codable, Equatable, Identifiable {
         completionTokens: Int? = nil, tokensPerSecond: Double? = nil, finishReason: String? = nil,
         error: String? = nil, requestedModel: String? = nil, rule: String? = nil, tokenID: String? = nil,
         client: String? = nil, modality: ModelKind? = nil, items: Int? = nil, audioInSeconds: Double? = nil,
-        audioOutSeconds: Double? = nil, chars: Int? = nil
+        audioOutSeconds: Double? = nil, chars: Int? = nil, cache: RequestCacheOutcome? = nil
     ) {
+        self.cache = cache
         self.modality = modality
         self.items = items
         self.audioInSeconds = audioInSeconds

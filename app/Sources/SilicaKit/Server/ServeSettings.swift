@@ -158,8 +158,7 @@ public enum ServeArguments {
     /// `modelsConfig` is the file `ModelsConfigFile.sync` wrote for the per-model settings; nil when there is none.
     public static func plan(
         settings: ServeSettings, adminSocket: String, readiness: NetworkReadiness, modelsConfig: String? = nil
-    ) throws -> ServeLaunchPlan
-    {
+    ) throws -> ServeLaunchPlan {
         let host = settings.host.trimmingCharacters(in: .whitespaces)
         let hostChars = CharacterSet(
             charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]")
@@ -173,7 +172,9 @@ public enum ServeArguments {
         if let limit = settings.memoryLimitGiB, !(limit >= 1) {
             throw ServeSettingsError.invalidNumber(Loc.tr("Memory limit"))
         }
-        if let swap = settings.swapLimitGiB, !(swap >= 0) { throw ServeSettingsError.invalidNumber(Loc.tr("Swap limit")) }
+        if let swap = settings.swapLimitGiB, !(swap >= 0) {
+            throw ServeSettingsError.invalidNumber(Loc.tr("Swap limit"))
+        }
         guard settings.maxNumSeqs >= 1 else { throw ServeSettingsError.invalidNumber(Loc.tr("Parallel sequences")) }
         if let kv = settings.kvBudgetGiB, !(kv > 0) { throw ServeSettingsError.invalidNumber(Loc.tr("KV budget")) }
         if let length = settings.maxModelLen, length < 1 {

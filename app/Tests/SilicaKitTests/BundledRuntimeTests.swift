@@ -129,7 +129,8 @@ private func locator(
     }
 
     @Test func aBrokenBuiltInRuntimeIsNotBlamedOnTheUsersPath() async {
-        let cannot = await check(problem: .cannotImport(path: "/app/py", detail: "ImportError: dlopen"), runtime: bundled)
+        let cannot = await check(
+            problem: .cannotImport(path: "/app/py", detail: "ImportError: dlopen"), runtime: bundled)
         #expect(cannot == .blocked(.engine(.builtInUnusable(detail: "ImportError: dlopen"))))
         let timeout = await check(problem: .timedOut(path: "/app/py"), runtime: bundled)
         #expect(timeout == .blocked(.engine(.builtInUnusable(detail: ""))))
@@ -282,7 +283,8 @@ private func locator(
 /// Against a real build: `SILICA_TEST_BUNDLE_RESOURCES=<Silica.app>/Contents/Resources swift test`.
 @Suite(
     .english,
-    .enabled(if: ProcessInfo.processInfo.environment["SILICA_TEST_BUNDLE_RESOURCES"] != nil, "needs a built app bundle"))
+    .enabled(if: ProcessInfo.processInfo.environment["SILICA_TEST_BUNDLE_RESOURCES"] != nil, "needs a built app bundle")
+)
 struct BuiltBundleTests {
     private let resources = ProcessInfo.processInfo.environment["SILICA_TEST_BUNDLE_RESOURCES"]
 

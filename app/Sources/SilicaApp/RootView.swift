@@ -38,16 +38,16 @@ struct RootView: View {
 
     @ViewBuilder private var screen: some View {
         switch app.selection {
-                case .overview: OverviewView()
-                case .models: ModelsView()
-                case .library: LibraryView()
-                case .limits: LimitsView()
-                case .rules: RulesView()
-                case .requests: RequestsView()
-                case .tokens: TokensView()
-                case .network: NetworkView()
-                case .tryOut: TryView()
-                case .server: ServerView()
+        case .overview: OverviewView()
+        case .models: ModelsView()
+        case .library: LibraryView()
+        case .limits: LimitsView()
+        case .rules: RulesView()
+        case .requests: RequestsView()
+        case .tokens: TokensView()
+        case .network: NetworkView()
+        case .tryOut: TryView()
+        case .server: ServerView()
         }
     }
 
@@ -119,7 +119,8 @@ struct ConnectionBanner: View {
         .padding(.horizontal, 16)
         .padding(
             .top,
-            app.live.unauthorized || (!app.serverDown && (app.live.connection == .retrying || app.live.connection == .polling))
+            app.live.unauthorized
+                || (!app.serverDown && (app.live.connection == .retrying || app.live.connection == .polling))
                 ? 10 : 0)
     }
 }

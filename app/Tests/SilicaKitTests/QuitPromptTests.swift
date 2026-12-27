@@ -5,9 +5,12 @@ import Testing
 
 @MainActor
 @Suite(.english, .serialized) struct QuitPromptTests {
-    private func attachedApp(models: [Model], unload: @escaping @Sendable (String, Bool) async throws -> ModelState = {
-        _, _ in .unloaded
-    }) async throws -> (AppModel, StubClient) {
+    private func attachedApp(
+        models: [Model],
+        unload: @escaping @Sendable (String, Bool) async throws -> ModelState = {
+            _, _ in .unloaded
+        }
+    ) async throws -> (AppModel, StubClient) {
         let client = StubClient()
         client.onOverview = { try makeOverview() }
         client.onModels = { models }
@@ -25,7 +28,8 @@ import Testing
 
     @Test func attachedServerWithLoadedModelsAsksBeforeQuitting() async throws {
         let (app, _) = try await attachedApp(models: [
-            makeModel("b", state: .ready), makeModel("a", state: .loading), makeModel("c"), makeModel("d", state: .failed),
+            makeModel("b", state: .ready), makeModel("a", state: .loading), makeModel("c"),
+            makeModel("d", state: .failed),
         ])
         #expect(app.server.state == .attached)
         #expect(app.quitPrompt == QuitPrompt(loadedModels: ["a", "b"]))
@@ -73,7 +77,8 @@ import Testing
     @Test func nothingIsUnloadedWhenThereIsNoPrompt() async throws {
         let asked = LockedBox<[String]>([])
         let (app, _) = try await attachedApp(
-            models: [makeModel("a")], unload: { id, _ in
+            models: [makeModel("a")],
+            unload: { id, _ in
                 asked.mutate { $0.append(id) }
                 return .unloaded
             })

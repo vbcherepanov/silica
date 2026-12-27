@@ -244,6 +244,31 @@ final class StubClient: AdminClient, @unchecked Sendable {
         return try await onLimits()
     }
 
+    var onResponseCache: @Sendable () async throws -> ResponseCacheStats = {
+        throw AdminError.configuration("responseCache unstubbed")
+    }
+    var onSetResponseCache: @Sendable (ResponseCachePatch) async throws -> ResponseCacheSettings = { _ in
+        throw AdminError.configuration("setResponseCacheSettings unstubbed")
+    }
+    var onClearResponseCache: @Sendable (String?, String?) async throws -> ResponseCacheCleared = { _, _ in
+        throw AdminError.configuration("clearResponseCache unstubbed")
+    }
+
+    func responseCache() async throws -> ResponseCacheStats {
+        record("responseCache")
+        return try await onResponseCache()
+    }
+
+    func setResponseCacheSettings(_ patch: ResponseCachePatch) async throws -> ResponseCacheSettings {
+        record("setResponseCacheSettings")
+        return try await onSetResponseCache(patch)
+    }
+
+    func clearResponseCache(kind: String?, model: String?) async throws -> ResponseCacheCleared {
+        record("clearResponseCache \(kind ?? "-") \(model ?? "-")")
+        return try await onClearResponseCache(kind, model)
+    }
+
     func events() -> AsyncThrowingStream<AdminStreamEvent, any Error> {
         record("events")
         return onEvents()

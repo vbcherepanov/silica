@@ -61,7 +61,8 @@ public enum SystemFailure {
             return Loc.tr("The audio system was reset. Try again.")
         case ("AVFoundationErrorDomain", AVCode.noDataCaptured):
             return Loc.tr("Nothing was recorded.")
-        case (NSOSStatusErrorDomain, AudioStatus.unsupportedFileType), (NSOSStatusErrorDomain, AudioStatus.unsupportedDataFormat),
+        case (NSOSStatusErrorDomain, AudioStatus.unsupportedFileType),
+            (NSOSStatusErrorDomain, AudioStatus.unsupportedDataFormat),
             (NSOSStatusErrorDomain, AudioStatus.invalidFile):
             return Loc.tr("The audio is not in a format the Mac can play.")
         default:
@@ -72,11 +73,13 @@ public enum SystemFailure {
     private static func networkSummary(_ code: Int) -> String? {
         switch code {
         case NSURLErrorNotConnectedToInternet: Loc.tr("The Mac is not connected to the network.")
-        case NSURLErrorCannotConnectToHost: Loc.tr("Nothing answers at the server address. Check that the server is running.")
+        case NSURLErrorCannotConnectToHost:
+            Loc.tr("Nothing answers at the server address. Check that the server is running.")
         case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: Loc.tr("The server's name cannot be found.")
         case NSURLErrorTimedOut: Loc.tr("The server did not answer in time.")
         case NSURLErrorNetworkConnectionLost: Loc.tr("The connection to the server was lost.")
-        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted,
+            NSURLErrorServerCertificateHasBadDate,
             NSURLErrorServerCertificateNotYetValid, NSURLErrorServerCertificateHasUnknownRoot,
             NSURLErrorClientCertificateRejected:
             Loc.tr("A secure connection to the server could not be made. Check the server's certificate.")
