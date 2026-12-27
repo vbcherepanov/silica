@@ -251,6 +251,35 @@ bench guard refused to start servers while Spotlight held 1.7 GB.
 - Short-text embeddings, one client: the forward pass is 10-11 ms of the 11.9 ms per request in process
   (8 ms best case); the engine side adds under 1 ms (base64 answer, no JSON floats). Nothing to cut there.
 
+## Live transcription (M2 Max 64 GB, 2026-12-27)
+
+In process through `ModalityRuntime`, audio in 100 ms frames, language `en`; the text is compared with the same
+model's batch transcription of the same clip (word error rate). The machine was shared with other work.
+
+| model, delay | burst real-time factor | first word after the speaker starts (paced) | commit to `transcript_turn` | WER vs batch |
+|---|---|---|---|---|
+| Nemotron 3.5 0.6B, 80 ms | 0.35 | 0.46 s | 0.03-0.12 s | 0.017 |
+| Nemotron, 320 ms | 0.12-0.14 | 0.47-0.64 s | 0.04 s | 0.0 |
+| Nemotron, 560 ms | 0.08 | 0.56-0.67 s | 0.10 s | 0.0 |
+| Nemotron, 1120 ms | 0.05 | 1.18-1.28 s | 0.10 s | 0.0 |
+| Parakeet TDT 0.6B v3, re-transcription | 0.011-0.018 | 2-5 s (steady lag about 1.5 s) | 0.07 s | 0.0 |
+
+- Clean synthetic speech (5.6 s clips): every delay gives the batch text. LibriSpeech clips of 6-8 s, four of them,
+  WER vs batch with `language: "en"` at 320 / 560 / 1120 ms: 0.49 / 0.37 / 0.0; with detection (`auto`):
+  0.66 / 0.48 / 0.17. A short delay gives the encoder too little right context on real read speech, so 1120 ms,
+  the context the checkpoint is published with, is the default; 320 and 560 ms are for clients that want the
+  first word 0.6 s sooner and accept those differences. With detection the language is `null` in the
+  turn when the model has not reported one.
+- Streaming state of one session is about 14 MiB mid-turn (16 MiB budgeted), so eight sessions plus 60 s of pending
+  audio each are about 0.5 GiB. Eight sessions at 1120 ms take 0.4 of the engine.
+- Re-transcription cost is governed, not fixed: a pass is spaced by the measured pass time over half of the
+  engine's share per session (never under 0.5 s of audio), and reads at most the audio a pass covers in 0.25 s
+  (10-30 s). Stable text is what three passes in a row agree on: with two, Parakeet's habit of dropping and
+  restoring the first word between passes produced `revised: true` on a clean clip; with three it did not.
+- Scheduling: one queued request, then one slice of one session, round robin. A queued batch job waits at most one
+  slice (50 ms); a session waits one batch job. Batch Parakeet is 0.007 s per second of audio, so a 10-minute file
+  holds the sessions for 4 s.
+
 ## Defaults
 
 On by default: fast path (merged projections, MoE route/combine kernels, GatedDeltaNet decode front/back
@@ -258,6 +287,63 @@ kernels, shared expert as the 257th expert), sorted `gather_qmm` for B>=8, cache
 Opt-in: `--fast-path-fused-moe`, `--fast-path-generic`, `--draft-seeded`, `--fused-cache-bytes` (a disk copy of the rewritten weights as large as the model: 24 GB for the 35B, first start 26 s to write it, later starts 2.9-3.6 s against 3.7 s). On by default: `--draft lookup`.
 Every replacement runs a self-check against the stock module at load (relative tolerance 2e-2) and is
 dropped when it fails.
+
+## Where a decode pass goes (`SILICA_STEP_TIMING=1`)
+
+With the variable set, the `mtp_step_timing` line of each answer carries `components`: for plain steps
+(`plain`) and for every number of guesses, the passes of the model and the mean milliseconds of its
+components: `hyper` (hyper-connections), `moe_routing`, `moe_gather` (row preparation, restoring the order and
+the combine of the merged path; 0 on the stock path, which gathers inside the expert kernels),
+`moe_experts` (gather matmuls and the shared expert), `gdn`, `attention`, `ngram_wait` (the n-gram block of a
+layer, lookup included), `final` (last mixer and head) and `other`. The passes wait for the GPU at the edges of
+every component, so the sum is longer than an untimed pass: it shows the split, not the speed. The hyper-connection
+weights cannot be merged into one matmul: the down projection is quantized (8 bit) and the injection gate is a
+dense bf16 matrix in the checkpoints.
+
+`--fast-path-decode` runs the decode step and the verify pass on the merged weights and fused MoE kernels, and
+`--decode-eval-stride` sets how many layers are queued per hand-off to the GPU. Neither has a measurement on the
+35B here yet; the stride default (`auto`, 1) is mlx-vlm's own until one picks better.
+
+### Hyper-connections untimed, and the kernels (35B, M2 Max 64 GB, 2026-12-27, float16 as `auto` picks)
+
+What they cost: replacing every hyper-connection of a pass by one cheap reduction (same shapes, nothing else
+changed; interleaved, 15 rounds of 8 passes, one process) takes the plain step from 20.95 to 15.32 ms and the
+verify pass of 2 guesses from 31.6 to 22.2 ms: 5.6 ms (27 %) and 9.4 ms (30 %) of an untimed pass, against 36-40 %
+by the synced timer. A connection is eight tiny dependent kernels (group norm, 8-bit down, activation, 8-bit up,
+mix, dense injection, its gate, and later the injection): 4 MB of weights, so bytes do not matter. The pass is
+bound by the thread that encodes it (thread CPU time 18 ms of 21 for the plain step), so the 640 ops of the
+connections cost their encoding, not their execution.
+
+`hyper_kernels` runs a connection as two Metal kernels (norm, down projection, activation, injection projection
+and its gate in one; up projection and stream mix in the other) plus mlx-vlm's injection, reading the stock weights
+(no copy, no extra memory). Rows are independent, so a verify pass of any width gives each position what a
+one-token step gives. Against the stock ops on the same input 99.6-100 % of the outputs are equal and the rest one
+unit in the last place. Measured forced on, same method: plain step 20.95 (19.6-27.2) to 16.85 (15.7-22.5) ms,
+verify of 2 guesses 31.6 (30.1-42.5) to 25.5 (25.1-33.0) ms: 19-20 % of a pass, 5.6 to 1.5 ms of hyper cost
+for the plain step. The ranges are min to max of the round medians; the machine was shared (load 5-7).
+
+Not bit-identical to the stock path, and neither is `--fast-path-decode`: a rounding-level difference can flip
+a near tie between two tokens, so a greedy text diverges from the stock path after tens of tokens (first
+difference at token 85 of 300 with the kernels, 12-95 over three prompts). Verified three tokens at a time on
+the stock path's own answer, `--fast-path-decode` alone changes the most likely token at 3-4 of 297 positions,
+the kernels alone 3-10, both 3-7. Any change that rounds differently does this; it is not an error of the kernels.
+
+That is also why the kernels are not gated by the end-to-end check of `--fast-path-decode` (logits of passes of
+1-4 tokens after 24 random tokens, 2e-2, no changed most likely token). In a text of random tokens a rounding
+change moves a few of the 8-of-256 expert choices that are near ties, and the logits of that position then
+differ by 0.2 (layer 8, position 1, found by comparing the hidden state after each layer), which says nothing
+of the kernels. `--fast-path-hyper` (own switch, default on) checks each of the 80 connections against mlx-vlm's
+ops on the input the stock forward gives it (passes of 1-4 tokens after three real texts, 111 tokens in all):
+worst relative difference 9.7e-4 (layer 34 mlp), at least 90.0 % of the outputs bit-equal (layer 35 mlp); the
+bounds are 1e-2 and 50 %. One connection outside keeps all of them stock, with a warning that names it.
+
+Through the normal loader (gate passed, 20.99 GiB resident), same process, interleaved, plain greedy steps over a
+300-token answer, 4 rounds each: 16.69 (15.75-18.13) ms per token with the kernels, 23.08 (19.66-24.49) without,
+that is 59.9 against 43.3 tok/s. A single pass timed in 8 repeats, 9 rounds: plain 16.01 (15.44-16.91) against
+19.87 (18.93-21.65) ms, 2 guesses 25.12 (24.52-26.27) against 27.40 (27.08-29.60) ms. The gain over the five
+runs of this day is 8-28 % of a pass, 19-20 % where the machine was quietest and the pass bound by encoding;
+load averages were 5-10 throughout. The inject launch (about 1 ms) is not fused into the next connection: it
+would need a replacement of mlx-vlm's `_layer`.
 
 ## Measuring on a noisy machine
 
@@ -268,3 +354,7 @@ dropped when it fails.
 - Run all model processes through the launcher: memory jail, pid file, parent-death exit, wall-clock limit.
 - Repeat suspicious numbers. The same stock layer measured 0.93 ms quiet and 1.4 ms during other work.
 - Say when a difference is inside the drift (10.2-12.5 ms for one configuration).
+- A script that loads the model itself must set the dtype of the n-gram table after converting to float16
+  (`loaders` does); without it the hidden stream is float32 and every pass is 1.8x slower, with no error.
+- Compare thread CPU time (`time.thread_time`) with wall time: where they agree the pass is bound by encoding,
+  and fewer ops, not faster kernels, is what pays.

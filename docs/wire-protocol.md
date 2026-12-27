@@ -527,7 +527,7 @@ and the `auto` spelling of the two vision options, only to an engine whose probe
 
 A model without a KV cache has no budget to fit: its `limits.kv_budget_bytes` is what the limit
 leaves, as before. An embedding or rerank engine with `--sizing auto` holds its forward passes to it: after
-measuring a pass (`ready.memory.pass_bytes`) it lowers the tokens one pass may hold from 16384 to what
+measuring a pass (`ready.memory.pass_bytes`, `0` when the memory below its ceiling stopped the measurement short) it lowers the tokens one pass may hold from 16384 to what
 `kv_budget_bytes` holds at the measured bytes per token, and answers a larger request in several passes.
 
 The GGUF kinds (chat and embedding on llama.cpp) report `ready.memory` as well:
@@ -691,8 +691,9 @@ the sections above is the `chat` kind and stays valid; this section adds the oth
 | `vision` | VLM | as `chat` (tools, structured output, completions included); `generate` messages may contain image parts | as `chat` |
 | `embedding` | embedding model | `embed` | `embeddings` |
 | `rerank` | cross-encoder style reranker | `rerank` | `scores` |
-| `asr` | speech to text | `transcribe` | `transcript` |
+| `asr` | speech to text | `transcribe`; live: `transcribe_open`, `transcribe_append`, `transcribe_commit`, `transcribe_close` | `transcript`; live: `transcript_ready`, `transcript_delta`, `transcript_turn`, `transcript_end` |
 | `tts` | text to speech | `speak` | `audio_start`, `audio_chunk`, `audio_end` |
+| `separation` | speech separation (one stream per speaker) | `separate` | `separated` |
 | `image` | text to image | `generate_image` | `image_progress`, `images` |
 
 ### Kind and capabilities (in `ready`)
@@ -714,7 +715,7 @@ the sections above is the `chat` kind and stays valid; this section adds the oth
 }
 ```
 
-For non-chat kinds `max_model_len` is the longest single input in tokens (`0` for asr/tts),
+For non-chat kinds `max_model_len` is the longest single input in tokens (`0` for asr/tts/separation),
 `kv_bytes_per_token` is `0`, and `vocab_size` is the tokenizer size or `0`. `ready.limits` keeps
 its meaning (`memory_limit_bytes`, `hard_limit_bytes`, `swap_limit_bytes`); `kv_budget_bytes` is the
 scratch budget left after the weights, `max_lanes` is `1`, and `max_num_seqs` is
@@ -731,12 +732,13 @@ objects is present, matching the kind:
 | `vision` (kind `vision`) | `max_images` (per request), `max_image_pixels` (width x height of one source image), `max_image_bytes`, `formats` (e.g. `["png","jpeg","webp","gif","bmp"]`), `processor_max_pixels` (pixels one image is downscaled to before encoding) |
 | `embedding` | `dimensions` (native vector size), `min_dimensions` (smallest accepted `dimensions`), `max_batch`, `max_input_tokens`, `normalized` (vectors are unit length), `instruction` (the model takes an instruction prefix); optional: `matryoshka_dimensions` (int[]: when present, `dimensions` must be one of these, else any value in `min_dimensions..dimensions`), `inputs` (string[] of `"text"`, `"image"`, `"audio"`, `"video"`; absent reads as `["text"]`), `image` (present when `inputs` has `"image"`: `max_images` per item, `max_image_pixels`, `max_image_bytes`, `formats`, same meaning as under `vision`), `audio` (present when `inputs` has `"audio"`: `max_audio_seconds`, `max_audio_bytes`, `formats`, same meaning as under `asr`), `video` (present when `inputs` has `"video"`: `max_video_bytes`, `max_frames` (frames the model looks at in one clip), `formats`: `mp4`, `webm`, `avi`). An engine lists a modality only when it can decode it, so `inputs` follows the installed optional stacks |
 | `rerank` | `max_documents`, `max_input_tokens` (query + document + template per pair) |
-| `asr` | `sample_rate` (what the model consumes), `max_audio_seconds`, `max_audio_bytes`, `formats` (container formats the engine can decode, e.g. `["wav","flac","mp3","ogg"]`), `languages` (ISO 639-1 codes, empty = not restricted), `language_detection` (bool), `timestamps` (bool: segment timestamps), `word_timestamps` (bool), `tasks` (`["transcribe"]` or `["transcribe","translate"]`), `prompt` (bool: accepts an initial prompt) |
+| `asr` | `sample_rate` (what the model consumes), `max_audio_seconds`, `max_audio_bytes`, `formats` (container formats the engine can decode, e.g. `["wav","flac","mp3","ogg"]`), `languages` (ISO 639-1 codes, empty = not restricted), `language_detection` (bool), `timestamps` (bool: segment timestamps), `word_timestamps` (bool), `tasks` (`["transcribe"]` or `["transcribe","translate"]`), `prompt` (bool: accepts an initial prompt), `live` (object, present when the engine serves live transcription, see "Live transcription": `incremental`, `sample_rate`, `delays_ms`, `default_delay_ms`, `max_sessions`, `max_pending_seconds`; `capabilities.operations` then also lists `transcribe_open`, `transcribe_append`, `transcribe_commit`, `transcribe_close`) |
+| `separation` | `sample_rate` (what the model consumes and writes), `speakers` (number of output streams), `max_audio_seconds`, `max_audio_bytes`, `formats` (input containers the engine can decode, as for `asr`), `output_format` (`"wav"`: mono PCM16 at `sample_rate`), `window_seconds` (longest audio one model pass takes; longer audio is processed in overlapping windows of this length and stitched, so it only matters for speed and memory), `overlap_gate` (object describing the overlap verdict, see `separate`: `basis`, `frame_seconds`, `active_db`, `max_correlation`, `min_run_seconds`) |
 | `tts` | `sample_rate`, `voices` (names), `voices_by_language` (object: language code to the voices of that language; may be empty when voices are not tied to a language), `default_voice`, `languages`, `max_input_chars`, `streaming` (bool), `formats` (`["wav","pcm16"]`), `speed_range` (`[min, max]`; `[1,1]` = no speed control), `instructions` (bool: accepts `instruct`), `voice_cloning` (`null`, or `{"min_seconds":N,"max_seconds":N,"max_bytes":N,"formats":[...],"reference_text":"optional"|"required"|"ignored","reference_required":bool}`) |
 | `image` | `max_images` (per request, `n`), `min_side`, `max_side`, `side_multiple`, `max_pixels`, `default_width`, `default_height`, `default_steps`, `max_steps`, `guidance` (bool: `guidance` field honoured), `negative_prompt` (bool), `formats` (`["png"]`) |
 
 The kind comes from the model folder (`config.json`, files present) or the explicit flag
-`--kind auto|chat|vision|embedding|rerank|asr|tts|image` (default `auto`; an explicit value wins).
+`--kind auto|chat|vision|embedding|rerank|asr|tts|image|separation` (default `auto`; an explicit value wins).
 
 ### Limits the gateway enforces before touching the engine
 
@@ -757,6 +759,8 @@ The engine checks the same limits again and answers with the error code shown.
 | `embedding.audio.max_audio_seconds` | duration of one audio of an embedding item (read from the header for wav/flac; otherwise the engine decides) | 413 | `audio_too_long` |
 | `asr.max_audio_bytes` | bytes of the audio file | 413 | `audio_too_large` |
 | `asr.max_audio_seconds` | duration (known from the header of wav/flac; otherwise the engine decides) | 400 | `audio_too_long` |
+| `separation.max_audio_bytes` | bytes of the audio file | 413 | `audio_too_large` |
+| `separation.max_audio_seconds` | duration (known from the header of wav/flac; otherwise the engine decides) | 400 | `audio_too_long` |
 | `tts.max_input_chars` | characters of `text` | 400 | `input_too_long` |
 
 ### Extra command line options
@@ -764,7 +768,7 @@ The engine checks the same limits again and answers with the error code shown.
 ```
     [--kind auto]                 see above
     [--media-dir DIR]             directory the gateway created (mode 0700) for binary payloads;
-                                  required for kinds vision, asr, tts and for a GGUF embedding model
+                                  required for kinds vision, asr, tts, separation and for a GGUF embedding model
                                   with a projector (exit code 2 without it)
     [--max-waiting N]             (existing) queue length for every kind
     [--max-batch 128]             embedding / rerank: items per request
@@ -826,6 +830,24 @@ The engine checks the same limits again and answers with the error code shown.
     [--no-qsa-prealloc-index]     vision, Qwen4: off = the indexer keys of each attention layer are
                                   copied whole at every step (mlx-vlm); on (default) = written into
                                   a buffer that grows by a quarter; outputs are identical
+    [--no-fast-path-decode]       vision, Qwen4 (needs the fast path): off = the single-token step and the
+                                  verify pass run mlx-vlm's own forward (router, gates, gate and up as
+                                  separate kernels); on (default) = they run on the merged weights and
+                                  fused MoE kernels of the prompt fast path, compared with mlx-vlm's
+                                  forward for 1 to 4 positions on the loaded weights at start (left
+                                  off, with a warning, above 2e-2; also left off for experts paged
+                                  from disk); rounding only
+    [--no-fast-path-hyper]        vision, Qwen4 (needs the fast path; independent of --fast-path-decode):
+                                  off = the hyper-connections of the single-token step and the verify
+                                  pass are mlx-vlm's eight small ops each; on (default) = two Metal
+                                  kernels each, every one of the connections compared with mlx-vlm's
+                                  ops on real text at start (all left off, with a warning naming the
+                                  connection, when one differs by more than 1e-2 or fewer than half of
+                                  its outputs are bit-equal); rounding only
+    [--decode-eval-stride auto]   vision, Qwen4: layers between hand-offs of queued work to the GPU in
+                                  a decode or verify pass (mlx-vlm: 1). auto (default) is 1 until a
+                                  measurement on the real model picks a better value; any number >= 1
+                                  gives the same answers
     [--no-mtp-head-prefill]       vision, MTP head: off = the head starts every answer with an empty
                                   cache; on (default) = it first reads the last 256 prompt tokens
                                   (hidden states kept from the prompt's own forward pass, only the
@@ -836,13 +858,36 @@ The engine checks the same limits again and answers with the error code shown.
                                   it forgets an estimate it no longer measures, so one slow pass
                                   cannot hold the draft depth at one guess until the engine restarts;
                                   only the guesses change, never the answer
+    [--mtp-depth-cost per_width]  vision, MTP head: per_width (default) = the draft policy prices a pass
+                                  by the width measured for it (1..4 guesses), drops samples taken
+                                  under foreign load and keeps the price of a plain step fresh from
+                                  the passes; legacy = one price for the first guess and one average
+                                  for each further guess; only the guesses change, never the answer
+    [--no-mtp-warmup]             vision, MTP head: off = the first pass of each width compiles its
+                                  kernel in a request; on (default) = a verify pass of every width
+                                  and the head run once on a dummy prompt when the engine is ready,
+                                  with their own cache and no trace in counters or the policy
+    [--no-ngram-host-ids]         vision, Qwen4 with an MTP head: off = the n-gram rows of a decode
+                                  step are computed by mlx-vlm and read back from the GPU inside the
+                                  first PLE layer; on (default) = they are computed on the host from
+                                  the token history, compared with mlx-vlm's on the first 256 calls
+                                  (every call with SILICA_NGRAM_HOST_IDS_CHECK=1) and dropped with a
+                                  warning at the first difference; rounding and answers unchanged
     [--mtp-draft-vocab full]      vision, MTP head, temperature 0: full (default) = every guess
                                   multiplies the whole output matrix; short = only its first 65536
                                   token ids, the ids seen in the last 2048 context tokens and the
                                   stop tokens (the model still checks over the whole vocabulary:
                                   the answer is unchanged, the acceptance of guesses may drop)
-    [--max-audio-seconds 3600]    asr: duration of one request
-    [--max-audio-bytes 104857600] asr: file size
+    [--max-audio-seconds 3600]    asr, separation: duration of one request
+    [--live-max-sessions N]       asr: live transcription sessions open at once (default 8 for a
+                                  streaming model, 4 for the others)
+    [--live-max-pending-seconds S] asr: audio of a live session the engine has not taken into the
+                                  model yet before `live_backlog_exceeded` (default 60)
+    [--max-audio-bytes 104857600] asr, separation: file size
+    [--separation-window-bytes 1073741824]
+                                  separation: working memory of one model pass; sets the window
+                                  (about 14 s of audio per GiB); longer audio is separated in
+                                  overlapping windows
     [--max-tts-chars 4096]        tts: characters per request
 ```
 
@@ -851,16 +896,16 @@ The engine checks the same limits again and answers with the error code shown.
 Images and audio never travel inside a JSON frame. The gateway creates a directory with mode
 `0700` and passes it as `--media-dir`.
 
-- **Input** (images, audio to transcribe): the gateway writes the bytes to a regular file in
+- **Input** (images, audio to transcribe or to separate): the gateway writes the bytes to a regular file in
   that directory (mode `0600`) and puts its absolute path in the request. The gateway owns the file
   and deletes it after the terminal event of the request. The engine refuses (`invalid_request`)
   any path that is not absolute or whose parent directory, **after resolving symlinks, is not
   exactly the media directory**; it opens the file with `O_NOFOLLOW` (a symlink as the last
   component fails), requires a regular, non-empty file, and never modifies or deletes it. The
   gateway is trusted; this only keeps a gateway bug from turning into an arbitrary file read.
-- **Output** (speech): the engine creates files in the same directory with names it chooses, mode
+- **Output** (speech, separated speakers): the engine creates files in the same directory with names it chooses, mode
   `0600`, and reports the paths. The gateway deletes a file after it has read it, **including
-  a half-written one**: once a path has been announced (`audio_start`, or the final `audio_end`),
+  a half-written one**: once a path has been announced (`audio_start`, or the final `audio_end`, or the `separated` frame),
   the engine never truncates, rewrites or deletes that file, whether the request ends in
   `audio_end`, `cancelled` or `error`. A file the engine created but never announced (a failure
   before `audio_start`, or while writing a non-streamed result) is removed by the engine. On
@@ -1087,10 +1132,214 @@ length), `invalid_media` (undecodable or zero-length audio). Reply:
 
 `language` is `null` when the model does not report it; `segments` is `[]` unless requested;
 `words` is `null` unless `word_timestamps` was true. A word's `text` carries no leading space.
-The transcript is not streamed. All ASR backends (MLX Parakeet and Whisper, whisper.cpp,
+The transcript is not streamed (see "Live transcription" for audio that is still arriving). All ASR backends (MLX Parakeet and Whisper, whisper.cpp,
 CTranslate2) answer with this one frame; options a backend cannot honour are rejected with
 `unsupported_feature` before any work starts, never silently ignored. Cancellation point: between
 30 s windows (whisper-class) or 60 s chunks (Parakeet).
+
+### Live transcription (`transcribe_open`, `transcribe_append`, `transcribe_commit`, `transcribe_close`)
+
+`transcribe` reads a finished file. A **live session** reads audio that is still being spoken: the
+gateway opens a session, appends audio as it arrives, and gets text back while the speaker is
+still talking. An `asr` engine announces the operation with `capabilities.asr.live` and the four
+op names in `capabilities.operations` (see the table above); any other kind answers the ops with
+`unsupported_modality`. The session `id` is the request id: it must differ from every other open
+request and session of the engine, and all later frames of the session carry it.
+
+```json
+"asr": { "...": "...", "live": {
+  "incremental": true, "sample_rate": 16000, "delays_ms": [80, 320, 560, 1120],
+  "default_delay_ms": 1120, "max_sessions": 8, "max_pending_seconds": 60.0 } }
+```
+
+| `asr.live` field | meaning |
+|---|---|
+| `incremental` | `true`: the model takes audio as it comes (Nemotron streaming checkpoints) and its text is final as soon as it is sent. `false`: the engine re-reads the growing turn with the model's batch decoder every half second or more and sends the text two passes later still agree on (Parakeet, Whisper in every backend, a Nemotron checkpoint of the buffered layout). The wire is the same; only the delay, the cost and `revised` (below) differ |
+| `sample_rate` | the only accepted `transcribe_open.sample_rate`; today 16000 for every model. Audio is mono PCM16 little-endian at that rate; the gateway resamples |
+| `delays_ms` | the values `transcribe_open.delay_ms` may take, empty when the delay is not selectable (`incremental:false`). A streaming checkpoint offers one delay per right context it was trained with: `(right_context + 1) x 80 ms` |
+| `default_delay_ms` | the delay used when `delay_ms` is absent, and, when `delays_ms` is empty, the nominal delay (re-transcription: the text trails the audio by about 1.5 s and the first words come 2 to 5 s in) |
+| `max_sessions` | sessions open at once (`--live-max-sessions`); derived from the model: 8 for a streaming model, 4 otherwise |
+| `max_pending_seconds` | audio a session may hold that the engine has not taken into the model yet (`--live-max-pending-seconds`, default 60: twice the 30 s a client may replay in one burst). More is `live_backlog_exceeded` |
+
+**Ops** (gateway to engine). `transcribe_open` is queued and admitted like any request; the other
+three are handled as soon as the engine reads them, in order, and are never refused for memory.
+
+```json
+{"op":"transcribe_open","id":"s1","sample_rate":16000,"language":"en","delay_ms":1120}
+{"op":"transcribe_append","id":"s1","seq":0,"audio":"<base64 PCM16le>"}
+{"op":"transcribe_commit","id":"s1","turn":0}
+{"op":"transcribe_close","id":"s1"}
+```
+
+| op | field | type | notes |
+|---|---|---|---|
+| `transcribe_open` | `sample_rate` | int, required | must equal `asr.live.sample_rate`, else `unsupported_sample_rate` (400), whose message names the supported rate |
+| | `language` | string or null | optional ISO 639-1 code or BCP-47 tag (the region is ignored); absent, `null` and `"auto"` ask for detection where the model has it (`capabilities.asr.language_detection`; Parakeet detects always and uses the hint only for validation). A language outside `capabilities.asr.languages`: `unsupported_language` |
+| | `delay_ms` | int or null | latency preference: one of `delays_ms`, else `unsupported_feature` (when `delays_ms` is empty any value is refused: the model has no delay to choose); absent: `default_delay_ms`. A longer delay is more accurate on real speech and cheaper, the first words come later (Nemotron 3.5 0.6B, measured: 320 ms costs 0.12 to 0.14 of the engine per second of audio and the first word comes about 0.5 s after the speaker starts, 560 ms 0.08 and 0.6 s, 1120 ms 0.05 and 1.2 s; the text of 320 ms differs from the 1120 ms text by a word error rate of 0.49 on LibriSpeech clips, that of 560 ms by 0.37) |
+| `transcribe_append` | `seq` | uint | 0 for the first append of the session, then +1 for each. A gap or a repeat is a protocol error |
+| | `audio` | string | base64 (RFC 4648, with padding) of mono PCM16 little-endian samples; a whole number of samples (an even number of bytes); may be empty (the `seq` is still used). The frame limit (64 MiB) is the only limit on its size; 20 ms to 1 s per frame is usual |
+| `transcribe_commit` | `turn` | uint | 0 for the first commit, then +1 for each. Ends the current turn: all audio appended after the previous commit (or the open) and before this one belongs to it. A commit with no audio makes an empty turn |
+| `transcribe_close` | | | no more input. Every committed turn is finished first, then the session ends with `transcript_end`. Audio appended after the last commit belongs to no turn: it is dropped and its length reported in `uncommitted_audio_seconds`, so a client commits before it closes |
+
+`{"op":"cancel","id":"s1"}` ends the session at once (below).
+
+**Events** (engine to gateway):
+
+```json
+{"ev":"transcript_ready","id":"s1","sample_rate":16000,"delay_ms":1120,"incremental":true,"max_pending_seconds":60.0}
+{"ev":"transcript_delta","id":"s1","turn":0,"text":"The committee"}
+{"ev":"transcript_delta","id":"s1","turn":0,"text":" postponed the budget"}
+{"ev":"transcript_turn","id":"s1","turn":0,"text":"The committee postponed the budget meeting.","language":"en","duration_s":5.69,"usage":{"audio_seconds":5.69},"revised":false}
+{"ev":"transcript_end","id":"s1","turns":1,"usage":{"audio_seconds":5.69},"timing":{"queue_ms":0.1,"compute_ms":412.7},"uncommitted_audio_seconds":0.0}
+```
+
+| event | field | notes |
+|---|---|---|
+| `transcript_ready` | `sample_rate`, `delay_ms`, `incremental`, `max_pending_seconds` | sent once, after the open was admitted and the model session exists; `delay_ms` is the delay in force (the requested one, else `default_delay_ms`). The gateway may append before it arrives |
+| `transcript_delta` | `turn`, `text` | text added to the turn: append-only and never revised. The deltas of a turn, concatenated verbatim in arrival order (a delta usually starts with a space; do not trim or insert separators), are the text of the turn so far. Empty deltas are not sent. A delta carries no timing |
+| `transcript_turn` | `turn`, `text`, `language`, `duration_s`, `usage.audio_seconds`, `revised` | exactly one per `transcribe_commit`, in commit order, also for an empty or silent turn (`text:""`, `duration_s:0.0` when nothing was appended). `text` is the full final text of the turn and is **authoritative**: a client replaces what it accumulated from the deltas with it. `revised:false` (always, for `incremental:true`): `text` equals the concatenated deltas exactly (the engine sends a last delta first when the final text extends them). `revised:true` (re-transcription only, rare): the last pass contradicted text already sent, `text` does not begin with it, and the client must replace it. `language` is the language given at open, else the one the model reports for the turn (ISO 639-1; a streaming Nemotron reports it in `auto` mode, Whisper detects it), else `null`. `duration_s` is the audio of the turn, `usage.audio_seconds` the same for billing |
+| `transcript_end` | `turns`, `usage.audio_seconds`, `timing`, `uncommitted_audio_seconds` | terminal event of a session that was closed. `turns` is the number of `transcript_turn` events, `usage.audio_seconds` the sum of their audio, `timing.queue_ms` how long the open waited, `timing.compute_ms` the engine-thread time spent on the session |
+
+A session ends with exactly one terminal frame: `transcript_end`, `error` or `cancelled`. The
+frames of one session arrive in this order: `transcript_ready`; then, per turn, its `transcript_delta`
+events and its `transcript_turn`, turns in commit order (a turn's deltas come after every event of
+the previous turn and before its own `transcript_turn`); then the terminal frame. Frames of different
+sessions interleave freely.
+
+**Ordering rules and errors.** A violation, or any other error, ends the session: the engine
+releases it and sends one `error` frame (terminal, after every event that preceded it). Frames
+the client sent before it saw the error are ignored while the session is still being ended; after
+that the id is unknown and each late frame is answered with `unknown_session`, which the gateway
+should ignore for an id whose terminal frame it has already seen.
+
+| code | status | when |
+|---|---|---|
+| `unsupported_sample_rate` | 400 | `transcribe_open.sample_rate` is not `asr.live.sample_rate` |
+| `unsupported_feature` | 400 | `delay_ms` not in `delays_ms`; the engine was started without live support |
+| `unsupported_language` | 400 | language outside `capabilities.asr.languages` |
+| `invalid_request` | 400 | the id is already open; `audio` is not base64 or not whole PCM16 samples; a frame whose fields are missing or of the wrong type, or with a negative `seq` or `turn` (rejected by the frame decoder before the session sees it, see below) |
+| `overloaded` | 503 | `max_sessions` are open, or the engine is at its memory ceiling (retry shortly) |
+| `live_protocol_error` | 400 | `seq` is not the next number (gap or repeat), `turn` is not the next number, or an op arrives after `transcribe_close` |
+| `live_backlog_exceeded` | 429 | `max_pending_seconds` of audio wait to be taken into the model. The engine never drops audio silently and never runs out of memory for it: the session fails |
+| `unknown_session` | 404 | `append`, `commit` or `close` for an id that is not open (never opened, already ended, or cancelled) |
+| `internal` | 500 | the model failed; only that session ends |
+
+A frame the decoder rejects is answered with `invalid_request` carrying its `id` and is not applied; it does not end the session by itself, but the `seq` or `turn` it carried is never seen, so the next append or commit of that session fails with `live_protocol_error`.
+
+**Cancellation.** `cancel` for a session that is queued or running answers `cancelled` (terminal;
+no `transcript_end`); turns not yet answered are dropped and nothing is sent afterwards. A
+running session stops at its next slice boundary (below), at most about 50 ms of engine time later;
+a re-transcription pass in progress is interrupted at the backend's own checkpoint.
+
+**Scheduling.** The engine thread alternates, per turn of its loop, between *one queued request*
+and *one slice of one session*, and the sessions take their slices in round robin:
+
+- a slice is the work one session may do before another session or a queued request gets the thread:
+  it ends after about 50 ms of engine time, or when the session has nothing left to do. A streaming
+  model's step is a few milliseconds and a re-transcription pass tens, so a slice is one to a
+  handful of them;
+- a queued batch `transcribe` therefore waits for at most one slice (plus the requests ahead of it in
+  the queue), and a session waits for at most one batch request between two of its slices: neither
+  can starve the other. A batch request that has started runs to its end (Parakeet reads 60 s of
+  audio in 0.43 s, so a 10-minute file holds the sessions for about 4 s; Whisper is slower): keep
+  long batch transcription off an engine whose live latency matters;
+- `transcribe_append`, `transcribe_commit`, `transcribe_close` and `cancel` wake the engine thread
+  at once; a session that waits for audio costs no CPU, and the thread sleeps while no session has
+  work;
+- turns are processed strictly in commit order; audio after a commit is held until the turn before
+  it is finished (a client may burst up to 30 s of replay audio and keep sending: the engine keeps
+  up to `max_pending_seconds` in front of the model, whose own input queue holds 30 s);
+- re-transcription spaces the passes of a session by the measured time of the last pass divided by
+  half of the engine's time shared among the open sessions (never closer than 0.5 s of audio), and
+  reads at most the window a pass can cover in 0.25 s (10 to 30 s of audio; the head of a longer
+  turn is dropped after its words were sent). Streaming and re-transcribing sessions are scheduled
+  alike.
+
+The memory of a session (pending audio, model state) is part of `scratch_bytes` in the probe:
+`max_sessions x (max_pending_seconds x sample_rate x 2 B + 16 MiB)` for a streaming model; for
+re-transcription the 16 MiB is replaced by two 30 s float32 windows. `stats.modality`
+counts every `transcript_turn` in `items_total` and its audio in `audio_in_seconds_total`.
+
+### `separate`
+
+Splits a recording in which several people talk at once into one stream per speaker (kind
+`separation`; the validated model is SepFormer `whamr16k`: 2 speakers, 16 kHz). The reply carries
+the files **and** an answer to "did two voices really speak at the same time?", because this kind
+of model leaves speech that is not overlapped as it is: on a recording where the speakers take
+turns, both output streams hold both voices. Read `overlap.detected` before using the streams as
+"speaker 1" and "speaker 2".
+
+```json
+{"op":"separate","id":"p1","path":"/run/silica/media/77c1.wav","speakers":2}
+```
+
+| field | type | notes |
+|---|---|---|
+| `path` | string | file in the media directory; any container in `capabilities.separation.formats` (else `unsupported_media`, 415); the engine downmixes to mono and resamples to `capabilities.separation.sample_rate` itself |
+| `speakers` | int | optional; the number of speakers the caller expects. It must equal `capabilities.separation.speakers`, else `unsupported_feature` (400). Omitted: the model's number |
+
+Errors: `audio_too_large` (413, bytes), `audio_too_long` (400, seconds, from the decoded length),
+`invalid_media` (undecodable or zero-length audio), `unsupported_media`, `unsupported_feature`.
+Reply, one terminal frame:
+
+```json
+{"ev":"separated","id":"p1",
+ "sources":[
+   {"speaker":0,"path":"/run/silica/media/5e0c1f.wav","samples":90986,"bytes":182016,"rms":0.0975,"active_seconds":5.5},
+   {"speaker":1,"path":"/run/silica/media/b21d93.wav","samples":90986,"bytes":182016,"rms":0.0981,"active_seconds":5.5}],
+ "sample_rate":16000,"format":"wav","duration_s":5.687,"gain":0.0872,
+ "overlap":{"detected":true,"basis":"stream_correlation","segments":[{"start":0.0,"end":5.5}],
+            "overlap_seconds":5.5,"both_active_seconds":5.5,"median_correlation":0.011},
+ "usage":{"audio_seconds":5.687},
+ "timing":{"queue_ms":1.0,"compute_ms":280.1}}
+```
+
+| field | type | notes |
+|---|---|---|
+| `sources` | array | one entry per speaker, `speaker` = `0..speakers-1`; the order is the model's, not a person's identity (it is consistent over the whole file: windows of a long recording are matched to each other) |
+| `sources[].path` | string | WAV file in the media directory: mono, PCM16 little-endian, `sample_rate` Hz, exactly `duration_s` long; the gateway owns it from this frame on and deletes it after reading |
+| `sources[].samples`, `.bytes` | int | samples in the file; file size in bytes |
+| `sources[].rms` | float | RMS of the written stream, linear, full scale = 1.0 (as in the file, after `gain`) |
+| `sources[].active_seconds` | float | seconds in which this stream carries speech: frames whose RMS is within `overlap_gate.active_db` of the louder stream's RMS over the whole file |
+| `sample_rate` | int | Hz of the files, equals `capabilities.separation.sample_rate` |
+| `format` | string | `"wav"` |
+| `duration_s` | float | length of the decoded input and of each file |
+| `gain` | float | the one linear gain applied to all streams. The model's output level is arbitrary (its training loss ignores scale; raw outputs are about 8 times louder than the input), so the engine scales both streams together until their sum is as loud (RMS) as the input, which keeps the speakers' levels relative to each other, and lowers it further if a peak would clip PCM16 (ceiling 0.99). No per-stream peak normalisation is applied |
+| `overlap` | object | the overlap gate, below |
+| `usage.audio_seconds` | float | seconds of audio processed (= `duration_s`), for billing |
+| `timing` | object | `queue_ms`, `compute_ms`, as for the other ops |
+
+**The overlap gate** (`overlap`). The engine measures the normalised correlation of the two
+streams over 0.5 s frames (hop 0.25 s), counting only frames in which both streams are active; it
+takes the median over the neighbouring frames (1 s either side); a stretch of at least
+`min_run_seconds` (2.5 s) below `max_correlation` (0.15) is a segment of overlap. Two different
+voices spoken together come out nearly uncorrelated; the same voice in both streams (speakers
+taking turns, or one speaker alone) does not.
+
+| field | type | notes |
+|---|---|---|
+| `detected` | bool or null | the verdict: `true` when at least one segment was found. `null` when there is nothing to judge (audio shorter than one 0.5 s frame, or silence). The gateway should treat `false` as "the streams are not two separate speakers" and `null` as "unknown" |
+| `basis` | string | the measured quantity: `"stream_correlation"` |
+| `segments` | array | `{start,end}` in seconds, the stretches of overlap, ascending and not overlapping; `[]` when none |
+| `overlap_seconds` | float | total length of `segments` |
+| `both_active_seconds` | float | seconds in which both streams were active (the denominator for judging how much of the speech was overlapped) |
+| `median_correlation` | float or null | median of the absolute correlation over all frames in which both streams were active (`null` when there were none): the raw statistic, for callers that want their own threshold |
+
+Calibration and limits of the verdict (measured on 36 clips of the benchmark set; thresholds are
+named constants in `modalities/separation_gate.py`): the longest run below the threshold was 3.75 s
+or more on each of 24 fully overlapped mixtures, 3.25 to 3.5 s on 4 partly overlapped ones, at most
+2.0 s on 4 sequential (no overlap) controls and at most 1.0 s on 4 single voices; the median
+correlation was 0.01 to 0.09 on the fully overlapped, 0.28 to 0.51 on the sequential and 0.06 to 0.45 on
+the single voices. The set is small (read and synthetic speech, not conversational calls), so
+treat the verdict as a strong hint, not proof: an overlap shorter than `min_run_seconds` (a
+backchannel) is not reported, and on very long recordings of pure turn-taking an isolated run of
+2.5 s or more may be reported by mistake. The raw numbers are always returned beside it.
+
+Long audio is processed in overlapping windows of `window_seconds` (2 s overlap, speaker order
+matched between windows by correlation, cross-faded); the result has the length of the input. The
+reply is not streamed. Cancellation point: between windows; files are written after the last
+window, so a cancelled request leaves nothing behind (a file written before a cancel that arrives
+while writing is deleted by the engine).
 
 ### `speak`
 
@@ -1192,6 +1441,8 @@ one checkpoint interval:
 | `rerank` | between forward batches | nothing |
 | `generate` (vision) | between decode steps; image encoding and prefill are not interrupted | nothing; `cancelled` carries the usage so far |
 | `transcribe` | between audio windows (60 s Parakeet chunks, 30 s whisper windows) | nothing |
+| `transcribe_open` (live session) | between slices of the session (about 50 ms of engine time) | nothing |
+| `separate` | between model windows (`separation.window_seconds`, about 14 s) and between the output files | nothing: the files are written after the last window; a file written before a cancel that arrives during writing is removed by the engine |
 | `speak` | between synthesised pieces (about one sentence) | streaming: the announced `.pcm` file with the pieces already written; non-streaming: nothing (the file is written only after synthesis) |
 | `generate_image` | between denoising steps | image files of finished images of the request |
 
@@ -1201,7 +1452,7 @@ announced, so on `cancelled` or `error` the file holds exactly the bytes that `a
 frames already declared final (plus, after an `error` in the middle of a piece, nothing more:
 a piece is written only whole). The gateway deletes it after the terminal frame. Cancelling a
 request that already finished or is unknown is ignored. Every new request gets exactly one terminal
-frame: its result (`embeddings`, `scores`, `transcript`, `audio_end`), `error` or `cancelled`.
+frame: its result (`embeddings`, `scores`, `transcript`, `audio_end`, `separated`), `error` or `cancelled`.
 `error` is terminal at any point, including after `audio_start`. `accepted` is only sent for
 `generate`.
 
@@ -1222,6 +1473,10 @@ New `error` codes (all also usable by `generate`):
 | `invalid_media` | 400 | file is corrupt, empty or cannot be decoded |
 | `unsupported_language` | 400 | language code the model cannot serve |
 | `unknown_voice` | 400 | voice not in the list |
+| `unsupported_sample_rate` | 400 | live input at a rate other than `asr.live.sample_rate` |
+| `live_protocol_error` | 400 | live session: sequence or turn number out of order, input after close |
+| `live_backlog_exceeded` | 429 | live session: too much audio waiting for the engine |
+| `unknown_session` | 404 | live input for a session that is not open |
 
 `invalid_request`, `overloaded` and `internal` apply as before. Memory pressure: while the
 process is at its memory ceiling (see `stats`), new requests are answered `overloaded` (503); a
@@ -1240,7 +1495,8 @@ since engine start; the gateway turns them into rates.
 ```
 
 `items_total` counts texts (embedding), query-document pairs (rerank), images (vision), audio
-files (asr) and requests (tts). `input_tokens_total` counts model input tokens (embedding, rerank,
+files (asr, separation) and requests (tts). `audio_out_seconds_total` counts the speech of tts and
+the seconds written by separation (`duration_s` times the number of speakers). `input_tokens_total` counts model input tokens (embedding, rerank,
 vision prompt); `compute_ms_total` is wall time spent in model code; `chars_total` is TTS input
 characters. The vision kind additionally keeps the chat counters (`prompt_tokens_total`,
 `generation_tokens_total`, `steps_total`).
@@ -1282,9 +1538,10 @@ a normal answer with `supported:false`.
 |---|---|
 | `embedding`, `rerank` | `16384 x (4 x hidden + 2 x intermediate) x 2 B + 256 MiB`: one packed batch of 16384 tokens |
 | `vision` | `1.15 x ((max_images x tokens_per_image + 4096 + 8192) x kv_bytes_per_token + max_images x patches x vision_hidden x 16 x 2 B + 256 MiB)`; `tokens_per_image = processor_max_pixels / (patch x merge)^2 + 2`; the 8192 is the default generation cap |
-| `asr` | Parakeet, Nemotron: `max_audio_seconds x sample_rate x 4 B + min(max_audio_seconds, 120) x 16 MiB + 256 MiB` (decoded float32 audio, plus the encoder working set of one 120 s chunk, calibrated on Parakeet-TDT 0.6B). Whisper: the same audio term plus a fixed working set and 256 MiB: MLX Whisper 2.25 GiB, CTranslate2 1.5 GiB, whisper.cpp 1 GiB |
+| `asr` | plus, for live transcription, `max_sessions x (max_pending_seconds x sample_rate x 2 B + 16 MiB)` (streaming model) or `max_sessions x (max_pending_seconds x sample_rate x 2 B + 2 x 30 s x sample_rate x 4 B)` (re-transcription). Parakeet, Nemotron: `max_audio_seconds x sample_rate x 4 B + min(max_audio_seconds, 120) x 16 MiB + 256 MiB` (decoded float32 audio, plus the encoder working set of one 120 s chunk, calibrated on Parakeet-TDT 0.6B). Whisper: the same audio term plus a fixed working set and 256 MiB: MLX Whisper 2.25 GiB, CTranslate2 1.5 GiB, whisper.cpp 1 GiB |
 | `tts` | base (Kokoro 1.5 GiB, Qwen3-TTS 5.75 GiB, Chatterbox 5.25 GiB, KugelAudio 10 GiB: the measured peak above the weights, with 15 percent headroom) `+ max_input_chars x 0.016 s x sample_rate x 4 B` (generated audio of a maximal request) `+ max_reference_seconds x sample_rate x 4 B` for the families that clone |
 | `image` | `max_gen_pixels x 14336 B + 256 MiB` (measured on FLUX.1-schnell q4: 1 MP peaks 12 GiB above the weights) |
+| `separation` | `max_audio_seconds x sample_rate x ((2 x speakers + 2) x 4 B + 12 B) + 2 x (window x 2 x (ffn_dim + 12 x channels) / stride x itemsize + 128 MiB)`: the decoded input, the stitched estimates and the copies made while one stream becomes PCM16, plus one model pass over a window (working memory 64 MB per second of audio in float32, measured on SepFormer whamr16k) and the buffer cache the engine holds to the same size; `window` is the longest audio whose pass fits `--separation-window-bytes` (1 GiB by default, 14.3 s). Measured peak with 600 s of audio: 2.41 GB footprint against 2.49 GB of `scratch_bytes` |
 | `embedding` on MLX, WeMM-Omni | the `embedding` formula plus the larger of the vision pass (`32768 x 768 x 16 x 2 B`) and the audio pass (`8 x 1500 x 768 x 16 x 2 B`); the float16 twin of the trunk (up to 1 GiB, reported in `ready.model_bytes`, not in the probe) |
 | `embedding` on GGUF | `768 MiB + 4 x max_input_tokens x (kv_bytes_per_token) + 4 x state_bytes + max_input_tokens x hidden x 64 B`, plus, with a projector, `4 slots x image_max_tokens x merge^2 x 16 KiB` (WeMM with the defaults: 3.7 GiB; the measured peak with four concurrent maximum-size images is 3.4 GiB above the weights, 1.1 GiB idle) |
 | `chat` | `0`: chat memory is the KV budget the engine derives from `--kv-budget-bytes`, `--max-num-seqs` and `--max-model-len`, as before |
@@ -1305,7 +1562,7 @@ The base engine install does not pull the vision and audio stacks; they are opti
 |---|---|---|
 | (none) | `uv sync` | `chat`, `embedding`, `rerank` (mlx-lm) |
 | `vision` | `uv sync --extra vision` | `vision` (mlx-vlm, Pillow) |
-| `audio` | `uv sync --extra audio` | `asr` (Parakeet, Nemotron, MLX Whisper), `tts` (Kokoro incl. Japanese and Chinese text processing, Qwen3-TTS, Chatterbox, KugelAudio): mlx-audio |
+| `audio` | `uv sync --extra audio` | `separation` (decodes the upload; the network itself is plain MLX), `asr` (Parakeet, Nemotron, MLX Whisper), `tts` (Kokoro incl. Japanese and Chinese text processing, Qwen3-TTS, Chatterbox, KugelAudio): mlx-audio |
 | `whispercpp` | `uv sync --extra whispercpp` | `asr` with `ggml-*.bin` folders (pywhispercpp, Metal build) |
 | `ctranslate2` | `uv sync --extra ctranslate2` | `asr` with CTranslate2 folders (faster-whisper, CPU) |
 | `image` | `uv sync --extra image` | `image` (mflux; pulls in torch, about 2 GB) |
@@ -1336,6 +1593,7 @@ Validated models (all of them loaded under the engine's memory limits and exerci
 | `tts` | `Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit` | mlx / gpu | nine named voices, ten languages, `instruct` style field, no speed control (`speed_range` `[1,1]`), RTF about 0.25 |
 | `tts` | `chatterbox-multilingual-v3` | mlx / gpu | cloning only: every request carries `reference_audio` (`reference_required`), transcript ignored, 23 languages, no speed control, RTF about 0.55 |
 | `tts` | `kugelaudio-0-open` | mlx / gpu | 7B autoregressive plus diffusion, one built-in voice, 23 European languages including Serbian, no cloning or speed control; RTF about 8.8, so far slower than real time |
+| `separation` | `sepformer-whamr16k-mlx` | mlx / gpu | SpeechBrain SepFormer `whamr16k` (Apache-2.0) converted by `engine/tools/convert_sepformer.py`: 2 speakers, 16 kHz, 25.7 M parameters, float32 (103 MB); RTF 0.04 to 0.07 (5 to 100 s inputs), output matches the PyTorch model at 105 to 122 dB SI-SDR; recognises overlapped speech only (see the overlap gate) |
 | `image` | `flux1-schnell-q4` | mlx / gpu | mflux; `generate_image`, PNG output, 4 steps by default, no guidance or negative prompt; 512 x 512 in about 19 s, 1024 x 1024 in about 72 s, footprint 12 to 20 GiB |
 
 A `tts` folder that is none of Kokoro, Qwen3-TTS (CustomVoice or Base), Chatterbox multilingual or
@@ -1346,7 +1604,9 @@ layout need the Hugging Face tokenizer and preprocessor files next to the weight
 Cannot be served, and the probe says why: `nemotron-3.5-asr-streaming-0.6b-gguf` (a GGUF in the
 transcribe.cpp format; no Python runtime reads it; the same model is served from
 `nemotron-3.5-asr-streaming-0.6b-mlx`) and `Qwen3-*-GGUF` chat weights (MLX does not read GGUF).
-Detection never turns a text LLM into
+A folder whose `config.json` has `"model_type": "sepformer"` is `separation` (checked first, so a model card
+saying `text-to-speech` or `automatic-speech-recognition` cannot change it); its weights are one
+`model.safetensors` in the layout `engine/tools/convert_sepformer.py` writes. Detection never turns a text LLM into
 `vision`: a model is routed there only when its `model_type` ends in `_vl` (or is a known VLM type);
 anything else needs `--kind vision`. In particular a multimodal checkpoint whose `model_type` is
 not a `_vl` type (Qwen3.5/3.6 carry a `vision_config` but are text LLMs for this engine) stays

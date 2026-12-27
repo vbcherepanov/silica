@@ -46,9 +46,12 @@ silica version
 | `--thinking-budget auto\|off\|N` | `auto` | chat and vision models: default reasoning token budget. `auto` is half of what the request may generate, `off` no limit, N >= 0 a number of tokens (0 allows no reasoning); not passed while unset, and the engine then uses `auto` |
 | `--draft-seeded[=false]` | engine default (`false`) | text models: also draft requests with a seed and temperature above 0; not passed unless the flag is given |
 | `--fast-path[=false]` | engine default (`true`) | chat and vision models: fused fast path; not passed unless the flag is given (see "Vision, MTP and fast-path options") |
-| `--mtp-sampling MODE`, `--mtp-draft-vocab MODE` | engine default (`speculative`, `full`) | vision models with an MTP head; not passed while unset |
-| `--mtp-wide-verify[=false]`, `--qsa-prealloc-index[=false]`, `--mtp-head-prefill[=false]`, `--mtp-cost-recovery[=false]`, `--mtp-seeded[=false]` | engine default (`true`) | vision models (Qwen4 / MTP head); not passed unless the flag is given |
+| `--mtp-sampling MODE`, `--mtp-draft-vocab MODE`, `--mtp-depth-cost MODE` | engine default (`speculative`, `full`, `per_width`) | vision models with an MTP head; not passed while unset |
+| `--mtp-wide-verify[=false]`, `--qsa-prealloc-index[=false]`, `--mtp-head-prefill[=false]`, `--mtp-cost-recovery[=false]`, `--mtp-warmup[=false]`, `--ngram-host-ids[=false]`, `--mtp-seeded[=false]` | engine default (`true`) | vision models (Qwen4 / MTP head); not passed unless the flag is given |
 | `--vision-prefill-plain[=false]`, `--ngram-readahead[=false]` | engine default (`true`) | vision models (Qwen4); not passed unless the flag is given |
+| `--fast-path-decode[=false]` | engine default (`true`) | vision models (Qwen4), needs `--fast-path`: the decode step and the MTP verify pass on the merged weights of the fast path; not passed unless the flag is given |
+| `--fast-path-hyper[=false]` | engine default (`true`) | vision models (Qwen4), needs `--fast-path`, independent of `--fast-path-decode`: the hyper-connections of the decode step and the MTP verify pass as two Metal kernels, each of the 80 connections checked against mlx-vlm's ops on real text at engine start (all stay stock, with a warning that names the connection, if one differs); not passed unless the flag is given |
+| `--decode-eval-stride auto\|N` | `auto` (1) | vision models (Qwen4): layers between hand-offs of queued work to the GPU in a decode or verify pass; `auto` is 1, as in mlx-vlm, until a measurement picks a better value; passed only as a number |
 | `--ngram-resident-scales[=false]` | `auto` | vision models (Qwen4) whose probe reports `ngram_scales_bytes`; unset, the gateway decides and always passes an explicit value (see "N-gram scales") |
 | `--vision-prefill-tokens auto\|N`, `--vision-checkpoint-tokens auto\|N` | `auto` | vision models; `auto` leaves the value to the engine (2048, the prefill step lowered to what the working memory holds), a number is used as given; N ranges in "Vision, MTP and fast-path options"; passed only as a number (`--vision-checkpoint-tokens 0` is a value) |
 | `--vision-prefill-rows N` | engine default (`2`) | vision models; not passed while unset |
@@ -57,6 +60,14 @@ silica version
 | `--idle-ttl D` | `0` (never) | unload a model idle this long |
 | `--cache-dir DIR` | `~/.cache/silica` | prefix cache root, one sub-directory per model |
 | `--cache-disk SIZE\|auto` | `auto` | per-model disk tier limit; `0` disables the disk tier; `auto` (also the default) sizes it from free disk; unset, sized from the free space of the cache volume at every engine start (see "Prefix-cache disk budget") |
+| `--response-cache` | off | answer an exact repeat of a request from disk without loading the model (see "Response cache") |
+| `--response-cache-dir DIR` | `<state dir>/response-cache` | directory of the stored answers |
+| `--response-cache-max-bytes SIZE\|auto` | `auto` | size cap; `auto` is the prefix-cache disk budget formula (10% of the volume stays free) |
+| `--response-cache-ttl D` | `168h` | how long a stored answer is served |
+| `--response-cache-max-entry-bytes SIZE` | `64MiB` | largest single answer; `0` means only the cache cap applies |
+| `--response-cache-scope shared\|token` | `shared` | one cache for every token, or one per token |
+| `--response-cache-allow-sampled` | off | also cache text requests that are not deterministic |
+| `--response-cache-kinds LIST` | all | comma-separated kinds the cache stores (`chat,completions,embeddings,rerank,transcriptions,speech,images,separations`) |
 | `--engine-python PATH` | env `SILICA_ENGINE_PYTHON` | interpreter that has `silica_engine` installed; when none of flag, YAML `engine.python` and env is set, the runtime shipped next to the binary is used (see below) |
 | `--log-level` | `info` | |
 
@@ -122,6 +133,15 @@ routing:                     # optional; see "Routing rules"
     - name: short chat to the small model
       when: {requested_model: [auto], prompt_chars: {max: 4000}, has_tools: false}
       use: [qwen3-1.7b]
+response_cache:             # optional; off by default; see "Response cache"
+  enabled: false
+  # dir: ~/Library/Application Support/silica/response-cache
+  max_bytes: auto            # or a size such as 20GiB
+  ttl: 168h
+  max_entry_bytes: 64MiB
+  scope: shared              # or token
+  allow_sampled: false
+  kinds: {chat: true, completions: true, embeddings: true, rerank: true, transcriptions: true, speech: true, images: true, separations: true}
 swap:
   min_resident: 30s          # a model that still has traffic is not drained before this
   fallback_to_default: false # unknown model name → default model instead of 404
@@ -154,7 +174,7 @@ section (engine default when unset); their flags appear in `set` too.
 
 ### Vision, MTP and fast-path options
 
-Twelve more engine load options follow the same rules as above: a model's own value wins over the default, unset is
+Fourteen more engine load options follow the same rules as above: a model's own value wins over the default, unset is
 not passed (the engine default applies), booleans are rendered `--name` / `--no-name` (JSON booleans in the `load`
 frame), and they are set under `modalities.engine` (default of all vision models) and `models[]` (one model), except
 `fast_path`, which is `engine.defaults.fast_path` and `models[].fast_path`. A chat model gets only `fast_path` of them,
@@ -166,6 +186,9 @@ a vision model gets all of them, other kinds none; a model of unknown kind gets 
 |---|---|---|
 | `mtp_sampling` / `--mtp-sampling` | `speculative` (default), `match`: how a sampled answer treats the MTP head's guesses | `speculative` no (keeps the model's distribution); `match`: sampling stream |
 | `mtp_draft_vocab` / `--mtp-draft-vocab` | `full` (default), `short`: output matrix the head multiplies for a greedy guess | no (only the acceptance of guesses) |
+| `mtp_depth_cost` / `--mtp-depth-cost` | `per_width` (default), `legacy`: how the MTP draft policy prices a pass; `per_width` measures each width of 1 to 4 guesses, drops samples taken under foreign load and keeps the price of a plain step fresh | no (only the guesses) |
+| `mtp_warmup` / `--[no-]mtp-warmup` | bool, default `true`: when the engine is ready, a verify pass of every width and the MTP head run once on a dummy prompt, so the first pass of a width does not compile its kernel | no |
+| `ngram_host_ids` / `--[no-]ngram-host-ids` | bool, default `true`: Qwen4 with an MTP head computes the n-gram rows of a decode step on the host from the token history; compared with the model's ids on the first calls after load (all calls with `SILICA_NGRAM_HOST_IDS_CHECK=1`) and dropped with a warning at the first difference | no |
 | `mtp_wide_verify` / `--[no-]mtp-wide-verify` | bool, default `true`: check a guessed block at long context in one pass | rounding only |
 | `qsa_prealloc_index` / `--[no-]qsa-prealloc-index` | bool, default `true`: Qwen4 indexer keys in an in-place buffer | no |
 | `mtp_head_prefill` / `--[no-]mtp-head-prefill` | bool, default `true`: the head reads the end of the prompt first | no (only the guesses) |
@@ -177,6 +200,9 @@ a vision model gets all of them, other kinds none; a model of unknown kind gets 
 | `fast_path` / `--[no-]fast-path` | bool, default `true`: fused fast path of chat and vision models | rounding only |
 | `vision_prefill_tokens` / `--vision-prefill-tokens` | `auto` (default, also unset) or 64..32768: prompt tokens per prefill step. `auto` is 2048 lowered by the engine to what its working memory holds; a number, 2048 included, is used as given. `auto` in `models[]` overrides a number of `modalities.engine` | no |
 | `vision_checkpoint_tokens` / `--vision-checkpoint-tokens` | `auto` (default, also unset: 2048), `0` or 8..1048576; `0` is passed (only the checkpoint at the end of a prompt) | no |
+| `fast_path_decode` / `--[no-]fast-path-decode` | bool, default `true`, needs `fast_path`: Qwen4 decode step and MTP verify pass on the merged weights of the fast path (compared with mlx-vlm's forward at load, left off with a warning above 2e-2) | rounding only |
+| `fast_path_hyper` / `--[no-]fast-path-hyper` | bool, default `true`, needs `fast_path`: the hyper-connections of the Qwen4 decode step and MTP verify pass as Metal kernels (every connection compared with mlx-vlm's ops on real text at load; left off with a warning when one differs by more than 1e-2 or less than half of its outputs are bit-equal) | rounding only |
+| `decode_eval_stride` / `--decode-eval-stride` | `auto` (default, also unset) or an integer >= 1: layers between hand-offs of queued work to the GPU in a decode or verify pass. `auto` is 1 (mlx-vlm's own) until a measurement on the real model picks a better value; `auto` in `models[]` overrides a number of `modalities.engine` | no |
 | `vision_prefill_rows` / `--vision-prefill-rows` | integer >= 1 (`0` = unset), default `2`: prompts prefilled together | no |
 
 Sizes accept `KiB/MiB/GiB` and `KB/MB/GB`. Durations use Go syntax. Invalid config = exit 2 with
@@ -539,8 +565,12 @@ weights and building the half-precision body take more while it is not yet up, a
 holds. The engine reports the highest footprint it had before `ready` (`ready.memory.load_peak_bytes`), the
 calibration keeps the highest over the loads, and the hard limit of the next load is never below it with the
 footprint margin (3 % of the limit) above it. An embedding or rerank engine also measures a forward pass of an
-eighth of its token budget at load, scales it to the whole budget (16384 tokens) and reports it as
-`ready.memory.pass_bytes`; its requests are served one pass at a time however many are waiting, so this is the
+eighth of its token budget at load (in samples of growing width, the first of 16 tokens per row), scales it to the
+whole budget (16384 tokens) from the fixed part of the last sample plus the slope between the last two, and reports
+it as `ready.memory.pass_bytes`; when the memory left below its kernel ceiling does not hold the whole sample the
+engine stops short, reports `0` and only holds its passes to the memory (a cut-short measurement never raises what
+the model asks for). The calibration keeps a pass only with `pass_fit`: a `pass_bytes` written by 0.2.2 or 0.2.3,
+which charged the fixed part to every token, is ignored and replaced by the next load; its requests are served one pass at a time however many are waiting, so this is the
 working memory of the model whatever the concurrency, and the plan holds 1.25 x it. The engine holds its passes to
 the working memory the plan granted (`kv_budget_bytes`): on a first load planned from the probe alone, or under a
 memory cap, a pass takes as many tokens as that memory holds and the request is answered in more passes, where it
@@ -803,7 +833,7 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`.
 | `GET /v1/models` | every configured model and alias; extra field `silica: {state, loaded, kind, capabilities}` (`kind` is `unknown` until known, `capabilities` is `null` until the model was loaded once) |
 | `POST /v1/chat/completions` | streaming and non-streaming |
 | `POST /v1/completions` | `prompt`: string, `[string]`, `[int]`, `[[int]]` |
-| `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `/v1/audio/voices`, `POST /v1/images/generations` | other modalities, see [Modalities](#modalities) |
+| `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `/v1/audio/voices`, `POST /v1/audio/separations`, `POST /v1/images/generations` | other modalities, see [Modalities](#modalities) |
 | `POST /tokenize`, `POST /detokenize` | vLLM shapes: `{model, prompt}` or `{model, messages}` → `{count, max_model_len, tokens}`; `{model, tokens}` → `{prompt}` |
 | `GET /metrics` | Prometheus text; on the admin socket only (not mounted on TCP, 404) |
 
@@ -892,14 +922,14 @@ Client disconnect or deadline → `cancel` is sent to the engine for every seque
 
 ## Modalities
 
-Besides chat the gateway serves embeddings, reranking, image input, speech-to-text and text-to-speech.
+Besides chat the gateway serves embeddings, reranking, image input, speech-to-text, text-to-speech and speech separation.
 The engine contract is `wire-protocol.md` ("Modalities"). Every route below goes through the same
 token check, scopes, rate and parallel limits, lockout, body limit and write deadline as chat; a
 scope is checked against the model before anything is loaded or written.
 
 ### Model kinds
 
-Kinds: `chat`, `vision`, `embedding`, `rerank`, `asr`, `tts`, `image`. The kind comes from the engine's `ready`
+Kinds: `chat`, `vision`, `embedding`, `rerank`, `asr`, `tts`, `image`, `separation`. The kind comes from the engine's `ready`
 frame (absent means `chat`) and is remembered across unloads. It can also be fixed in the config
 (`models[].kind`, `auto` by default), which is passed to the engine as `--kind` and lets the gateway
 refuse a wrong request before loading. A model whose kind is not known yet (`unknown`) passes the
@@ -914,7 +944,7 @@ pre-check, is loaded, and the request is refused with the same 400 if the real k
   releases it and tries its next candidate, and only when none is left does the request fail.
 - Defaults are per kind. The chat/vision default is `default_model`, else the first usable chat or vision
   model (kind not yet known counts as a candidate; a model of a known other kind never does). The default
-  of each other kind (`embedding`, `rerank`, `asr`, `tts`, `image`) is `default_models.<kind>` in the
+  of each other kind (`embedding`, `rerank`, `asr`, `tts`, `image`, `separation`) is `default_models.<kind>` in the
   config (`default_models: {tts: kokoro}`), else the first usable model of that kind in registration order;
   `POST /admin/api/models/{id}/default` sets the default of that model's kind. An `unavailable` model is
   never a default. A request without `model` (or `auto`) on any route picks the default of the route's kind.
@@ -942,7 +972,7 @@ gateway, and is probed again at the next rescan. The `kind` in `ready` must equa
 a mismatch stops the engine and fails the load (`ErrKindMismatch`).
 
 Footprint: `weights x 1.05 + 512 MiB + process overhead + budget`; for chat and vision the budget is the
-KV budget, for embedding, rerank, asr and tts it is `scratch_bytes` from the probe (1 GiB when the probe
+KV budget, for embedding, rerank, asr, tts, image and separation it is `scratch_bytes` from the probe (1 GiB when the probe
 gives none; with `sizing: auto` see "Automatic sizing"). `GET /admin/api/limits` marks it with `kind` and `kv_budget_is_scratch: true`.
 
 ### Routes
@@ -1012,6 +1042,43 @@ without `asr.tasks` containing it, `prompt` without `asr.prompt`, word granulari
 `asr.word_timestamps`, segment granularity without `asr.timestamps`. Subtitles on a model without
 timestamps are refused the same way. The upload filename is never used. `json` returns
 `{text, usage:{type:"duration", seconds}}`.
+
+`POST /v1/audio/separations` (multipart; speech separation, kind `separation`; SepFormer `whamr16k`: 2 speakers,
+16 kHz): `file` (exactly one; the same containers, sniffed from the content, and the same errors as a
+transcription: 415 `unsupported_media`, 413 `audio_too_large`; a missing or empty file is 400), `model` (omitted
+or `auto` picks the allowed model of kind `separation`), `speakers` (optional whole number; it must equal
+`separation.speakers` of the model, else 400 `unsupported_feature` that names the supported number, before the
+engine is touched; omitted means the model's number) and `response_format` (`json` only; any other value is 400
+`unsupported_format`). Other form fields are ignored, as for transcriptions. The body limit is
+`server.body_limits.separations` (128 MiB); the audio length and size limits are the model's
+(`separation.max_audio_seconds`, `max_audio_bytes`, set with `modalities.engine.max_audio_*`), and the working
+memory of one model pass is `modalities.engine.separation_window_bytes` (0 passes nothing; the engine derives it).
+Response, 200 `application/json` with an exact `Content-Length`:
+
+```json
+{"id":"separation-1f3a...","object":"audio.separation","model":"sepformer","sample_rate":16000,"duration":5.687,"gain":0.0872,
+ "overlap":{"detected":true,"basis":"stream_correlation","segments":[{"start":0.0,"end":5.5}],
+            "overlap_seconds":5.5,"both_active_seconds":5.5,"median_correlation":0.011},
+ "sources":[{"speaker":0,"format":"wav","audio":"<base64 of a WAV file>","samples":90986,"rms":0.0975,"active_seconds":5.5},
+            {"speaker":1,"format":"wav","audio":"<base64 of a WAV file>","samples":90986,"rms":0.0981,"active_seconds":5.5}],
+ "usage":{"audio_seconds":5.687}}
+```
+
+Each `audio` is a complete mono PCM16 WAV file of `sample_rate` Hz and `duration` seconds. `overlap.detected` is
+`true` when two voices spoke at once, `false` when the speakers took turns or one spoke alone (the streams then
+both hold the same voices: do not treat them as "speaker 1" and "speaker 2"), and `null` when there was nothing to
+judge (audio shorter than 0.5 s, or silence; `median_correlation` is then `null` too). `segments` is `[]` when
+there are none. The order of the sources is the model's, consistent over the whole file. The JSON is written while the
+files are encoded, so the base64 of a long recording is never held in memory; the engine's output files are
+deleted after the response is built and on every error path (a stream outside the media directory, of another
+size than announced or in another number than `separation.speakers` is a 502 `engine_protocol_error`). The engine's
+own refusals pass through (`audio_too_long` 400, `invalid_media`, `unsupported_media`). Journal and metrics as for
+transcriptions: route `separation`, `items` 1, `audio_in_seconds` = `duration`, `audio_out_seconds` = `duration` times
+the speakers; the request counter and duration histogram carry `route="separation"`, `kind="separation"`.
+Response cache (kind `separations`, switch `response_cache.kinds.separations`): the key is the model fingerprint,
+the content hash of the audio and `speakers` as sent; the answer is stored as the two WAV files plus the response
+without audio, subject to `max_entry_bytes` (an answer above it is simply not stored), and a hit replays the stored
+body byte for byte, `id` included, with `X-Silica-Cache: hit`.
 
 `POST /v1/audio/speech`: JSON, or multipart when the sample is sent as a file. Fields: `model`, `input`,
 `voice` (default: the model's), `response_format` (`wav` default, `pcm`; others 400 `unsupported_format`),
@@ -1088,6 +1155,155 @@ or `auto` picks an `image` model on this route only.
 `user` messages. Allowed URLs: `data:` URLs; `http(s)` only when `modalities.remote_images.enabled`
 (off by default; a remote URL while off is 400 `remote_images_disabled`). `file:`, paths and every other
 scheme are 400 `invalid_image_url`.
+
+### Live transcription (`GET /v1/audio/transcriptions/realtime`)
+
+Speech to text while the speaker is still talking, over a WebSocket, on top of the live sessions of the engine
+(`docs/wire-protocol.md`, "Live transcription"). The protocol is the one of the Cicada macOS client; OpenAI-style
+clients that send `input_audio_buffer.append` work too. The response cache does not apply: a live socket has no
+repeatable request. Implementation: `internal/live` (session, gate, registry), `internal/api/live.go` (the thin
+handler and the admission checks).
+
+**Handshake.** A `GET` with `Upgrade: websocket` (HTTP/1.1, also over TLS). Everything that can fail does so
+**before** the `101`, as an ordinary HTTP error in the gateway's JSON error format: a plain `GET` without the
+upgrade headers is 426 `upgrade_required`; a browser page of a foreign origin 403 `origin_not_allowed`;
+the token checks of every route (401, 403 `model_not_allowed`, 429); a bad query 400; an unknown model 404; a model
+that is no `asr` model 400 `unsupported_modality`, an `asr` model without `asr.live` and the four live ops 400
+`model_not_live` (answered **before any lease or load** when the capabilities are known, from the probe at start or from an earlier load; a model whose capabilities are not known yet is loaded first and refused with the same error once they are); the model that cannot be leased the errors of every modality route (`insufficient_memory`,
+`queue_timeout`, ...); the session limits 429. The first lease (and so the model load) happens before the `101`.
+
+- **Auth.** `Authorization: Bearer <token>` like every route; a gateway with no keys and no tokens configured lets the request through, as on every route.
+  There is **no key in the query string** (a key in a URL ends up in logs and history); a browser, which cannot set
+  headers on a WebSocket, therefore cannot use a gateway that needs a token. The token's model scope applies as on
+  every route (also to the model the gateway picks).
+- **Origin.** The WebSocket library's Origin check stays on, and the gateway applies the same rule before it
+  touches a model. No `Origin` header (every non-browser client) passes; an `Origin` equal to the request's `Host`
+  (same origin) passes; any other must be a host listed in `server.allowed_hosts` (with any port). The `Host`
+  header itself is checked by the perimeter as for every route. A web page can therefore not open a socket to a
+  token-less loopback gateway.
+- **Query** (all optional): `model`, `language` (`auto`, a code or a BCP-47 tag whose region is ignored; checked
+  against the model's `asr.languages`, else 400 `unsupported_language`), `delay_ms` (one of the model's `delays_ms`;
+  400 `unsupported_feature` for any other value and for a model with no selectable delay). Without `model` the
+  gateway picks an `asr` model that advertises `asr.live`: a ready streaming model first, then a ready one that
+  re-transcribes, then the ones that still have to load in the same order, then models whose capabilities are not
+  known yet; the configured default model gets no preference (`models.Manager.Select` with
+  `Need.Live`). A named model must itself advertise live support.
+- The connection and every message are limited to what a session can hold: the read limit of the socket is
+  `max_pending_seconds x sample_rate x 2` as base64 plus 1 KiB (at least 64 KiB); a larger message closes the
+  socket with 1009 and the error `message_too_big`.
+
+**Client to server** (text frames are JSON, `type` selects the event; one typed struct per event):
+
+| message | fields | effect |
+|---|---|---|
+| `session.update` | `session.sample_rate`, `session.language` (`auto` or a code), `session.model`, `session.delay_ms` | Optional; honoured only before `session.created` is sent, i.e. before any other message and within 300 ms of the connect. A later one is ignored and counted. `sample_rate` other than the model's `asr.live.sample_rate` is the fatal `unsupported_sample_rate`; `model` that is not the connected model is the fatal `model_mismatch` (the model is chosen by the query: the lease and the choice happen before the `101`); `language` and `delay_ms` are checked like the query ones and override them. |
+| binary frame | raw PCM16 little-endian mono at the session rate, any length | Audio. An odd byte count is the fatal `invalid_audio`. |
+| `input_audio_buffer.append` | `audio`: base64 PCM16 | Same as a binary frame; bad base64 is `invalid_audio`. |
+| `input_audio_buffer.commit` | | Ends the turn: the gateway answers `input_audio_buffer.committed` at once and the turn's `completed` when the engine has its text. A commit with nothing forwarded is an empty turn. |
+| `input_audio_buffer.clear` | | **Not supported, ignored.** The engine protocol cannot take back audio it was given (there is no such op), and dropping only what the gateway still holds would make the result depend on timing. Counted in `silica:live_ignored_events_total{kind="input_audio_buffer.clear"}`; no error event. |
+| `session.finish` | | Extension. Completes every committed turn, sends their `completed` events, then closes with 1000. See "Closing". |
+| anything else | | Ignored, never answered with an error event, counted as `kind="unknown"`. (An unparseable text frame is the fatal `invalid_message`.) |
+
+**Server to client** (JSON text frames; the `error` event is the only one the Cicada client treats as the end of the
+stream, so it is sent for fatal conditions only):
+
+| event | fields |
+|---|---|
+| `session.created` | `session`: `id`, `model`, `sample_rate`, `language` (`auto` or the code), `delay_ms` (the delay in force: requested, else the model's default), `incremental`. Sent once, before every other event. |
+| `input_audio_buffer.committed` | `item_id` (`turn_<n>`, n counts the commits of the connection from 0). Sent when a commit is accepted. |
+| `conversation.item.input_audio_transcription.delta` | `item_id`, `content_index` (0), `delta`. Append-only text of a turn; the deltas of a turn, concatenated verbatim, are its text so far. A delta of a turn can arrive before its commit. |
+| `conversation.item.input_audio_transcription.completed` | `item_id`, `content_index` (0), `transcript` (the full final text of the turn, authoritative: it replaces what the client accumulated from the deltas, which differs only for an engine that re-transcribes and revised itself), `language` (code or `null`), `duration` (seconds of audio of the turn). Exactly one per commit, empty text and `duration` 0 for a turn without audio. |
+| `error` | `message` and `code` on top level and the same in `error: {message, code, type}` (`type`: `invalid_request_error`, `server_error`, `rate_limit_error`). Always followed by the close frame. |
+
+**Ordering.** `session.created` first. For each turn: `committed` is sent when the commit is read (before any
+`completed`), its deltas come before its `completed`, and `completed` events leave in commit order: an empty turn
+that follows a turn still being decoded waits for it. Turns are numbered by commit, so `item_id` order is the
+order of the `completed` events.
+
+**Silence gate** (`live.Gate`, `live.EnergyGate`). The client streams silence too; frames whose RMS stays below
+`0.01` (on a scale of -1 to 1; the threshold and the 30 ms / 480-sample frame of the Cicada client's own VAD) are
+not forwarded. The gate opens on the first speech frame and sends the 300 ms before it (pre-roll, so a soft onset is
+not clipped); after the last speech frame it keeps sending for a hangover of 800 ms (pauses inside a sentence, and the
+right context a streaming model needs to finish the last word), then closes. A commit flushes the audio the gate
+holds if it is open and closes it, so the silence behind a commit never becomes a turn of its own. A turn with
+nothing forwarded does not touch the engine and completes with an empty transcript. The interface is a
+`Push`/`Flush` pair, so a model VAD can replace the energy gate. Metrics count the audio received and forwarded.
+
+**Leasing.** The model is leased per **active period**, not per connection. The first lease is taken before the
+upgrade; the session gives it back when nothing is in flight (no committed turn waiting for the engine, nothing
+queued, and an open turn only after it was suspended, below) for a quiet period of 5 s, and takes the model again at the next forwarded audio, opening a
+new engine session (`transcribe_open`) inside the lease (the lease and the engine session start and end together; the
+turn numbers and `seq` of the engine restart with the session, the `item_id`s of the client do not). While the model
+loads again the socket stays open and audio is held, up to the `max_pending_seconds` of the model (default 60 s);
+more is the fatal `live_backlog_exceeded` (close 1013). What ends a lease:
+
+| event | idle session | turn in flight |
+|---|---|---|
+| quiet period over | lease released, engine session closed with `transcribe_close` | open turn without commit: closed as a part and suspended (above); committed turn: lease kept until it is answered |
+| idle unload | cannot happen while a lease is held | - |
+| the model is drained to make room for another | released at once, taken again at the next speech | committed turn: finishes, then released at once; open turn: suspended after `DrainQuiet` (see "Drain") |
+| swap policing or a crash stops the engine | dropped silently, taken again at the next speech | fatal `engine_unavailable` (1011) |
+| engine error (`internal_error`, `live_backlog_exceeded`, `overloaded`, ...) | dropped silently | fatal, with the engine's code |
+| gateway shutdown | fatal `shutting_down` (1001), engine session cancelled, lease released | same |
+
+**An open turn that goes quiet is suspended.** When no audio has been forwarded for the quiet period (the client keeps
+streaming silence, so the gate is closed, or sends nothing) while a turn has audio in the engine and was not
+committed, the gateway flushes the gate (the partial frame it holds belongs to the turn), commits that audio in the
+engine as a *part* (`transcribe_commit`: the engine finalises it exactly), keeps the part's text, duration and billed
+seconds, closes the engine session and releases the lease. The client sees nothing but a turn that stays open: no
+event is sent for the suspension, and the deltas already sent stand. When speech resumes in the same turn the model is
+leased again (it may have been unloaded in between), a new engine session opens and the audio goes on as the next part
+of the same `item_id`; the first delta of a later part gets a space in front when text was already sent, so the
+deltas stay append-only. The `completed` text of the turn is its parts joined with one space (parts without text are
+left out; one part is used as is), `duration` is the sum, `language` the last one the engine reported. A commit that
+arrives while the turn is suspended completes it at once with the stored text, without leasing the model; a commit
+that arrives while a part is still being closed completes with that part when the engine answers. An engine that
+re-transcribes (`incremental: false`) therefore decodes a part at a time: the words of a part are not revised
+against the speech that follows the pause.
+
+**Drain.** A model that must make room for another one (`Lease.Draining()`) is given back at once by an idle session
+and after the turn in flight by a session with committed turns. A session whose open turn is *not* committed is
+suspended after `DrainQuiet` (1 s) without forwarded audio instead of the full quiet period. Worst case: a client
+that speaks without a pause of 1 s keeps the model until it pauses or commits (nothing cuts speech in the middle);
+the drain of such a model is as long as the speech, bounded by the unload/swap policies of the manager, not by this
+session.
+
+Appends to the engine are coalesced from the client's frames: 40 ms are collected before one is sent, one append
+carries at most 500 ms, `seq` increases strictly per engine session. A tail shorter than 40 ms waits for the next
+audio, the commit or at most `TailFlush` (120 ms, three units), whichever comes first, so the last syllable of a
+speaker who stopped is never held back.
+
+**Limits.** No limit on the duration of a connection. Open sockets per model: `asr.live.max_sessions` of the model's
+capabilities, counted over connections (a connection is counted from the upgrade to its end, also between leases);
+over it is 429 `overloaded` before the upgrade. **Token slot:** the socket does **not** hold the token's
+`max_parallel` slot for its life, which would starve the same token's other calls during a meeting. The slot is
+held through the handshake only; live sockets are counted separately under the same number: a token may hold
+`max_parallel` live sockets in addition to `max_parallel` other requests (429 `too_many_parallel_requests` for the next
+socket; a token without `max_parallel` has no limit). The token's `rate_per_min` counts the connection once.
+
+**Keepalive.** The server pings every 20 s; a client that has not answered within 10 s is dead: the session ends,
+the engine session is cancelled and the lease released (metric `silica:live_errors_total{code="peer_timeout"}`).
+A write to the client has a 10 s deadline; the per-write deadline middleware of the HTTP exchange no longer applies
+after the upgrade, and the deadlines it left on the connection are cleared. Every timer runs on an injected clock.
+
+**Closing.** The WebSocket library answers a received close frame at once and ends the connection, so a close frame
+cannot ask the server to finish first: the engine session is cancelled, committed turns still being decoded are lost
+(logged), the lease is released and the journal entry is `done`. A client that wants every committed turn sends
+`session.finish` and waits for the close (1000) that follows the last `completed` (bounded by 2 minutes, then the
+fatal `finish_timeout`). A TCP drop is a cancelled request. Close codes: 1000 normal; 1001 `shutting_down`; 1007
+`invalid_audio` / `invalid_message`; 1008 `unsupported_sample_rate`, `model_mismatch`, `unsupported_language`,
+`unsupported_feature`; 1009 `message_too_big`; 1011 `engine_unavailable`, `internal_error`, `live_protocol_error`, `slow_consumer`, `finish_timeout`;
+1013 `live_backlog_exceeded`, `overloaded`. The close reason is the error message.
+
+**Journal and metrics.** One journal entry per connection, route `transcription_live` (`stream: true`), finished at
+the end with `items` = completed turns and `audio_in_seconds` = the audio the engine billed; `state` is `done` after a
+clean end or a client close, `error` for a fatal error, `cancelled` for a dropped connection. The admin model view
+has `live_sessions` (open sockets of the model; `inflight` counts leases, which an idle socket does not hold) and
+the model's `modality.asr.live` capabilities. Series: `silica:live_sessions{model_name}` (gauge),
+`silica:live_turns_total{model_name}`, `silica:live_audio_seconds_total{model_name,direction="received"|"forwarded"}`,
+`silica:live_commit_latency_seconds{model_name}` (histogram: commit to `completed`), `silica:live_errors_total{code}`,
+`silica:live_ignored_events_total{kind}`, and the route's `silica:modality_*` series. Logs are structured (`session`,
+`model`, `code`) and carry no audio or text.
 
 ### Validation and limits
 
@@ -1195,18 +1411,19 @@ Their concurrency is the engine's `max_concurrency`; a request waits in the engi
 ### Config
 
 ```yaml
-models: [{id: bge, path: ..., kind: embedding}]   # kind: auto | chat | vision | embedding | rerank | asr | tts | image
+models: [{id: bge, path: ..., kind: embedding}]   # kind: auto | chat | vision | embedding | rerank | asr | tts | image | separation
 server:
   body_timeout: 1m      # whole request body, ordinary requests
   upload_timeout: 10m   # Content-Length above 1 MiB
-  body_limits: {default: 64MiB, chat: 64MiB, embeddings: 16MiB, rerank: 16MiB, transcriptions: 128MiB, speech: 16MiB, voices: 32MiB, images: 1MiB}
+  body_limits: {default: 64MiB, chat: 64MiB, embeddings: 16MiB, rerank: 16MiB, transcriptions: 128MiB, speech: 16MiB, voices: 32MiB, images: 1MiB, separations: 128MiB}
 modalities:
   media_max_bytes: 512MiB
   max_items: 2048       # inputs of one embeddings request / documents of one rerank request
   voices: {max_per_token: 20, max_bytes_per_token: 64MiB, max_sample_bytes: 20MiB, max_sample_seconds: 120}
   remote_images: {enabled: false, max_bytes: 20MiB, timeout: 10s, max_redirects: 3}
   engine: {max_batch: 0, max_input_tokens: 0, max_images: 0, max_image_pixels: 0, max_image_bytes: 0,
-           vision_max_pixels: 0, max_audio_seconds: 0, max_audio_bytes: 0, max_video_bytes: 0, max_tts_chars: 0}  # 0 = engine default
+           vision_max_pixels: 0, max_audio_seconds: 0, max_audio_bytes: 0, max_video_bytes: 0, max_tts_chars: 0,
+           separation_window_bytes: 0}  # 0 = engine default (separation: working memory of one model pass, passed as --separation-window-bytes)
 ```
 
 Vision: `accepted` arrives when the first token is ready, so a chat request with images may wait before
@@ -1246,10 +1463,154 @@ Silica-specific: `silica:model_state{model_name,state}`, `silica:model_loads_tot
 `silica:offload_expert_hits_total`, `silica:offload_expert_misses_total`, `silica:offload_read_bytes_total` (expert cache of a model with its experts on disk),
 `silica:http_requests_total{route,code}`, `silica:http_request_duration_seconds{route}`,
 `silica:queue_rejected_total`, `silica:queue_wakeups_total` (waiting requests woken; see "Queue wake-ups"),
+`silica:response_cache_requests_total{kind,result}` (`hit|miss|stored|bypass|inflight_shared`), `silica:response_cache_bytes`, `silica:response_cache_entries`, `silica:response_cache_evictions_total{reason}` (`size|ttl|space|cleared|corrupt`), `silica:response_cache_lookup_seconds` (see "Response cache"),
 `silica:routing_matches_total{rule}`,
 `silica:routing_fallthrough_total{reason}` (see "Routing rules"),
+`silica:live_sessions`, `silica:live_turns_total`, `silica:live_audio_seconds_total{direction}`, `silica:live_commit_latency_seconds`, `silica:live_errors_total{code}`, `silica:live_ignored_events_total{kind}` (see "Live transcription"),
 `silica:token_requests_total{token}` and `silica:token_rejections_total{reason}` (see "Tokens"),
 `silica:hub_*` (see "Model hub").
+
+## Response cache
+
+An exact repeat of a request is answered from disk: the model is not acquired, not loaded and the
+engine is not called. It is **off by default** (`response_cache.enabled`), because stored answers
+are user content on disk. It covers chat, completions, embeddings, rerank, transcriptions, speech,
+images and separations; every kind has its own switch (`response_cache.kinds`).
+
+### Where it sits
+
+After authentication, token scopes and rate limits, and after the model is resolved (routing rules
+included), but before the lease on the model: a hit never queues, never loads and never counts
+against the memory limit. The check costs one file read; the key is computed only when the
+request is eligible.
+
+### The key
+
+SHA-256 over a canonical, length-prefixed encoding of:
+
+- the key schema version, the endpoint kind, the canonical model id (the model that routing chose,
+  not the name the client used), the **model fingerprint** and the effective per-model options that
+  change output (compute/vision dtype, MoE experts and rescale, draft and MTP settings, thinking
+  budget, fast path, chat template kwargs);
+- the normalised request parameters of the kind: for chat the messages, tools, sampling, token
+  limits, stop, logprobs, structured-output settings, template kwargs, reasoning effort; for
+  completions the prompts and `echo`; for embeddings the inputs, instruction, dimensions,
+  truncation and encoding; for rerank the query, documents, instruction, `top_n`,
+  `return_documents`; for transcriptions the audio, language, task, prompt, granularities and
+  response format; for separations the audio and `speakers`; for speech the text, voice, speed, language, instructions, formats; for images
+  the prompt, negative prompt, size, steps, guidance, count and seed;
+- the **content hash** of all media (image parts, audio, embedding media; remote media is hashed
+  after the gateway fetched it, never by URL). A stored voice is identified by the hash of its
+  sample and its text, never by its name;
+- the token id when `scope: token`.
+
+Never in the key: `user`, `priority`, `stream`, `stream_options`, request ids. The raw body is
+never hashed, so key order and spacing in JSON do not matter and one answer serves a streaming and
+a non-streaming request. Keys are taken from the request as the client sent it, not from values the
+engine capabilities adjusted: the key is the same before and after the model was probed, and the
+only effect is that two spellings that end in the same engine call are two entries.
+
+**Model fingerprint**: SHA-256 over the content of `config.json`, the tokenizer files, the chat
+template and `generation_config.json` (and the other small config files of the folder), the name,
+size and mtime of every weight file (all formats, subfolders, symlinks followed), the gateway
+version and the engine version. The engine version is known only while an engine runs, so the
+gateway remembers the last one per interpreter in `engine-versions.json` next to the entries; a
+cold gateway therefore still hits, and an engine upgrade makes old answers unreachable. A model
+whose fingerprint cannot be computed bypasses the cache. The fingerprint is cached per model and
+recomputed on a rescan, a registration change, a changed path or after one minute.
+
+### What is cached
+
+- Text (chat, completions) is cached when it is deterministic: an explicit `temperature: 0` or an
+  explicit `seed`. Sampled text (any other request) is cached only when `allow_sampled` is on,
+  globally or in a routing rule.
+- Embeddings, rerank, transcriptions, separations and speech are deterministic.
+- Images only with an explicit `seed`; without one they are never cached.
+- Never stored: errors, cancelled or partial results, streams that did not end normally, a
+  `length` finish that the server's own limit caused (it is stored only when the client set
+  `max_tokens` and reached it), and any other finish reason that indicates a cut.
+- Answers over `max_entry_bytes` are not stored (counted as bypass).
+
+### Headers
+
+| Request `X-Silica-Cache` | Effect |
+|---|---|
+| (absent) | lookup, and store on a miss |
+| `no-store` | no lookup and no store |
+| `refresh` | no lookup, the fresh answer replaces the stored one |
+| anything else | `400 invalid_request_error`, `param: X-Silica-Cache`, the message names the allowed values; checked on every generation and modal route whether or not the cache is on |
+
+Response `X-Silica-Cache`: `hit` for an answer from the cache; `stored` for a non-streaming answer
+that was just stored; absent otherwise. A live **stream** never carries `stored`: its headers are
+sent before the result is known. `X-Silica-Model` and the routing headers are the same as for a
+live answer.
+
+### Replay
+
+The cache keeps a typed result plus usage, not HTTP bytes, and replays it through the same
+writers as a live answer, with a fresh id and `created`. Streams replay as valid SSE: the role
+chunk (chat only), reasoning, content and tool-call chunks, the finish chunk, the usage chunk when
+asked for, and `[DONE]`; the chunking is not the original's. Speech replays as a WAV file, raw
+PCM or SSE audio deltas plus the done event. Images replay the completed event (progress events
+are not replayed).
+
+**Usage on a hit** reports the original token counts, and `prompt_tokens_details.cached_tokens` is
+set to `prompt_tokens`. That is the field OpenAI clients already read for prompt tokens that were
+not computed, so a hit is visible without a field they do not know; `X-Silica-Cache: hit` is the
+explicit marker.
+
+### In-flight deduplication
+
+Identical requests that arrive while the first one runs wait for it and are answered from its
+result (`inflight_shared`). Cancelling a waiter does not cancel the leader. If the leader fails or
+stores nothing, the waiters run normally.
+
+### Storage
+
+One file per answer under `<dir>/<2 hex>/<64 hex>.rce`: the payload, a JSON header (kind, model,
+times, info) and a trailer with the header length, a CRC and a magic. Files are written to
+`<dir>/tmp`, fsynced and renamed, so a crash leaves no partial entry. At start the directory is
+scanned, the trailer of every file is validated, leftovers in `tmp` are removed, and corrupt files
+are dropped and counted; there is no separate index to lose. The directory is 0700, files 0600.
+LRU recency is kept in the file mtime. Limits: `max_bytes` (`auto` uses the prefix-cache formula
+and keeps 10% of the volume free; if the volume cannot be read nothing is stored), `ttl`,
+`max_entry_bytes`. Eviction is least recently used; expired entries are removed on access and by a
+sweep every minute.
+
+### Privacy
+
+File names are hashes only, and request text is not logged. The stored payloads are answers
+(chat text, transcripts, audio, images) and are readable by anyone with the user's file access;
+with `scope: shared` an answer is served to every token that sends the same request, with
+`scope: token` only to the token that created it. With `scope: shared`, the `X-Silica-Cache: hit`
+header and the short response time tell a token that another token (or the same one earlier) sent the
+same request; use `scope: token` where that must not be known. Clear the cache with the admin API, or
+delete the directory.
+
+### Configuration
+
+`response_cache` in the config file (see "Config file") and the `--response-cache*` flags. A
+routing rule may carry `"response_cache": {"enabled": false, "allow_sampled": true, "ttl": "1h"}`
+(all optional; chat and completions only, as rules only apply to them); it adjusts the global
+values for requests the rule served: `enabled: false` switches the cache off for them, but `enabled:
+true` never switches on a cache that is off globally or through the admin switch. Settings changed through the admin API are saved in
+`response_cache.json` in the state directory and applied over the file at the next start.
+
+### Admin API
+
+- `GET /admin/api/response-cache` returns `{"enabled","entries","bytes","max_bytes",
+  "oldest_age_seconds","corrupt_entries_dropped","kinds":{"chat":{"entries","hits","misses",
+  "stores","evictions","bypasses","inflight_shared"},...},"settings":{...}}`. Counters are since the
+  gateway started.
+- `POST /admin/api/response-cache/clear` with `{"kind":"chat","model":"qwen3-1.7b"}` (both
+  optional; neither clears everything) returns `{"removed_entries","removed_bytes"}`.
+- `PUT /admin/api/response-cache/settings` takes any of `enabled`, `scope`, `allow_sampled`, `ttl`,
+  `max_bytes` (number, size string or `"auto"`), `max_entry_bytes`, `kinds`; an empty or invalid
+  patch is a 400 and changes nothing.
+
+The request journal's view has `cache`: `hit`, `stored`, `bypass` or empty. A hit has state
+`cached`, and is left out of the token totals and the throughput figures, so it does not distort
+them.
 
 ## Admin transport
 
@@ -1299,7 +1660,7 @@ Served on the admin socket only. JSON only. Timestamps are RFC 3339; durations a
  "weights_bytes":1021313024,"footprint_bytes":8068792320,"kv_budget_bytes":6442450944,"overhead_bytes":605028352,"kv_sequences":32,
  "footprint_actual_bytes":5300000000,"swapped_bytes":12000000,"hard_limit_bytes":8068792320,
  "max_model_len":32768,"max_num_seqs":32,"idle_ttl_ms":900000,
- "engine_options":{"compute_dtype":"auto","vision_dtype":"auto","moe_active_experts":null,"moe_rescale":"none","draft":"lookup","draft_seeded":false,"thinking_budget":null,"fast_path":true,"mtp_sampling":"speculative","mtp_draft_vocab":"full","mtp_wide_verify":true,"qsa_prealloc_index":true,"mtp_head_prefill":true,"mtp_cost_recovery":true,"mtp_seeded":true,"vision_prefill_plain":true,"ngram_readahead":true,"ngram_resident_scales":true,"ngram_scales_bytes":0,"ngram_resident_scales_auto":false,"vision_prefill_tokens":2048,"vision_prefill_tokens_auto":true,"vision_checkpoint_tokens":2048,"vision_checkpoint_tokens_auto":true,"vision_prefill_rows":2,"set":[]},
+ "engine_options":{"compute_dtype":"auto","vision_dtype":"auto","moe_active_experts":null,"moe_rescale":"none","draft":"lookup","draft_seeded":false,"thinking_budget":null,"fast_path":true,"mtp_sampling":"speculative","mtp_draft_vocab":"full","mtp_wide_verify":true,"qsa_prealloc_index":true,"mtp_head_prefill":true,"mtp_cost_recovery":true,"mtp_warmup":true,"ngram_host_ids":true,"mtp_depth_cost":"per_width","mtp_seeded":true,"vision_prefill_plain":true,"ngram_readahead":true,"ngram_resident_scales":true,"ngram_scales_bytes":0,"ngram_resident_scales_auto":false,"vision_prefill_tokens":2048,"vision_prefill_tokens_auto":true,"vision_checkpoint_tokens":2048,"vision_checkpoint_tokens_auto":true,"vision_prefill_rows":2,"fast_path_decode":true,"fast_path_hyper":true,"decode_eval_stride":1,"decode_eval_stride_auto":true,"set":[]},
  "loaded_at":"…","last_used_at":"…","load_ms":1840,
  "inflight":12,"waiting":3,"tokens_per_second":1180.5,
  "capabilities":{"chat_template":true,"thinking":true,"tool_calling":true},
@@ -1328,7 +1689,7 @@ other unpinned model once idle (the manual "switch").
 ```
 `model` is the model that served (or will serve) the request, `requested_model` is the name the
 client sent, `rule` is the id of the routing rule that chose the model (`null` when none did).
-`route` is `chat`, `completion`, `embeddings`, `rerank`, `transcription`, `translation`, `speech`, `voices`,
+`route` is `chat`, `completion`, `embeddings`, `rerank`, `transcription`, `translation`, `separation`, `speech`, `voices`,
 `images`, `tokenize` or `detokenize`; the last two have `items` 1 and `prompt_tokens` set to the number of
 tokens counted (tokenize) or given (detokenize). `state`: `queued`, `running`, `done`, `error`, `cancelled`. The gateway keeps the last 500
 finished requests in memory (metadata only, never prompt or completion text).
@@ -1472,7 +1833,8 @@ are `*.safetensors`, `*.gguf` and `*.bin` files.
 `kind` comes from the hub's `pipeline_tag` (`text-generation` is chat, `image-text-to-text`,
 `image-to-text` and `visual-question-answering` vision, `feature-extraction` and `sentence-similarity`
 embedding, `text-ranking` rerank, `automatic-speech-recognition` asr, `text-to-speech` and `text-to-audio` tts,
-`text-to-image` image). A repository without a `pipeline_tag` takes the first of its tags that names such a task.
+`text-to-image` image, `audio-to-audio` separation: the hub files speech enhancement under the same task and its
+metadata does not say which models are separators, so an MLX repository of that task is offered and only the engine's probe (`model_type` `sepformer`) decides). A repository without a `pipeline_tag` takes the first of its tags that names such a task.
 A `reranker` tag, or a name containing `rerank`, makes it rerank; a name containing `embed` makes a
 `text-generation` or `feature-extraction` repository embedding. Anything else is `unknown`.
 
@@ -1491,6 +1853,7 @@ equals the requested one (a page may then hold fewer than `limit` results). Beca
 | `asr` | `pipeline_tag=automatic-speech-recognition` |
 | `tts` | `pipeline_tag=text-to-speech`, `pipeline_tag=text-to-audio` |
 | `image` | `pipeline_tag=text-to-image` |
+| `separation` | `pipeline_tag=audio-to-audio` (MLX only) |
 
 The results of the queries are merged in the order of `sort` (ties by id), duplicates dropped, and a result is
 kept only when the gateway's own classification (`kind` above) agrees, so a chat search does not list a model
@@ -2079,7 +2442,8 @@ rule; with no rule left the configured default is used if allowed, otherwise the
 that can serve the request (right kind, usable; a ready one before an unloaded one). Only when no
 allowed model can serve it is the answer `403 model_not_allowed`; nothing outside the scope is ever
 loaded. A final check against the model that was actually leased stays as a safety net. `GET /v1/models` lists only the
-models the token may use. `rate_per_min` / `max_parallel` of 0 or absent mean unlimited.
+models the token may use. `rate_per_min` / `max_parallel` of 0 or absent mean unlimited. A live transcription socket holds the parallel slot only
+during its handshake and is counted separately, up to `max_parallel` sockets (see "Live transcription").
 
 ### Visibility
 
@@ -2145,8 +2509,10 @@ owner and the people and machines that owner trusts, and the model is deliberate
   preflight `OPTIONS` gets `405`), so web pages cannot call the gateway.
 - **Not protected against** someone who already has a shell as the same user (they can use the
   admin socket, the CA key and `tokens.json`); against a token holder using everything the token
-  allows (there is no per-token quota beyond rate and parallelism); and the request journal keeps
-  metadata only, never prompt text.
+  allows (there is no per-token quota beyond rate and parallelism). The request journal keeps
+  metadata only, never prompt text. The one place where user content is kept on disk is the
+  response cache, which is off by default; once enabled it stores answers in a 0700 directory that
+  anyone with a shell as the same user can read (see "Response cache", Privacy).
 
 ### What is deliberately not provided, and why
 
@@ -2196,7 +2562,7 @@ counted in `silica:auth_failures_total{route}` and `silica:auth_lockouts_total`.
   `Strict-Transport-Security` when TLS is on. No CORS, CSP or framing headers are ever sent.
 - Limits: request header read 10 s, idle connections 2 min, headers 64 KiB, bodies per route
   (`server.body_limits`: chat, `/tokenize` 64 MiB, embeddings and rerank 16 MiB, transcriptions 128 MiB,
-  speech 16 MiB, voices 32 MiB, images 1 MiB) or 64 KiB (admin API), a client has `server.body_timeout` (60 s) to deliver a body, or `server.upload_timeout` (10 min) when
+  speech 16 MiB, voices 32 MiB, images 1 MiB, separations 128 MiB) or 64 KiB (admin API), a client has `server.body_timeout` (60 s) to deliver a body, or `server.upload_timeout` (10 min) when
   the declared `Content-Length` exceeds 1 MiB (audio, images; a chunked body always gets the short one),
   and a body that misses the deadline ends the request (400 or a closed connection) and frees the
   parallel slot (the deadline
@@ -2226,6 +2592,7 @@ gateway/
   internal/models               registry, discovery, lifecycle state machine, memory accounting
   internal/openai               typed request/response DTOs, validation, SSE writer
   internal/api                  HTTP handlers (thin), router, middleware
+  internal/live                 live transcription sockets: session, silence gate, session registry
   internal/admin                admin API handlers + SSE hub + request journal
   internal/metrics              Prometheus collectors
   internal/routing              routing rules: types, validation, matching, store, selection
