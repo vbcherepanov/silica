@@ -30,14 +30,14 @@ const (
 	// DefaultDrainQuiet is the pause in the speech of an open turn after which a model that is draining for
 	// another one gets its lease back. It bounds how long a drain waits for a turn nobody committed.
 	DefaultDrainQuiet = time.Second
-	// DefaultTailFlush is how long an audio tail shorter than AppendMin waits for more audio before it is sent.
-	DefaultTailFlush = 3 * AppendMin
+	// DefaultTailFlush is how long an audio tail shorter than MinAppend waits for more audio before it is sent.
+	DefaultTailFlush = 3 * MinAppend
 )
 
 // Limits of one append to the engine. Frames of the client are coalesced up to AppendMax; a held back tail
-// shorter than AppendMin waits for more audio or the commit.
+// shorter than MinAppend waits for more audio or the commit.
 const (
-	AppendMin = 40 * time.Millisecond
+	MinAppend = 40 * time.Millisecond
 	AppendMax = 500 * time.Millisecond
 	// maxReopenAttempts is how often a lease on an engine that died unnoticed is replaced before the session fails.
 	maxReopenAttempts = 2
@@ -316,7 +316,7 @@ func NewSession(cfg Config, d Deps) *Session {
 	perSecond := rate * bytesPerSample
 	s := &Session{
 		cfg: cfg, d: d, tm: cfg.Timing.withDefaults(), rate: rate, language: cfg.Language, delay: cfg.Delay,
-		appendMin:  int(AppendMin.Milliseconds()) * perSecond / msPerSecond / bytesPerSample * bytesPerSample,
+		appendMin:  int(MinAppend.Milliseconds()) * perSecond / msPerSecond / bytesPerSample * bytesPerSample,
 		appendMax:  int(AppendMax.Milliseconds()) * perSecond / msPerSecond / bytesPerSample * bytesPerSample,
 		pendingMax: int(live.MaxPendingSeconds * float64(perSecond)),
 		in:         make(chan inbound, inboundBuffer), leaseCh: make(chan leaseResult, 1),
