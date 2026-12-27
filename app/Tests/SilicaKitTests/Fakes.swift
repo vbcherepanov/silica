@@ -388,7 +388,10 @@ func makeOverview(running: Int = 0, tokensPerSecond: Double = 0) throws -> Overv
     return value
 }
 
-func waitUntil(timeout: Double = 3, _ condition: @MainActor () -> Bool) async -> Bool {
+// A loaded CI runner can stall a test process for seconds. The limit is spent only when the condition never holds.
+let defaultWaitSeconds: Double = 15
+
+func waitUntil(timeout: Double = defaultWaitSeconds, _ condition: @MainActor () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if await condition() { return true }
