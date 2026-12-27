@@ -199,9 +199,12 @@ type Capabilities struct {
 }
 
 type run struct {
-	inst     *engine.Instance
-	since    time.Time
-	inflight int
+	inst *engine.Instance
+	// drain is closed when the model is set to drain: it will stop as soon as its leases are returned.
+	drain     chan struct{}
+	drainOnce sync.Once
+	since     time.Time
+	inflight  int
 	// served counts requests admitted to this run.
 	served   int64
 	stopping bool
@@ -337,6 +340,8 @@ type Manager struct {
 	mu      sync.Mutex
 	entries []*entry
 	byName  map[string]*entry
+	// generation changes whenever the model table does: a model is registered or removed, or a rescan changed one.
+	generation uint64
 	// defaultSet is the explicitly chosen default of chat/vision; empty means the first usable chat or vision
 	// model. kindDefaults are the explicit defaults of the other kinds.
 	defaultSet   string
@@ -609,6 +614,7 @@ func modalLimits(e config.ModalEngine) engine.ModalLimits {
 		MaxBatch: e.MaxBatch, MaxInputTokens: e.MaxInputTokens, MaxImages: e.MaxImages,
 		MaxImagePixels: e.MaxImagePixels, MaxImageBytes: int64(e.MaxImageBytes), VisionMaxPixels: e.VisionMaxPixels,
 		MaxAudioSeconds: e.MaxAudioSeconds, MaxAudioBytes: int64(e.MaxAudioBytes), MaxVideoBytes: int64(e.MaxVideoBytes), MaxTTSChars: e.MaxTTSChars,
+		SeparationWindowBytes: int64(e.SeparationWindowBytes),
 	}
 }
 
@@ -702,6 +708,7 @@ func (m *Manager) add(s Spec, pr probeResult) (*entry, error) {
 	for _, a := range s.Aliases {
 		m.byName[a] = e
 	}
+	m.generation++
 	return e, nil
 }
 
@@ -763,6 +770,7 @@ func (m *Manager) Rescan() (added, removed []string, err error) {
 			if e.unavailable != "" && e.state == StateUnloaded {
 				e.apply(probes[i])
 				e.weights = m.weightsOf(e, probes[i])
+				m.generation++
 				m.identifyLocked(e)
 				m.replanLocked(e)
 				m.wakeAllLocked()
@@ -785,6 +793,7 @@ func (m *Manager) Rescan() (added, removed []string, err error) {
 		}
 		delete(m.byName, e.spec.ID)
 		removed = append(removed, e.spec.ID)
+		m.generation++
 	}
 	m.entries = kept
 	m.measureRuntimesLocked()
@@ -842,6 +851,9 @@ func holdsMemory(s State) bool {
 
 func (m *Manager) setStateLocked(e *entry, s State) {
 	e.state = s
+	if s == StateDraining && e.run != nil {
+		e.run.drainOnce.Do(func() { close(e.run.drain) })
+	}
 	if s == StateReady {
 		m.readyEpoch++
 	}

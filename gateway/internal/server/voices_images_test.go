@@ -53,7 +53,9 @@ func extCaps(id string) (string, *wire.Capabilities) {
 	return "", nil
 }
 
-func newExtEnv(t *testing.T, mod func(*config.Config)) *modalEnv {
+func newExtEnv(t *testing.T, mod func(*config.Config)) *modalEnv { return newExtEnvWith(t, mod) }
+
+func newExtEnvWith(t *testing.T, mod func(*config.Config)) *modalEnv {
 	t.Helper()
 	e := newEnv(t, envOptions{
 		ids: []string{"m", "asr2", "clone", "clone2", "img"}, limit: extLimit,

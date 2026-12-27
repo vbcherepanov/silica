@@ -264,7 +264,7 @@ func (s *Store) View() RuleSet {
 func (c *compiled) view(priority int) Rule {
 	r := Rule{
 		ID: c.id, Name: c.def.Name, Enabled: c.enabled, Priority: priority, Source: c.source, When: c.def.When,
-		Use: slices.Clone(c.def.Use), IfNotLoaded: c.mode, Matches: c.stats.matches.Load(),
+		Use: slices.Clone(c.def.Use), IfNotLoaded: c.mode, ResponseCache: c.def.ResponseCache, Matches: c.stats.matches.Load(),
 	}
 	if ns := c.stats.lastAt.Load(); ns != 0 {
 		t := time.Unix(0, ns).UTC()

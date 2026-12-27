@@ -62,7 +62,9 @@ func (e *Engine) handle(payload []byte) bool {
 		if json.Unmarshal(payload, &d) == nil {
 			e.detokenize(d)
 		}
-	case wire.OpEmbed, wire.OpRerank, wire.OpTranscribe, wire.OpSpeak, wire.OpGenerateImage:
+	case wire.OpTranscribeOpen, wire.OpTranscribeAppend, wire.OpTranscribeCommit, wire.OpTranscribeClose:
+		e.handleLive(head.Op, payload)
+	case wire.OpEmbed, wire.OpRerank, wire.OpTranscribe, wire.OpSpeak, wire.OpGenerateImage, wire.OpSeparate:
 		e.handleModal(head.Op, payload)
 	case wire.OpShutdown:
 		return e.handleShutdown()
@@ -91,6 +93,11 @@ func (e *Engine) handleModal(op string, payload []byte) {
 		var v wire.Speak
 		if json.Unmarshal(payload, &v) == nil {
 			e.speak(v)
+		}
+	case wire.OpSeparate:
+		var v wire.Separate
+		if json.Unmarshal(payload, &v) == nil {
+			e.separate(v)
 		}
 	case wire.OpGenerateImage:
 		var v wire.GenerateImage
@@ -124,6 +131,11 @@ func (e *Engine) handleShutdown() bool {
 func (e *Engine) cancel(id string) {
 	e.mu.Lock()
 	e.cancels = append(e.cancels, id)
+	e.mu.Unlock()
+	if e.cancelLive(id) {
+		return
+	}
+	e.mu.Lock()
 	c, ok := e.seqs[id]
 	if ok {
 		select {

@@ -47,6 +47,7 @@ func (g *Generator) StartChat(parent context.Context, req *openai.ChatRequest, p
 			}
 		},
 		Check: checkStructured(p.Structured),
+		Cache: g.chatCacheSpec(req, p, imgs),
 	}
 	if imgs != nil {
 		spec.Need, spec.Attach, spec.Images = models.NeedVision, imgs.attach, len(imgs.refs)
@@ -267,4 +268,78 @@ func endStream(sw *sse.Writer, run *Run) {
 	}
 	run.g.log.Debug("sse terminator not delivered",
 		slog.String("request_id", infoFrom(run.ctx).id), slog.String("response_id", run.ID()), slog.String("error", err.Error()))
+}
+
+// replayUsage is the usage of an answer from the response cache: the token counts of the answer that was stored, with
+// the whole prompt reported as cached. That is the field OpenAI clients already read for tokens that were not
+// computed, so the hit is visible without a field they do not know.
+func replayUsage(res *genResult) openai.Usage {
+	u := res.Usage
+	u.PromptTokensDetails = &openai.PromptTokensDetails{CachedTokens: u.PromptTokens}
+	return u
+}
+
+// ReplayChat answers a chat request from a stored result with the writers of a live answer: the same chunks in
+// the same order, with a fresh response id and creation time.
+func ReplayChat(w http.ResponseWriter, run *Run, includeUsage bool) {
+	res, ok := run.cache.value.(*genResult)
+	if !ok {
+		run.Fail(errCacheValue)
+		WriteError(w, ToError(errCacheValue))
+		return
+	}
+	if !run.Stream() {
+		resp := openai.ChatResponse{ID: run.ID(), Object: openai.ObjectChatCompletion, Created: run.Created, Model: run.Model, Usage: replayUsage(res)}
+		for i, c := range res.Choices {
+			var a chatAgg
+			a.content.WriteString(c.Content)
+			a.reasoning.WriteString(c.Reasoning)
+			a.logprobs, a.fin, a.tools = c.Logprobs, c.Finish, c.Tools
+			resp.Choices = append(resp.Choices, chatChoice(i, &a))
+		}
+		WriteJSON(w, http.StatusOK, resp)
+		return
+	}
+	cs := &chatStream{sw: sse.New(w), run: run, enc: openai.NewChunkEncoder(run.ID(), run.Created, run.Model), scratch: make([]byte, 0, chunkScratchSize)}
+	empty := ""
+	for i := range res.Choices {
+		if err := cs.queueChoice(openai.ChatChunkChoice{Index: i, Delta: openai.ChatDelta{Role: openai.RoleAssistant, Content: &empty}}); err != nil {
+			run.Fail(clientGone(err))
+			return
+		}
+	}
+	for i, c := range res.Choices {
+		for _, d := range replayDeltas(c) {
+			if err := cs.queueEvent(Event{Seq: i, Delta: d}); err != nil {
+				run.Fail(clientGone(err))
+				return
+			}
+		}
+	}
+	if err := cs.sw.Flush(); err != nil {
+		run.Fail(clientGone(err))
+		return
+	}
+	if includeUsage {
+		u := replayUsage(res)
+		usage := openai.ChatChunk{ID: run.ID(), Object: openai.ObjectChatChunk, Created: run.Created, Model: run.Model, Choices: []openai.ChatChunkChoice{}, Usage: &u}
+		if err := sse.Data(cs.sw, usage); err != nil {
+			run.Fail(clientGone(err))
+			return
+		}
+	}
+	endStream(cs.sw, run)
+}
+
+// replayDeltas are the deltas a stored choice is replayed as: its reasoning, its text with the log probabilities,
+// and the end with the tool calls.
+func replayDeltas(c genChoice) []wire.Delta {
+	var out []wire.Delta
+	if c.Reasoning != "" {
+		out = append(out, wire.Delta{Channel: wire.ChannelReasoning, Text: c.Reasoning})
+	}
+	if c.Content != "" || len(c.Logprobs) > 0 {
+		out = append(out, wire.Delta{Text: c.Content, Logprobs: c.Logprobs})
+	}
+	return append(out, wire.Delta{Fin: c.Finish, ToolCalls: c.Tools})
 }

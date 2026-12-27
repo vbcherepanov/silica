@@ -33,6 +33,12 @@ const (
 	MtpDraftVocabShort = "short"
 )
 
+// Values of --mtp-depth-cost.
+const (
+	MtpDepthCostPerWidth = "per_width"
+	MtpDepthCostLegacy   = "legacy"
+)
+
 // Ranges of the integer vision options (options.py MIN_/MAX_ constants). vision_checkpoint_tokens also takes 0.
 const (
 	MinVisionPrefillTokens    = 64
@@ -40,6 +46,10 @@ const (
 	MinVisionCheckpointTokens = 8
 	MaxVisionCheckpointTokens = 1 << 20
 	MinVisionPrefillRows      = 1
+	// MinDecodeEvalStride is the smallest decode_eval_stride (layers between hand-offs of queued GPU work).
+	MinDecodeEvalStride = 1
+	// AutoDecodeEvalStride is what `auto` is (decode_options.py AUTO_EVAL_STRIDE): the stride of mlx-vlm itself.
+	AutoDecodeEvalStride = 1
 )
 
 // Defaults of the engine for the options above; an unset option behaves as these.
@@ -59,11 +69,16 @@ const (
 	DefaultQsaPreallocIndex    = true
 	DefaultMtpHeadPrefill      = true
 	DefaultMtpCostRecovery     = true
+	DefaultMtpDepthCost        = MtpDepthCostPerWidth
+	DefaultMtpWarmup           = true
+	DefaultNgramHostIds        = true
 	DefaultMtpSeeded           = true
 	DefaultVisionPrefillPlain  = true
 	DefaultNgramReadahead      = true
 	DefaultNgramResidentScales = true
 	DefaultFastPath            = true
+	DefaultFastPathDecode      = true
+	DefaultFastPathHyper       = true
 	DefaultVisionPrefillRows   = 2
 
 	// DefaultVisionPrefillTokens and DefaultVisionCheckpointTokens are what `auto` (the default of both options)
@@ -103,6 +118,12 @@ var MtpSamplingModes = []string{MtpSamplingSpeculative, MtpSamplingMatch}
 
 // MtpDraftVocabModes lists the values --mtp-draft-vocab takes.
 var MtpDraftVocabModes = []string{MtpDraftVocabFull, MtpDraftVocabShort}
+
+// MtpDepthCostModes lists the values --mtp-depth-cost takes.
+var MtpDepthCostModes = []string{MtpDepthCostPerWidth, MtpDepthCostLegacy}
+
+// ValidMtpDepthCost reports whether v is an MTP depth cost mode.
+func ValidMtpDepthCost(v string) bool { return slices.Contains(MtpDepthCostModes, v) }
 
 // ValidMtpSampling reports whether v is an MTP sampling mode.
 func ValidMtpSampling(v string) bool { return slices.Contains(MtpSamplingModes, v) }

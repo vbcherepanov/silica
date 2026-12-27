@@ -17,6 +17,7 @@ import (
 	"github.com/vbcherepanov/silica/gateway/internal/metrics"
 	"github.com/vbcherepanov/silica/gateway/internal/models"
 	"github.com/vbcherepanov/silica/gateway/internal/openai"
+	"github.com/vbcherepanov/silica/gateway/internal/respcache"
 	"github.com/vbcherepanov/silica/gateway/internal/routing"
 	"github.com/vbcherepanov/silica/gateway/internal/tokens"
 	"github.com/vbcherepanov/silica/gateway/internal/wire"
@@ -62,6 +63,8 @@ type Generator struct {
 	timeout time.Duration
 	now     func() time.Time
 	fetch   *media.Fetcher
+	cache   *respcache.Cache
+	ident   *respcache.Identities
 }
 
 // GeneratorDeps are the constructor dependencies of Generator.
@@ -75,10 +78,13 @@ type GeneratorDeps struct {
 	Timeout time.Duration
 	// Fetcher downloads remote image URLs of chat requests; nil means they are refused.
 	Fetcher *media.Fetcher
+	// Cache is the response cache and Identity resolves the model a key is bound to; nil Cache turns the cache off.
+	Cache    *respcache.Cache
+	Identity *respcache.Identities
 }
 
 func NewGenerator(d GeneratorDeps) *Generator {
-	return &Generator{models: d.Models, met: d.Metrics, journal: d.Journal, router: d.Router, log: d.Log, timeout: d.Timeout, now: time.Now, fetch: d.Fetcher}
+	return &Generator{models: d.Models, met: d.Metrics, journal: d.Journal, router: d.Router, log: d.Log, timeout: d.Timeout, now: time.Now, fetch: d.Fetcher, cache: d.Cache, ident: d.Identity}
 }
 
 // NewID returns prefix + 32 hex characters.
@@ -133,6 +139,8 @@ type RunSpec struct {
 	Check func(*models.Lease) error
 	// Images is the number of image parts of the request, for the metrics.
 	Images int
+	// Cache says how the response cache may serve the request; nil keeps the request out of it.
+	Cache *CacheSpec
 }
 
 // Run owns the lease, streams, journal record and metrics of one request.
@@ -165,6 +173,10 @@ type Run struct {
 	failure   error
 	allDone   bool
 	release   func()
+	// modelID is the canonical id of the model that serves the request.
+	modelID string
+	// cache is the response cache state of the request; nil when the cache is not involved.
+	cache *runCache
 }
 
 // Start acquires the model and submits every sequence; errors here are plain HTTP errors.
@@ -190,6 +202,8 @@ func (g *Generator) Start(parent context.Context, spec RunSpec) (*Run, error) {
 	others := g.journal.Active()
 	r.rec = g.journal.Begin(spec.ID, spec.Model, spec.Route, spec.Params.Stream)
 	r.rec.Authed(TokenIDOf(parent), ClientOf(parent))
+	r.cache = g.newRunCache(ctx, spec.Cache, loadGenResult)
+	defer r.cache.releaseOnPanic()
 	if len(spec.Need.Kinds) == 0 {
 		spec.Need = models.NeedChat
 	}
@@ -199,7 +213,7 @@ func (g *Generator) Start(parent context.Context, spec RunSpec) (*Run, error) {
 		r.Close()
 		return nil, err
 	}
-	lease, res, err := g.acquire(ctx, spec, others, scopeOf(grant, canon))
+	lease, res, err := g.acquire(ctx, spec, others, scopeOf(grant, canon), r.cache)
 	if err != nil {
 		if errors.Is(err, routing.ErrNotAllowed) {
 			err = RejectionError(grant.RejectModel())
@@ -211,7 +225,10 @@ func (g *Generator) Start(parent context.Context, spec RunSpec) (*Run, error) {
 		r.Close()
 		return nil, err
 	}
-	r.lease = lease
+	if res.Cached != nil {
+		return g.startFromCache(r, res, started)
+	}
+	r.lease, r.modelID = lease, lease.ModelID
 	if !grant.Allows(lease.ModelID, canon) {
 		err := RejectionError(grant.RejectModel())
 		r.failure = err
@@ -305,7 +322,7 @@ func kvNeedOf(spec RunSpec) models.KVNeed {
 	return models.KVNeed{Tokens: spec.Facts.PromptTokens + newTokens, Seqs: max(spec.Prompts, 1) * max(spec.Params.N, 1)}
 }
 
-func (g *Generator) acquire(ctx context.Context, spec RunSpec, others int, allow func(string) bool) (*models.Lease, routing.Result, error) {
+func (g *Generator) acquire(ctx context.Context, spec RunSpec, others int, allow func(string) bool, rc *runCache) (*models.Lease, routing.Result, error) {
 	ctx = models.WithKVNeed(ctx, kvNeedOf(spec))
 	if g.router == nil {
 		name, err := g.models.Select(spec.Model, spec.Need, allow)
@@ -315,10 +332,15 @@ func (g *Generator) acquire(ctx context.Context, spec RunSpec, others int, allow
 		if err := checkResolved(g.models, name, allow); err != nil {
 			return nil, routing.Result{}, err
 		}
+		if cached, err := g.interceptResolved(rc, name); err != nil || cached != nil {
+			return nil, routing.Result{Cached: cached}, err
+		}
 		lease, err := g.models.Acquire(ctx, name)
 		return lease, routing.Result{}, err
 	}
-	return g.router.Acquire(ctx, routing.Request{Facts: spec.Facts, Active: others, Allow: allow, Need: spec.Need, Check: spec.Check})
+	return g.router.Acquire(ctx, routing.Request{
+		Facts: spec.Facts, Active: others, Allow: allow, Need: spec.Need, Check: spec.Check, Intercept: rc.intercept(),
+	})
 }
 
 // checkResolved fails with routing.ErrNotAllowed when the model that name resolves to (the default one
@@ -335,10 +357,11 @@ func checkResolved(p ModelProvider, name string, allow func(string) bool) error 
 
 // SetHeaders adds the X-Silica-Model and X-Silica-Rule response headers.
 func (r *Run) SetHeaders(h http.Header) {
-	h.Set(HeaderModel, r.lease.ModelID)
+	h.Set(HeaderModel, r.modelID)
 	if r.Rule != "" {
 		h.Set(HeaderRule, r.Rule)
 	}
+	r.cache.setHeader(h)
 }
 
 func (r *Run) submit() error {
@@ -543,6 +566,7 @@ func (r *Run) observe(ev seqEvent) (Event, bool, error) {
 	if !r.spec.Params.Logprobs {
 		d.Logprobs = nil
 	}
+	r.cache.capture(ev.seq, s.promptIndex, d)
 	now := r.g.now()
 	if d.Tokens > 0 {
 		r.noteTokens(s, d.Tokens, now)
@@ -664,6 +688,12 @@ func (r *Run) Close() {
 }
 
 func (r *Run) finalize() {
+	if r.cache.isHit() {
+		r.finalizeHit()
+		return
+	}
+	r.commitCache()
+	r.cache.close()
 	u := r.Usage()
 	out := Outcome{State: StateDone, FinishReason: r.finish, PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens}
 	if u.PromptTokensDetails != nil {
@@ -684,6 +714,7 @@ func (r *Run) finalize() {
 	if reason == "" || out.State != StateDone {
 		reason = "abort"
 	}
+	out.Cache = r.cache.journalState()
 	r.rec.Finish(out)
 	if r.lease == nil {
 		// Refused before it got a lease (queue full, no memory, wrong kind): counted by route and outcome only.

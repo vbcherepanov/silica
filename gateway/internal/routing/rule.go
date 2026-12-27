@@ -57,7 +57,9 @@ type (
 	TimeWindow = spec.TimeWindow
 	When       = spec.When
 	Definition = spec.Definition
-	Settings   = spec.Settings
+	// ResponseCache is the response cache override of a rule.
+	ResponseCache = spec.ResponseCache
+	Settings      = spec.Settings
 )
 
 // DefaultSettings are the settings of a configuration that has no routing: section.
@@ -75,16 +77,18 @@ type Input struct {
 
 // Rule is a rule as shown by the admin API.
 type Rule struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	Enabled       bool       `json:"enabled"`
-	Priority      int        `json:"priority"`
-	Source        string     `json:"source"`
-	When          When       `json:"when"`
-	Use           []string   `json:"use"`
-	IfNotLoaded   string     `json:"if_not_loaded"`
-	Matches       int64      `json:"matches"`
-	LastMatchedAt *time.Time `json:"last_matched_at"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Enabled     bool     `json:"enabled"`
+	Priority    int      `json:"priority"`
+	Source      string   `json:"source"`
+	When        When     `json:"when"`
+	Use         []string `json:"use"`
+	IfNotLoaded string   `json:"if_not_loaded"`
+	// ResponseCache is the rule's override of the response cache settings; nil when it has none.
+	ResponseCache *ResponseCache `json:"response_cache,omitempty"`
+	Matches       int64          `json:"matches"`
+	LastMatchedAt *time.Time     `json:"last_matched_at"`
 }
 
 // RuleSet is GET /admin/api/routing.

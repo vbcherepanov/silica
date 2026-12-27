@@ -29,10 +29,10 @@ const modalLimit = 16 * (gib + gib/2 + gib/2)
 var zoo = map[string]string{
 	"m": "", "vis": wire.KindVisionModel, "emb": wire.KindEmbeddingModel, "emb2": wire.KindEmbeddingModel,
 	"rr": wire.KindRerankModel, "asr": wire.KindASRModel, "tts": wire.KindTTSModel, "tts2": wire.KindTTSModel, "mystery": "",
-	"memb": wire.KindEmbeddingModel,
+	"memb": wire.KindEmbeddingModel, "sep": wire.KindSeparationModel,
 }
 
-var zooIDs = []string{"m", "vis", "emb", "emb2", "rr", "asr", "tts", "tts2", "mystery", "memb"}
+var zooIDs = []string{"m", "vis", "emb", "emb2", "rr", "asr", "tts", "tts2", "mystery", "memb", "sep"}
 
 func zooCaps(id string) (string, *wire.Capabilities) {
 	switch id {
@@ -58,6 +58,10 @@ func zooCaps(id string) (string, *wire.Capabilities) {
 		return wire.KindASRModel, &wire.Capabilities{Operations: []string{wire.OpTranscribe}, ASR: &wire.ASRCaps{
 			SampleRate: 16000, MaxAudioSeconds: 60, MaxAudioBytes: 200, Formats: []string{"wav", "flac", "mp3", "ogg"},
 			Languages: []string{"en", "de"}, LanguageDetection: true, Timestamps: true}}
+	case "sep":
+		return wire.KindSeparationModel, &wire.Capabilities{Operations: []string{wire.OpSeparate}, Separation: &wire.SeparationCaps{
+			SampleRate: 16000, Speakers: 2, MaxAudioSeconds: 60, MaxAudioBytes: 200, Formats: []string{"wav", "flac", "mp3", "ogg"},
+			OutputFormat: "wav", WindowSeconds: 14}}
 	case "tts":
 		return wire.KindTTSModel, &wire.Capabilities{Operations: []string{wire.OpSpeak}, TTS: &wire.TTSCaps{
 			SampleRate: 24000, Voices: []string{"af_heart", "bm_george"}, DefaultVoice: "af_heart", Languages: []string{"en"},
@@ -219,6 +223,11 @@ func multipartBody(t *testing.T, fileName string, file []byte, fields ...formFie
 func (e *modalEnv) transcribe(body, contentType string, opts ...reqOpt) (*http.Response, []byte) {
 	e.t.Helper()
 	return e.post("/v1/audio/transcriptions", body, append([]reqOpt{header("Content-Type", contentType)}, opts...)...)
+}
+
+func (e *modalEnv) separate(body, contentType string, opts ...reqOpt) (*http.Response, []byte) {
+	e.t.Helper()
+	return e.post("/v1/audio/separations", body, append([]reqOpt{header("Content-Type", contentType)}, opts...)...)
 }
 
 func (e *modalEnv) embed(model, extra string, opts ...reqOpt) (*http.Response, []byte) {

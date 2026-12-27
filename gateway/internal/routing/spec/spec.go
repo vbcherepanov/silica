@@ -42,13 +42,23 @@ type When struct {
 	LoadedModel          []string    `json:"loaded_model,omitempty" yaml:"loaded_model,omitempty"`
 }
 
+// ResponseCache overrides the response cache settings for the requests a rule matched; an absent field keeps the
+// global value.
+type ResponseCache struct {
+	Enabled      *bool `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	AllowSampled *bool `json:"allow_sampled,omitempty" yaml:"allow_sampled,omitempty"`
+	// TTL is a Go duration such as "24h".
+	TTL string `json:"ttl,omitempty" yaml:"ttl,omitempty"`
+}
+
 // Definition is the editable part of a rule (request body, config seed, stored form).
 type Definition struct {
-	Name        string   `json:"name" yaml:"name"`
-	Enabled     *bool    `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	When        When     `json:"when" yaml:"when"`
-	Use         []string `json:"use" yaml:"use"`
-	IfNotLoaded string   `json:"if_not_loaded,omitempty" yaml:"if_not_loaded,omitempty"`
+	Name          string         `json:"name" yaml:"name"`
+	Enabled       *bool          `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	When          When           `json:"when" yaml:"when"`
+	Use           []string       `json:"use" yaml:"use"`
+	IfNotLoaded   string         `json:"if_not_loaded,omitempty" yaml:"if_not_loaded,omitempty"`
+	ResponseCache *ResponseCache `json:"response_cache,omitempty" yaml:"response_cache,omitempty"`
 }
 
 // Settings is the routing: section of the configuration.

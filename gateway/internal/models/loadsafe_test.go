@@ -33,9 +33,11 @@ func TestAutoScratchOfAModelWithoutKVCache(t *testing.T) {
 		{"a light run does not lower the probe", rerankScratch, models.Variant{WorkingPeakBytes: 7 * mib}, rerankScratch, true},
 		{"a heavy run raises it", rerankScratch, models.Variant{WorkingPeakBytes: 800 * mib}, 1000 * mib, true},
 		{"without a probe the peak stands", 0, models.Variant{WorkingPeakBytes: 8 * mib}, 10 * mib, true},
-		{"a measured pass replaces the probe", rerankScratch, models.Variant{PassBytes: 200 * mib}, 250 * mib, true},
-		{"a measured pass is not lowered by a light run", rerankScratch, models.Variant{PassBytes: 1000 * mib, WorkingPeakBytes: 7 * mib}, 1250 * mib, true},
-		{"a peak above the pass counts", rerankScratch, models.Variant{PassBytes: 400 * mib, WorkingPeakBytes: 800 * mib}, 1000 * mib, true},
+		{"a measured pass replaces the probe", rerankScratch, models.Variant{PassFit: true, PassBytes: 200 * mib}, 250 * mib, true},
+		{"a measured pass is not lowered by a light run", rerankScratch, models.Variant{PassFit: true, PassBytes: 1000 * mib, WorkingPeakBytes: 7 * mib}, 1250 * mib, true},
+		{"a pass of 0.2.3, charged per token, is not trusted", rerankScratch, models.Variant{PassBytes: 9000 * mib}, rerankScratch, true},
+		{"a pass cut short by the ceiling leaves the probe", rerankScratch, models.Variant{PassFit: true}, rerankScratch, true},
+		{"a peak above the pass counts", rerankScratch, models.Variant{PassFit: true, PassBytes: 400 * mib, WorkingPeakBytes: 800 * mib}, 1000 * mib, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

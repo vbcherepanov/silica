@@ -42,6 +42,8 @@ func (h *Handlers) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		model:   func(j *imageJob) string { return j.req.Model },
 		prepare: checkImageLimits,
 		exec:    execImages,
+		cache:   h.gen.imageCacheSpec,
+		replay:  replayImages,
 	}, w, r)
 }
 
@@ -130,6 +132,9 @@ func execImages(w http.ResponseWriter, run *ModalRun, j *imageJob) (Units, error
 		return Units{}, err
 	}
 	resp := openai.ImageResponse{Created: time.Now().Unix(), Data: data}
+	if storeImages(run, data) && sw == nil {
+		w.Header().Set(HeaderCache, CacheStored)
+	}
 	if sw != nil {
 		if sse.Data(sw, openai.ImageCompleted{Type: openai.ImageCompletedEvent, ImageResponse: resp}) == nil {
 			_ = sw.Done() // a client that vanished after the last event has nothing left to receive
@@ -224,4 +229,56 @@ func discardImage(dir imageDir, path string, log warner) {
 	if err := dir.Discard(path); err != nil && !errors.Is(err, media.ErrOutside) {
 		log.Warn("remove generated image", "path", filepath.Base(path), "error", err.Error())
 	}
+}
+
+// storeImages writes the pictures of a finished request to the response cache, as the raw files that were encoded for
+// the answer, and reports whether they were stored.
+func storeImages(run *ModalRun, data []openai.ImageData) bool {
+	p := run.BeginStore()
+	if p == nil {
+		return false
+	}
+	info := modalInfo{Units: Units{Items: len(data)}}
+	for _, d := range data {
+		raw, err := base64.StdEncoding.DecodeString(d.B64JSON)
+		if err != nil {
+			p.Abort()
+			return false
+		}
+		if _, err := p.Write(raw); err != nil {
+			p.Abort()
+			run.g.logStoreFailure(err)
+			return false
+		}
+		info.Images = append(info.Images, imageInfo{Seed: d.Seed, Bytes: int64(len(raw))})
+	}
+	return run.FinishStore(p, info)
+}
+
+// replayImages answers from stored pictures: the JSON response, or the completed event of an SSE stream.
+func replayImages(w http.ResponseWriter, run *ModalRun, j *imageJob) (Units, error) {
+	v, err := cachedValue(run)
+	if err != nil {
+		return Units{}, err
+	}
+	payload := run.CachePayload()
+	data := make([]openai.ImageData, 0, len(v.Info.Images))
+	for _, img := range v.Info.Images {
+		raw := make([]byte, img.Bytes)
+		if _, err := io.ReadFull(payload, raw); err != nil {
+			run.CacheCorrupt()
+			return Units{}, fmt.Errorf("read a stored image: %w", err)
+		}
+		data = append(data, openai.ImageData{B64JSON: base64.StdEncoding.EncodeToString(raw), Seed: img.Seed})
+	}
+	resp := openai.ImageResponse{Created: time.Now().Unix(), Data: data}
+	if !j.req.Stream {
+		WriteJSON(w, http.StatusOK, resp)
+		return v.Info.Units, nil
+	}
+	sw := sse.New(w)
+	if err := sse.Data(sw, openai.ImageCompleted{Type: openai.ImageCompletedEvent, ImageResponse: resp}); err != nil {
+		return Units{}, err
+	}
+	return v.Info.Units, sw.Done()
 }

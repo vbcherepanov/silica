@@ -26,6 +26,8 @@ type ModalSpec struct {
 	// Prepare runs once the model is leased and checked, before the request touches the engine: it enforces
 	// the capability limits and writes media files. It returns what to run when the request ends.
 	Prepare func(*models.Lease) (release func(), err error)
+	// Cache says how the response cache may serve the request; nil keeps it out of the cache.
+	Cache *CacheSpec
 }
 
 // ModalRun owns the lease, journal record and metrics of one modality request.
@@ -36,6 +38,8 @@ type ModalRun struct {
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	lease   *models.Lease
+	// kind is the kind of the leased model; it outlives a lease that TakeLease handed over.
+	kind    string
 	rec     RequestRecord
 	release func()
 	once    sync.Once
@@ -44,7 +48,11 @@ type ModalRun struct {
 	firstOut time.Time
 
 	// Model is the canonical id of the model that serves the request.
-	Model   string
+	Model string
+	// modelID is the canonical id of the model; cache is the response cache state of the request, nil when the
+	// cache is not involved.
+	modelID string
+	cache   *runCache
 	units   Units
 	failure error
 	done    bool
@@ -70,6 +78,8 @@ func (g *Generator) StartModal(parent context.Context, spec ModalSpec) (*ModalRu
 	}
 	r.rec = g.journal.Begin(spec.ID, spec.Model, spec.Route, spec.Stream)
 	r.rec.Authed(TokenIDOf(parent), ClientOf(parent))
+	r.cache = g.newRunCache(ctx, spec.Cache, nil)
+	defer r.cache.releaseOnPanic()
 	if err := r.acquire(grant, canon); err != nil {
 		r.failure = err
 		r.Close()
@@ -92,6 +102,16 @@ func (r *ModalRun) acquire(grant *tokens.Grant, canon func(string) string) error
 	if err := r.preflight(name); err != nil {
 		return err
 	}
+	if cached, err := g.interceptResolved(r.cache, name); err != nil {
+		return err
+	} else if cached != nil {
+		r.modelID, r.Model = r.cache.modelID, r.cache.modelID
+		if info, ok := g.models.Names()[r.modelID]; ok {
+			r.rec.Modality(info.Kind)
+		}
+		r.rec.Routed(r.Model, "")
+		return nil
+	}
 	lease, err := g.models.Acquire(r.ctx, name)
 	if err != nil {
 		if errors.Is(err, ErrRequestTimeout) {
@@ -99,7 +119,7 @@ func (r *ModalRun) acquire(grant *tokens.Grant, canon func(string) string) error
 		}
 		return err
 	}
-	r.lease, r.Model = lease, lease.ModelID
+	r.lease, r.Model, r.modelID, r.kind = lease, lease.ModelID, lease.ModelID, lease.Kind
 	if allow != nil && !allow(lease.ModelID) {
 		return RejectionError(grant.RejectModel())
 	}
@@ -118,6 +138,14 @@ func (r *ModalRun) acquire(grant *tokens.Grant, canon func(string) string) error
 	return nil
 }
 
+// TakeLease hands the lease over to the caller, who must release it; Close leaves it alone from then on. A
+// request that holds its model for a long time and gives it back in between uses it to manage the lease itself.
+func (r *ModalRun) TakeLease() *models.Lease {
+	l := r.lease
+	r.lease = nil
+	return l
+}
+
 // Context is the request context (deadline and client disconnect).
 func (r *ModalRun) Context() context.Context { return r.ctx }
 
@@ -134,7 +162,10 @@ func (r *ModalRun) Kind() string { return r.lease.Kind }
 func (r *ModalRun) ID() string { return r.spec.ID }
 
 // SetHeaders adds the X-Silica-Model response header.
-func (r *ModalRun) SetHeaders(h http.Header) { h.Set(HeaderModel, r.lease.ModelID) }
+func (r *ModalRun) SetHeaders(h http.Header) {
+	h.Set(HeaderModel, r.modelID)
+	r.cache.setHeader(h)
+}
 
 // Done records a successful request with what it processed.
 func (r *ModalRun) Done(u Units) {
@@ -171,7 +202,13 @@ func (r *ModalRun) Close() {
 }
 
 func (r *ModalRun) finalize() {
-	out := Outcome{State: StateDone, FinishReason: "stop", PromptTokens: r.units.InputTokens, Units: r.units}
+	r.cache.close()
+	out := Outcome{State: StateDone, FinishReason: "stop", PromptTokens: r.units.InputTokens, Units: r.units, Cache: r.cache.journalState()}
+	if r.cache.isHit() {
+		out.State = StateCached
+		r.rec.Finish(r.cacheOutcome(out))
+		return
+	}
 	switch {
 	case r.failure != nil && errors.Is(r.failure, context.Canceled):
 		out.State, out.FinishReason = StateCancelled, "abort"
@@ -183,8 +220,8 @@ func (r *ModalRun) finalize() {
 	r.rec.Finish(out)
 	// A request refused before it got a lease (queue full, no memory, wrong kind) is counted too, under no kind.
 	kind := models.KindUnknown
-	if r.lease != nil {
-		kind = r.lease.Kind
+	if r.kind != "" {
+		kind = r.kind
 	}
 	r.g.met.Modal(metrics.ModalRequest{
 		Route: r.spec.Route, Kind: kind, Model: r.Model, Outcome: modalOutcome(out.State),

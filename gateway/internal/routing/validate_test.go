@@ -35,6 +35,8 @@ func TestValidationReportsFieldPaths(t *testing.T) {
 		{"only from", Definition{Name: "x", Use: []string{"a"}, When: When{Time: &TimeWindow{From: "09:00"}}}, "when.time"},
 		{"bad clock", Definition{Name: "x", Use: []string{"a"}, When: When{Time: &TimeWindow{From: "9am", To: "17:00"}}}, "when.time.from"},
 		{"equal clock", Definition{Name: "x", Use: []string{"a"}, When: When{Time: &TimeWindow{From: "09:00", To: "09:00"}}}, "when.time"},
+		{"bad cache ttl", Definition{Name: "x", Use: []string{"a"}, ResponseCache: &ResponseCache{TTL: "soon"}}, "response_cache.ttl"},
+		{"negative cache ttl", Definition{Name: "x", Use: []string{"a"}, ResponseCache: &ResponseCache{TTL: "-1h"}}, "response_cache.ttl"},
 		{"empty time", Definition{Name: "x", Use: []string{"a"}, When: When{Time: &TimeWindow{}}}, "when.time"},
 	}
 	for _, tc := range cases {

@@ -60,6 +60,8 @@ func (h *Handlers) speech(w http.ResponseWriter, r *http.Request) {
 		model:   func(j *speechJob) string { return j.req.Model },
 		prepare: stageSpeech,
 		exec:    execSpeech,
+		cache:   h.gen.speechCacheSpec,
+		replay:  replaySpeech,
 	}, w, r)
 }
 
@@ -255,8 +257,10 @@ func execSpeech(w http.ResponseWriter, run *ModalRun, j *speechJob) (Units, erro
 	}
 	defer sp.Close()
 	out := &speechOutput{w: w, dir: run.Client().Media(), log: run.g.log, wav: !j.params.PCM && !j.params.SSE, sse: j.params.SSE,
+		engineWAV: j.format == wire.FormatWAV, capture: newPCMCapture(run.BeginStore()),
 		onAudio: func() { run.FirstOutput(); run.Touch() }}
 	defer out.cleanup()
+	defer out.capture.abort()
 	end, err := out.pump(run.Context(), sp)
 	if err != nil {
 		if out.sw != nil {
@@ -271,7 +275,9 @@ func execSpeech(w http.ResponseWriter, run *ModalRun, j *speechJob) (Units, erro
 			return Units{}, err
 		}
 	}
-	return Units{Items: 1, Chars: end.Chars, AudioOutSeconds: end.DurationS}, nil
+	units := Units{Items: 1, Chars: end.Chars, AudioOutSeconds: end.DurationS}
+	out.capture.commit(run, modalInfo{Units: units, Rate: out.rate})
+	return units, nil
 }
 
 // speechOutput turns the engine's audio frames into the HTTP response.
@@ -285,6 +291,10 @@ type speechOutput struct {
 	sw  *sse.Writer
 	// onAudio runs after every piece of audio that went out; the first call is the time to first audio.
 	onAudio func()
+	// engineWAV is true when the engine returns a WAV file; false when it returns raw PCM16.
+	engineWAV bool
+	// capture receives the raw PCM16 of the answer for the response cache; nil when it is not stored.
+	capture *pcmCapture
 
 	path    string
 	file    *os.File
@@ -357,6 +367,7 @@ func (o *speechOutput) chunk(e wire.AudioChunk) error {
 		return fmt.Errorf("%w: reading an audio chunk: %w", engine.ErrUnexpectedReply, err)
 	}
 	o.written += e.Length
+	o.capture.write(buf)
 	return o.emit(buf, 0)
 }
 
@@ -376,6 +387,7 @@ func (o *speechOutput) finish(e wire.AudioEnd) error {
 			return fmt.Errorf("%w: reading the audio file: %w", engine.ErrUnexpectedReply, err)
 		}
 		o.written = e.Bytes
+		o.capturePCM(buf)
 		return o.emit(buf, e.Bytes)
 	}
 	if o.written != e.Bytes {
@@ -438,8 +450,10 @@ const (
 	headerSampleFormat = "X-Audio-Sample-Format"
 )
 
-func (o *speechOutput) audioHeaders(h http.Header) {
-	h.Set(headerSampleRate, strconv.Itoa(o.rate))
+func (o *speechOutput) audioHeaders(h http.Header) { setAudioHeaders(h, o.rate) }
+
+func setAudioHeaders(h http.Header, rate int) {
+	h.Set(headerSampleRate, strconv.Itoa(rate))
 	h.Set(headerChannels, strconv.Itoa(monoChannels))
 	h.Set(headerSampleFormat, openai.SpeechSampleFormat)
 }

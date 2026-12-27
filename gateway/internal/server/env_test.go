@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/vbcherepanov/silica/gateway/internal/config"
 	"github.com/vbcherepanov/silica/gateway/internal/engine"
 	"github.com/vbcherepanov/silica/gateway/internal/enginetest"
+	"github.com/vbcherepanov/silica/gateway/internal/live"
 	"github.com/vbcherepanov/silica/gateway/internal/media"
 	"github.com/vbcherepanov/silica/gateway/internal/models"
 	"github.com/vbcherepanov/silica/gateway/internal/server"
@@ -55,6 +57,9 @@ type envOptions struct {
 	// physical is the physical memory of the machine the server sees (default 64 GiB) and volume the size of
 	// the volume its models directory is on (default testVolumeBytes).
 	physical, volume int64
+	// liveClock and liveTiming replace the clock and the timeouts of the live transcription sockets.
+	liveClock  live.Clock
+	liveTiming live.Timing
 }
 
 type env struct {
@@ -65,7 +70,13 @@ type env struct {
 	as   *httptest.Server
 	cfg  config.Config
 	root string
+	// engineID is the identity of the installed engine the response cache keys on; setEngine changes it.
+	engineID atomic.Pointer[string]
+	// enginePython is the interpreter the response cache last asked the engine identity for.
+	enginePython atomic.Pointer[string]
 }
+
+func (e *env) setEngine(id string) { e.engineID.Store(&id) }
 
 func mkModelDir(t testing.TB, root, name string) string {
 	t.Helper()
@@ -125,9 +136,16 @@ func newEnv(t *testing.T, o envOptions) *env {
 	disk := func(string) (sysinfo.DiskSpace, error) {
 		return sysinfo.DiskSpace{TotalBytes: o.volume, FreeBytes: o.volume}, nil
 	}
+	e := &env{t: t, fake: fake, cfg: cfg, root: root}
+	e.setEngine("engine-1")
 	srv, err := server.New(server.Options{System: system, Disk: disk,
+		EngineIdentity: func(python string) (string, error) {
+			e.enginePython.Store(&python)
+			return *e.engineID.Load(), nil
+		},
 		Config: cfg, Version: "test-1.2.3", MemoryLimit: o.limit, Host: sysinfo.Host{Chip: "Test Chip", MemoryTotalBytes: o.physical},
 		Launcher: supervisorFor(t, fake, o.mediaMax), Prober: o.prober, Log: logger(o.logOut),
+		LiveClock: o.liveClock, LiveTiming: o.liveTiming,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +153,7 @@ func newEnv(t *testing.T, o envOptions) *env {
 	srv.Start()
 	ts := httptest.NewServer(srv.Handler)
 	as := httptest.NewServer(srv.AdminHandler)
-	e := &env{t: t, fake: fake, srv: srv, ts: ts, as: as, cfg: cfg, root: root}
+	e.srv, e.ts, e.as = srv, ts, as
 	t.Cleanup(func() {
 		ts.CloseClientConnections()
 		as.CloseClientConnections()

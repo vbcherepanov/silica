@@ -45,7 +45,7 @@ func (f FitEstimate) Verdict() FitVerdict {
 // configured default KV budget, else the budget derived from cost (the per-token figure of its
 // config.json, see ParseKV) and modelLen (its max_position_embeddings, 0 when unknown) by the formula of a
 // local model, so the estimate equals what the model reserves once it is downloaded. kind is chat, vision,
-// embedding, rerank, asr, tts or image; an empty kind is treated as chat.
+// embedding, rerank, asr, tts, image or separation; an empty kind is treated as chat.
 func (m *Manager) EstimateFit(kind string, weightsBytes int64, cost KVCost, modelLen int) FitEstimate {
 	m.mu.Lock()
 	defer m.mu.Unlock()

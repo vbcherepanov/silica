@@ -96,6 +96,7 @@ func TestDecodeEvent(t *testing.T) {
 		{"audio end", `{"ev":"audio_end","id":"x","path":"/m/a","format":"wav"}`, EvAudioEnd},
 		{"cancelled", `{"ev":"cancelled","id":"x"}`, EvCancelled},
 		{"image progress", `{"ev":"image_progress","id":"x","image":0,"step":1,"steps":4}`, EvImageProgress},
+		{"separated", `{"ev":"separated","id":"x","sources":[{"speaker":0,"path":"/m/a.wav","samples":8,"bytes":60,"rms":0.1,"active_seconds":1.5}],"sample_rate":16000,"format":"wav","duration_s":1.5,"gain":0.5,"overlap":{"detected":null,"basis":"stream_correlation","segments":[],"overlap_seconds":0,"both_active_seconds":0,"median_correlation":null},"usage":{"audio_seconds":1.5},"timing":{}}`, EvSeparated},
 		{"images", `{"ev":"images","id":"x","images":[{"path":"/m/a.png","width":8,"height":8,"seed":1,"bytes":10}],"timing":{}}`, EvImages},
 	}
 	for _, tc := range tests {

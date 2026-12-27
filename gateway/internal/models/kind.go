@@ -40,17 +40,22 @@ func (e *WrongKindError) Is(target error) bool { return target == ErrWrongKind }
 // Need is the set of model kinds a request can be served by.
 type Need struct {
 	Kinds []string
+	// Live asks for a model that serves live transcription (asr.live in its capabilities). A model whose
+	// capabilities are not known yet is accepted: they are checked again when the engine reports them.
+	Live bool
 }
 
 // Needs of the routes.
 var (
-	NeedChat      = Need{Kinds: []string{wire.KindChatModel, wire.KindVisionModel}}
-	NeedVision    = Need{Kinds: []string{wire.KindVisionModel}}
-	NeedEmbedding = Need{Kinds: []string{wire.KindEmbeddingModel}}
-	NeedRerank    = Need{Kinds: []string{wire.KindRerankModel}}
-	NeedASR       = Need{Kinds: []string{wire.KindASRModel}}
-	NeedTTS       = Need{Kinds: []string{wire.KindTTSModel}}
-	NeedImage     = Need{Kinds: []string{wire.KindImageModel}}
+	NeedChat       = Need{Kinds: []string{wire.KindChatModel, wire.KindVisionModel}}
+	NeedVision     = Need{Kinds: []string{wire.KindVisionModel}}
+	NeedEmbedding  = Need{Kinds: []string{wire.KindEmbeddingModel}}
+	NeedRerank     = Need{Kinds: []string{wire.KindRerankModel}}
+	NeedASR        = Need{Kinds: []string{wire.KindASRModel}}
+	NeedLiveASR    = Need{Kinds: []string{wire.KindASRModel}, Live: true}
+	NeedTTS        = Need{Kinds: []string{wire.KindTTSModel}}
+	NeedImage      = Need{Kinds: []string{wire.KindImageModel}}
+	NeedSeparation = Need{Kinds: []string{wire.KindSeparationModel}}
 )
 
 // Accepts reports whether a model of this kind can serve the request. A model whose kind is not known
@@ -141,11 +146,11 @@ func (m *Manager) shortlist(name string, need Need) (shortlist, error) {
 		return shortlist{}, rerr
 	}
 	out := shortlist{}
-	if rerr == nil && need.Accepts(kindLocked(e)) && (kindLocked(e) != "" || !need.strict()) {
+	if rerr == nil && need.Accepts(kindLocked(e)) && (kindLocked(e) != "" || !need.strict()) && !need.Live {
 		out.defaultFits, out.defaultID = true, e.spec.ID
 	}
 	out.ranked = m.rankedLocked(need)
-	if d := m.needDefaultLocked(need); d != "" {
+	if d := m.needDefaultLocked(need); d != "" && !need.Live {
 		out.ranked = slices.Insert(slices.DeleteFunc(out.ranked, func(id string) bool { return id == d }), 0, d)
 	}
 	return out, nil
@@ -158,6 +163,9 @@ func (n Need) strict() bool { return !slices.Contains(n.Kinds, wire.KindChatMode
 // rankedLocked lists the ids of the models that can serve need: ready ones of a known kind first, then
 // the other known ones, then those whose kind is not known yet.
 func (m *Manager) rankedLocked(need Need) []string {
+	if need.Live {
+		return m.rankedLiveLocked(need)
+	}
 	var ready, known, unknown []string
 	for _, e := range m.entries {
 		k := kindLocked(e)
@@ -182,4 +190,53 @@ func (m *Manager) needDefaultLocked(need Need) string {
 		}
 	}
 	return ""
+}
+
+// liveFits reports whether the entry may serve a live request: its capabilities say so or are not known yet.
+func (n Need) liveFits(e *entry) bool {
+	return !n.Live || e.modal == nil || e.modal.ServesLive()
+}
+
+// rankedLiveLocked lists the models that can serve a live need: a ready streaming model first, then a ready
+// model that re-transcribes, then the ones that are not ready in the same order, then the ones whose
+// capabilities are not known yet. Ties are broken by id so the choice is stable.
+func (m *Manager) rankedLiveLocked(need Need) []string {
+	const (
+		unknownCaps = 4
+		unknownKind = 5
+	)
+	type ranked struct {
+		id   string
+		rank int
+	}
+	var out []ranked
+	for _, e := range m.entries {
+		if !need.Accepts(kindLocked(e)) || e.unavailable != "" || !need.liveFits(e) {
+			continue
+		}
+		rank := unknownCaps
+		if kindLocked(e) == "" {
+			rank = unknownKind
+		} else if e.modal != nil {
+			rank = 0
+			if !e.modal.ASR.Live.Incremental {
+				rank++
+			}
+			if e.state != StateReady {
+				rank += 2
+			}
+		}
+		out = append(out, ranked{e.spec.ID, rank})
+	}
+	slices.SortFunc(out, func(a, b ranked) int {
+		if a.rank != b.rank {
+			return a.rank - b.rank
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	ids := make([]string, len(out))
+	for i, r := range out {
+		ids[i] = r.id
+	}
+	return ids
 }

@@ -59,7 +59,7 @@ type ModelLimits struct {
 	KVBudget     int64
 	KVSource     string
 	// Kind is the model kind, empty while unknown; Scratch is true when KVBudget is the working-memory
-	// budget of a model without a KV cache (embedding, rerank, asr, tts).
+	// budget of a model without a KV cache (embedding, rerank, asr, tts, separation).
 	Kind    string
 	Scratch bool
 	// KVLimitedByCap is true when the memory cap forced the KV budget below its configured value.

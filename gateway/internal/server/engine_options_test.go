@@ -74,7 +74,7 @@ func TestEngineOptionsUnsetShowEngineDefaultsAndPassNothing(t *testing.T) {
 	}
 	args := e.fake.Last("m").Spec.Args()
 	for _, flag := range []string{"--compute-dtype", "--vision-dtype", "--moe-active-experts", "--moe-rescale", "--draft", "--draft-seeded", "--no-draft-seeded", "--thinking-budget",
-		"--fast-path", "--no-fast-path", "--mtp-sampling", "--mtp-draft-vocab", "--mtp-wide-verify", "--no-mtp-wide-verify", "--vision-prefill-tokens", "--vision-checkpoint-tokens", "--vision-prefill-rows"} {
+		"--fast-path", "--no-fast-path", "--mtp-sampling", "--mtp-draft-vocab", "--mtp-wide-verify", "--no-mtp-wide-verify", "--vision-prefill-tokens", "--vision-checkpoint-tokens", "--vision-prefill-rows", "--fast-path-decode", "--no-fast-path-decode", "--fast-path-hyper", "--no-fast-path-hyper", "--decode-eval-stride"} {
 		if slices.Contains(args, flag) {
 			t.Errorf("unset option passed: %s in %v", flag, args)
 		}
@@ -82,9 +82,9 @@ func TestEngineOptionsUnsetShowEngineDefaultsAndPassNothing(t *testing.T) {
 	_, body := e.get("/admin/api/models")
 	want := map[string]any{"compute_dtype": "auto", "vision_dtype": "auto", "moe_active_experts": nil, "moe_rescale": "none", "draft": "lookup", "draft_seeded": false, "thinking_budget": nil, "set": []any{},
 		"fast_path": true, "mtp_sampling": "speculative", "mtp_draft_vocab": "full", "mtp_wide_verify": true, "qsa_prealloc_index": true,
-		"mtp_head_prefill": true, "mtp_cost_recovery": true, "mtp_seeded": true, "ngram_scales_bytes": 0, "ngram_resident_scales_auto": false,
+		"mtp_head_prefill": true, "mtp_cost_recovery": true, "mtp_warmup": true, "ngram_host_ids": true, "mtp_depth_cost": "per_width", "mtp_seeded": true, "ngram_scales_bytes": 0, "ngram_resident_scales_auto": false,
 		"offload": "off", "offload_auto": false, "offload_available": false, "offload_cache_bytes": 0, "vision_prefill_plain": true, "ngram_readahead": true, "ngram_resident_scales": true,
-		"vision_prefill_tokens": 2048, "vision_prefill_tokens_auto": true, "vision_checkpoint_tokens": 2048, "vision_checkpoint_tokens_auto": true, "vision_prefill_rows": 2}
+		"vision_prefill_tokens": 2048, "vision_prefill_tokens_auto": true, "vision_checkpoint_tokens": 2048, "vision_checkpoint_tokens_auto": true, "vision_prefill_rows": 2, "fast_path_decode": true, "fast_path_hyper": true, "decode_eval_stride": 1, "decode_eval_stride_auto": true}
 	var list struct {
 		Models []struct {
 			Options map[string]any `json:"engine_options"`

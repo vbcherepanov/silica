@@ -21,7 +21,7 @@ type ModelView struct {
 	State     string   `json:"state"`
 	Pinned    bool     `json:"pinned"`
 	IsDefault bool     `json:"is_default"`
-	// DefaultFor lists the kinds this model is the default for: chat, vision, embedding, rerank, asr, tts, image.
+	// DefaultFor lists the kinds this model is the default for: chat, vision, embedding, rerank, asr, tts, image, separation.
 	DefaultFor []string `json:"default_for"`
 	// InterpreterSetting is the setting that picks the engine interpreter: models[].python, engine.python_by_kind.<kind> or engine.python.
 	InterpreterSetting string  `json:"interpreter_setting"`
@@ -51,16 +51,19 @@ type ModelView struct {
 	MaxNumSeqs    int   `json:"max_num_seqs"`
 	// Options are the dtype and mixture-of-experts options of the engine, with the engine defaults filled in
 	// where nothing is set; Set lists the ones that are passed to the engine.
-	Options         EngineOptionsView   `json:"engine_options"`
-	IdleTTLMS       int64               `json:"idle_ttl_ms"`
-	LoadedAt        *time.Time          `json:"loaded_at"`
-	LastUsedAt      *time.Time          `json:"last_used_at"`
-	LoadMS          float64             `json:"load_ms"`
-	Inflight        int                 `json:"inflight"`
+	Options    EngineOptionsView `json:"engine_options"`
+	IdleTTLMS  int64             `json:"idle_ttl_ms"`
+	LoadedAt   *time.Time        `json:"loaded_at"`
+	LastUsedAt *time.Time        `json:"last_used_at"`
+	LoadMS     float64           `json:"load_ms"`
+	Inflight   int               `json:"inflight"`
+	// LiveSessions is the number of live transcription sockets open on the model; they hold no lease while idle,
+	// so they are not part of inflight.
+	LiveSessions    int                 `json:"live_sessions"`
 	Waiting         int                 `json:"waiting"`
 	TokensPerSecond float64             `json:"tokens_per_second"`
 	Capabilities    models.Capabilities `json:"capabilities"`
-	// Kind is chat, vision, embedding, rerank, asr, tts, or unknown until the model is configured with a
+	// Kind is chat, vision, embedding, rerank, asr, tts, image, separation, or unknown until the model is configured with a
 	// kind or loaded once; Modality is the capability object the engine reported (null before the first load).
 	Kind     string             `json:"kind"`
 	Modality *wire.Capabilities `json:"modality"`
@@ -84,10 +87,13 @@ type EngineOptionsView struct {
 	FastPath            bool   `json:"fast_path"`
 	MtpSampling         string `json:"mtp_sampling"`
 	MtpDraftVocab       string `json:"mtp_draft_vocab"`
+	MtpDepthCost        string `json:"mtp_depth_cost"`
 	MtpWideVerify       bool   `json:"mtp_wide_verify"`
 	QsaPreallocIndex    bool   `json:"qsa_prealloc_index"`
 	MtpHeadPrefill      bool   `json:"mtp_head_prefill"`
 	MtpCostRecovery     bool   `json:"mtp_cost_recovery"`
+	MtpWarmup           bool   `json:"mtp_warmup"`
+	NgramHostIds        bool   `json:"ngram_host_ids"`
 	MtpSeeded           bool   `json:"mtp_seeded"`
 	VisionPrefillPlain  bool   `json:"vision_prefill_plain"`
 	NgramReadahead      bool   `json:"ngram_readahead"`
@@ -110,6 +116,12 @@ type EngineOptionsView struct {
 	VisionCheckpointTokens     int  `json:"vision_checkpoint_tokens"`
 	VisionCheckpointTokensAuto bool `json:"vision_checkpoint_tokens_auto"`
 	VisionPrefillRows          int  `json:"vision_prefill_rows"`
+	// FastPathDecode is the Qwen4 decode and verify pass on merged weights; DecodeEvalStride is the layers between
+	// hand-offs of queued GPU work (1 while auto).
+	FastPathDecode       bool `json:"fast_path_decode"`
+	FastPathHyper        bool `json:"fast_path_hyper"`
+	DecodeEvalStride     int  `json:"decode_eval_stride"`
+	DecodeEvalStrideAuto bool `json:"decode_eval_stride_auto"`
 	// Set names the options that are passed to the engine, in the engine's flag spelling.
 	Set []string `json:"set"`
 }
@@ -145,13 +157,16 @@ func newEngineOptionsView(o models.EngineOptions) EngineOptionsView {
 		{"moe-active-experts", o.MoeActiveExperts > 0}, {"moe-rescale", o.MoeRescale != ""},
 		{"offload", o.Offload.Mode != ""}, {"offload-cache-bytes", o.Offload.CacheBytes > 0},
 		{"draft", o.Draft != ""}, {"draft-seeded", o.DraftSeeded != nil}, {"thinking-budget", o.ThinkingBudget != nil},
-		{"fast-path", o.FastPath != nil}, {"mtp-sampling", t.MtpSampling != ""}, {"mtp-draft-vocab", t.MtpDraftVocab != ""},
+		{"fast-path", o.FastPath != nil}, {"mtp-sampling", t.MtpSampling != ""}, {"mtp-draft-vocab", t.MtpDraftVocab != ""}, {"mtp-depth-cost", t.MtpDepthCost != ""},
 		{"mtp-wide-verify", t.MtpWideVerify != nil}, {"qsa-prealloc-index", t.QsaPreallocIndex != nil},
-		{"mtp-head-prefill", t.MtpHeadPrefill != nil}, {"mtp-cost-recovery", t.MtpCostRecovery != nil}, {"mtp-seeded", t.MtpSeeded != nil}, {"vision-prefill-plain", t.VisionPrefillPlain != nil},
+		{"mtp-head-prefill", t.MtpHeadPrefill != nil}, {"mtp-cost-recovery", t.MtpCostRecovery != nil}, {"mtp-warmup", t.MtpWarmup != nil}, {"ngram-host-ids", t.NgramHostIds != nil}, {"mtp-seeded", t.MtpSeeded != nil}, {"vision-prefill-plain", t.VisionPrefillPlain != nil},
 		{"ngram-readahead", t.NgramReadahead != nil}, {"ngram-resident-scales", t.NgramResidentScales != nil},
 		{"vision-prefill-tokens", t.VisionPrefillTokens.Explicit()},
 		{"vision-checkpoint-tokens", t.VisionCheckpointTokens != nil && *t.VisionCheckpointTokens != wire.TokenStepAuto},
 		{"vision-prefill-rows", t.VisionPrefillRows > 0},
+		{"fast-path-decode", t.FastPathDecode != nil},
+		{"fast-path-hyper", t.FastPathHyper != nil},
+		{"decode-eval-stride", t.DecodeEvalStride.Explicit()},
 	} {
 		if opt.set {
 			v.Set = append(v.Set, opt.flag)
@@ -174,12 +189,20 @@ func fillTuning(v *EngineOptionsView, o models.EngineOptions) {
 	v.MtpWideVerify, v.QsaPreallocIndex = on(t.MtpWideVerify, wire.DefaultMtpWideVerify), on(t.QsaPreallocIndex, wire.DefaultQsaPreallocIndex)
 	v.MtpHeadPrefill, v.VisionPrefillPlain = on(t.MtpHeadPrefill, wire.DefaultMtpHeadPrefill), on(t.VisionPrefillPlain, wire.DefaultVisionPrefillPlain)
 	v.MtpCostRecovery, v.MtpSeeded = on(t.MtpCostRecovery, wire.DefaultMtpCostRecovery), on(t.MtpSeeded, wire.DefaultMtpSeeded)
+	v.MtpDepthCost = cmp.Or(t.MtpDepthCost, wire.DefaultMtpDepthCost)
+	v.MtpWarmup, v.NgramHostIds = on(t.MtpWarmup, wire.DefaultMtpWarmup), on(t.NgramHostIds, wire.DefaultNgramHostIds)
 	v.NgramReadahead, v.NgramResidentScales = on(t.NgramReadahead, wire.DefaultNgramReadahead), on(t.NgramResidentScales, wire.DefaultNgramResidentScales)
 	v.VisionPrefillTokens, v.VisionPrefillTokensAuto = wire.DefaultVisionPrefillTokens, true
 	if t.VisionPrefillTokens.Explicit() {
 		v.VisionPrefillTokens, v.VisionPrefillTokensAuto = int(t.VisionPrefillTokens), false
 	}
 	v.VisionPrefillRows = cmp.Or(t.VisionPrefillRows, wire.DefaultVisionPrefillRows)
+	v.FastPathDecode = on(t.FastPathDecode, wire.DefaultFastPathDecode)
+	v.FastPathHyper = on(t.FastPathHyper, wire.DefaultFastPathHyper)
+	v.DecodeEvalStride, v.DecodeEvalStrideAuto = wire.AutoDecodeEvalStride, true
+	if t.DecodeEvalStride.Explicit() {
+		v.DecodeEvalStride, v.DecodeEvalStrideAuto = int(t.DecodeEvalStride), false
+	}
 	v.VisionCheckpointTokens, v.VisionCheckpointTokensAuto = wire.DefaultVisionCheckpointTokens, true
 	if c := t.VisionCheckpointTokens; c != nil && *c != wire.TokenStepAuto {
 		v.VisionCheckpointTokens, v.VisionCheckpointTokensAuto = int(*c), false

@@ -24,6 +24,8 @@ const (
 	DefaultVoicesBodyLimit Size = 32 * mib
 	// DefaultImagesBodyLimit is the body limit of an image generation request (a prompt and a few numbers).
 	DefaultImagesBodyLimit Size = 1 * mib
+	// DefaultSeparationsBodyLimit leaves room for the engine's default audio limit (100 MiB) plus multipart framing.
+	DefaultSeparationsBodyLimit Size = 128 * mib
 	// Voice store defaults.
 	DefaultVoicesPerToken     = 20
 	DefaultVoiceBytesPerToken = 64 * mib
@@ -49,6 +51,7 @@ type BodyLimits struct {
 	Speech         Size `yaml:"speech"`
 	Voices         Size `yaml:"voices"`
 	Images         Size `yaml:"images"`
+	Separations    Size `yaml:"separations"`
 }
 
 // RemoteImages configures fetching http(s) image URLs of chat requests; off by default.
@@ -66,11 +69,16 @@ type VisionTuning struct {
 	// MtpSampling (speculative or match) and MtpDraftVocab (full or short) are the MTP head's modes.
 	MtpSampling   string `yaml:"mtp_sampling"`
 	MtpDraftVocab string `yaml:"mtp_draft_vocab"`
+	// MtpDepthCost (per_width or legacy) is how the draft policy prices a pass.
+	MtpDepthCost  string `yaml:"mtp_depth_cost"`
 	MtpWideVerify *bool  `yaml:"mtp_wide_verify"`
 	// QsaPreallocIndex, MtpHeadPrefill, MtpCostRecovery, MtpSeeded, VisionPrefillPlain, NgramReadahead and NgramResidentScales are booleans.
-	QsaPreallocIndex    *bool `yaml:"qsa_prealloc_index"`
-	MtpHeadPrefill      *bool `yaml:"mtp_head_prefill"`
-	MtpCostRecovery     *bool `yaml:"mtp_cost_recovery"`
+	QsaPreallocIndex *bool `yaml:"qsa_prealloc_index"`
+	MtpHeadPrefill   *bool `yaml:"mtp_head_prefill"`
+	MtpCostRecovery  *bool `yaml:"mtp_cost_recovery"`
+	// MtpWarmup (compile every verify width at load) and NgramHostIds (n-gram rows of a decode step on the host) are booleans.
+	MtpWarmup           *bool `yaml:"mtp_warmup"`
+	NgramHostIds        *bool `yaml:"ngram_host_ids"`
 	MtpSeeded           *bool `yaml:"mtp_seeded"`
 	VisionPrefillPlain  *bool `yaml:"vision_prefill_plain"`
 	NgramReadahead      *bool `yaml:"ngram_readahead"`
@@ -81,6 +89,14 @@ type VisionTuning struct {
 	VisionPrefillTokens    wire.TokenStep  `yaml:"vision_prefill_tokens"`
 	VisionCheckpointTokens *wire.TokenStep `yaml:"vision_checkpoint_tokens"`
 	VisionPrefillRows      int             `yaml:"vision_prefill_rows"`
+	// FastPathDecode is a boolean (Qwen4 decode and verify on the merged weights of the fast path); DecodeEvalStride
+	// is auto or at least 1 (layers between hand-offs of queued work to the GPU; auto is 1 until a measurement picks
+	// one). Unset and auto leave the value to the engine.
+	FastPathDecode *bool `yaml:"fast_path_decode"`
+	// FastPathHyper is a boolean (the hyper-connections of that pass as Metal kernels, checked at load); it is
+	// independent of FastPathDecode.
+	FastPathHyper    *bool          `yaml:"fast_path_hyper"`
+	DecodeEvalStride wire.TokenStep `yaml:"decode_eval_stride"`
 }
 
 // ModalEngine are the engine options of the non-chat kinds; 0 keeps the engine default.
@@ -95,6 +111,8 @@ type ModalEngine struct {
 	MaxAudioBytes   Size  `yaml:"max_audio_bytes"`
 	MaxVideoBytes   Size  `yaml:"max_video_bytes"`
 	MaxTTSChars     int   `yaml:"max_tts_chars"`
+	// SeparationWindowBytes is the working memory of one pass of a separation model; 0 keeps the engine default.
+	SeparationWindowBytes Size `yaml:"separation_window_bytes"`
 	// VisionDtype (auto, float16 or native) is the default of vision models; empty keeps the engine default.
 	VisionDtype string `yaml:"vision_dtype"`
 	// VisionTuning is the default of vision models' prefill, checkpoint, n-gram and MTP options.
@@ -127,7 +145,7 @@ func defaultBodyLimits() BodyLimits {
 	return BodyLimits{
 		Default: DefaultBodyLimit, Chat: DefaultChatBodyLimit, Embeddings: DefaultEmbeddingsBodyLimit,
 		Rerank: DefaultRerankBodyLimit, Transcriptions: DefaultTranscriptionsBodyLimit, Speech: DefaultSpeechBodyLimit,
-		Voices: DefaultVoicesBodyLimit, Images: DefaultImagesBodyLimit,
+		Voices: DefaultVoicesBodyLimit, Images: DefaultImagesBodyLimit, Separations: DefaultSeparationsBodyLimit,
 	}
 }
 
@@ -167,6 +185,7 @@ func (c *Config) validateModalities() error {
 		{"server.body_limits.embeddings", c.Server.BodyLimits.Embeddings}, {"server.body_limits.rerank", c.Server.BodyLimits.Rerank},
 		{"server.body_limits.transcriptions", c.Server.BodyLimits.Transcriptions}, {"server.body_limits.speech", c.Server.BodyLimits.Speech},
 		{"server.body_limits.voices", c.Server.BodyLimits.Voices}, {"server.body_limits.images", c.Server.BodyLimits.Images},
+		{"server.body_limits.separations", c.Server.BodyLimits.Separations},
 	}
 	for _, l := range limits {
 		if l.v <= 0 {
@@ -192,7 +211,7 @@ func (c *Config) validateModalities() error {
 		"max_batch": int64(e.MaxBatch), "max_input_tokens": int64(e.MaxInputTokens), "max_images": int64(e.MaxImages),
 		"max_image_pixels": e.MaxImagePixels, "max_image_bytes": int64(e.MaxImageBytes), "vision_max_pixels": e.VisionMaxPixels,
 		"max_audio_seconds": int64(e.MaxAudioSeconds), "max_audio_bytes": int64(e.MaxAudioBytes), "max_video_bytes": int64(e.MaxVideoBytes),
-		"max_tts_chars": int64(e.MaxTTSChars),
+		"max_tts_chars": int64(e.MaxTTSChars), "separation_window_bytes": int64(e.SeparationWindowBytes),
 	} {
 		if v < 0 {
 			return fieldErr("modalities.engine."+name, "must not be negative (0 keeps the engine default)")

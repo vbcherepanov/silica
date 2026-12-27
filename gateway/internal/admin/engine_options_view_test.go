@@ -39,7 +39,7 @@ func TestEngineOptionsViewUnsetShowsEngineDefaults(t *testing.T) {
 	}
 	want := map[string]any{
 		"fast_path": true, "mtp_sampling": "speculative", "mtp_draft_vocab": "full", "mtp_wide_verify": true, "qsa_prealloc_index": true,
-		"mtp_head_prefill": true, "mtp_cost_recovery": true, "mtp_seeded": true, "vision_prefill_plain": true, "ngram_readahead": true, "ngram_resident_scales": true,
+		"mtp_head_prefill": true, "mtp_cost_recovery": true, "mtp_warmup": true, "ngram_host_ids": true, "mtp_depth_cost": "per_width", "mtp_seeded": true, "vision_prefill_plain": true, "ngram_readahead": true, "ngram_resident_scales": true,
 		"vision_prefill_tokens": float64(2048), "vision_checkpoint_tokens": float64(2048), "vision_prefill_rows": float64(2),
 	}
 	for k, w := range want {

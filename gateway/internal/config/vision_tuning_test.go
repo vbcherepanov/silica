@@ -13,9 +13,9 @@ func TestVisionTuningConfigParses(t *testing.T) {
 engine:
   defaults: {fast_path: false}
 modalities:
-  engine: {mtp_sampling: match, mtp_draft_vocab: short, mtp_wide_verify: false, vision_prefill_tokens: 64, vision_checkpoint_tokens: 0, vision_prefill_rows: 4}
+  engine: {mtp_sampling: match, mtp_draft_vocab: short, mtp_depth_cost: legacy, mtp_wide_verify: false, vision_prefill_tokens: 64, vision_checkpoint_tokens: 0, vision_prefill_rows: 4}
 models:
-  - {id: a, path: ` + dir + `, kind: vision, qsa_prealloc_index: false, mtp_head_prefill: true, mtp_cost_recovery: false, mtp_seeded: false, vision_prefill_plain: false, ngram_readahead: false, ngram_resident_scales: true, vision_checkpoint_tokens: 1048576, fast_path: true}
+  - {id: a, path: ` + dir + `, kind: vision, qsa_prealloc_index: false, mtp_head_prefill: true, mtp_cost_recovery: false, mtp_warmup: false, ngram_host_ids: false, mtp_seeded: false, vision_prefill_plain: false, ngram_readahead: false, ngram_resident_scales: true, vision_checkpoint_tokens: 1048576, fast_path: true}
 `
 	cfg, err := Load(writeFile(t, dir, "ok.yaml", yaml))
 	if err != nil {
@@ -25,7 +25,7 @@ models:
 		t.Fatal(err)
 	}
 	e := cfg.Modalities.Engine
-	if e.MtpSampling != "match" || e.MtpDraftVocab != "short" || e.MtpWideVerify == nil || *e.MtpWideVerify ||
+	if e.MtpSampling != "match" || e.MtpDraftVocab != "short" || e.MtpDepthCost != "legacy" || e.MtpWideVerify == nil || *e.MtpWideVerify ||
 		e.VisionPrefillTokens != 64 || e.VisionCheckpointTokens == nil || *e.VisionCheckpointTokens != 0 || e.VisionPrefillRows != 4 {
 		t.Fatalf("modalities.engine: %+v", e.VisionTuning)
 	}
@@ -33,7 +33,7 @@ models:
 		t.Fatalf("default fast_path: %v", f)
 	}
 	m := cfg.Models[0]
-	if m.QsaPreallocIndex == nil || *m.QsaPreallocIndex || m.MtpHeadPrefill == nil || !*m.MtpHeadPrefill || m.MtpCostRecovery == nil || *m.MtpCostRecovery || m.MtpSeeded == nil || *m.MtpSeeded ||
+	if m.QsaPreallocIndex == nil || *m.QsaPreallocIndex || m.MtpHeadPrefill == nil || !*m.MtpHeadPrefill || m.MtpCostRecovery == nil || *m.MtpCostRecovery || m.MtpWarmup == nil || *m.MtpWarmup || m.NgramHostIds == nil || *m.NgramHostIds || m.MtpSeeded == nil || *m.MtpSeeded ||
 		m.VisionPrefillPlain == nil || *m.VisionPrefillPlain || m.NgramReadahead == nil || *m.NgramReadahead ||
 		m.NgramResidentScales == nil || !*m.NgramResidentScales || m.VisionCheckpointTokens == nil || *m.VisionCheckpointTokens != 1048576 ||
 		m.FastPath == nil || !*m.FastPath {
@@ -91,19 +91,19 @@ func TestVisionTuningFlags(t *testing.T) {
 	if e := cfg.Modalities.Engine; e.MtpSampling != "match" || e.VisionCheckpointTokens == nil || *e.VisionCheckpointTokens != 512 || e.MtpWideVerify != nil {
 		t.Fatalf("file values: %+v", e.VisionTuning)
 	}
-	cfg, err = resolve(t, "--config", p, "--mtp-sampling", "speculative", "--mtp-draft-vocab", "short", "--mtp-wide-verify=false",
+	cfg, err = resolve(t, "--config", p, "--mtp-sampling", "speculative", "--mtp-draft-vocab", "short", "--mtp-wide-verify=false", "--mtp-depth-cost", "legacy", "--mtp-warmup=false", "--ngram-host-ids=false",
 		"--qsa-prealloc-index", "--mtp-head-prefill=false", "--mtp-cost-recovery=false", "--mtp-seeded=false", "--vision-prefill-plain=false", "--ngram-readahead=false", "--ngram-resident-scales",
 		"--vision-prefill-tokens", "8192", "--vision-checkpoint-tokens", "0", "--vision-prefill-rows", "3", "--fast-path=false")
 	if err != nil {
 		t.Fatal(err)
 	}
 	e := cfg.Modalities.Engine
-	if e.MtpSampling != "speculative" || e.MtpDraftVocab != "short" || e.VisionPrefillTokens != 8192 || e.VisionPrefillRows != 3 ||
+	if e.MtpSampling != "speculative" || e.MtpDraftVocab != "short" || e.MtpDepthCost != "legacy" || e.VisionPrefillTokens != 8192 || e.VisionPrefillRows != 3 ||
 		e.VisionCheckpointTokens == nil || *e.VisionCheckpointTokens != 0 {
 		t.Fatalf("flags: %+v", e.VisionTuning)
 	}
 	for name, got := range map[string]*bool{
-		"mtp_wide_verify": e.MtpWideVerify, "qsa_prealloc_index": e.QsaPreallocIndex, "mtp_head_prefill": e.MtpHeadPrefill, "mtp_cost_recovery": e.MtpCostRecovery, "mtp_seeded": e.MtpSeeded,
+		"mtp_wide_verify": e.MtpWideVerify, "qsa_prealloc_index": e.QsaPreallocIndex, "mtp_head_prefill": e.MtpHeadPrefill, "mtp_cost_recovery": e.MtpCostRecovery, "mtp_warmup": e.MtpWarmup, "ngram_host_ids": e.NgramHostIds, "mtp_seeded": e.MtpSeeded,
 		"vision_prefill_plain": e.VisionPrefillPlain, "ngram_readahead": e.NgramReadahead, "ngram_resident_scales": e.NgramResidentScales,
 		"fast_path": cfg.Engine.Defaults.FastPath,
 	} {
@@ -121,6 +121,7 @@ func TestVisionTuningFlagValidation(t *testing.T) {
 	}{
 		{[]string{"--mtp-sampling", "greedy"}, "modalities.engine.mtp_sampling"},
 		{[]string{"--mtp-draft-vocab", "tiny"}, "modalities.engine.mtp_draft_vocab"},
+		{[]string{"--mtp-depth-cost", "average"}, "modalities.engine.mtp_depth_cost"},
 		{[]string{"--vision-prefill-tokens", "5"}, "modalities.engine.vision_prefill_tokens"},
 		{[]string{"--vision-checkpoint-tokens", "3"}, "modalities.engine.vision_checkpoint_tokens"},
 		{[]string{"--vision-prefill-rows", "-2"}, "modalities.engine.vision_prefill_rows"},

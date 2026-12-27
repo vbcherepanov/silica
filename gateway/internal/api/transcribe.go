@@ -24,6 +24,7 @@ const (
 	formFormat        = "response_format"
 	formPrompt        = "prompt"
 	formTask          = "task"
+	formSpeakers      = "speakers"
 	formGranularities = "timestamp_granularities[]"
 	// maxFormValueBytes bounds every text field of a multipart body (the file has the route's body limit).
 	maxFormValueBytes = 64 << 10
@@ -57,6 +58,8 @@ func (h *Handlers) serveAudioToText(w http.ResponseWriter, r *http.Request, task
 		model:   func(j *transcribeJob) string { return j.req.Model },
 		prepare: stageAudio,
 		exec:    execTranscribe,
+		cache:   h.gen.transcribeCacheSpec,
+		replay:  replayTranscribe,
 	}, w, r)
 }
 
@@ -76,20 +79,43 @@ func parseTranscription(r *http.Request, task string) (*transcribeJob, *openai.E
 	return &transcribeJob{req: req, params: params, format: format}, nil
 }
 
-// readTranscriptionForm reads the multipart body part by part. Nothing goes to disk, and no part name or
-// file name is ever used as a path.
+// readTranscriptionForm reads the multipart body of a transcription request.
 func readTranscriptionForm(r *http.Request) (*openai.TranscriptionRequest, *openai.Error) {
+	req := &openai.TranscriptionRequest{}
+	audio, oerr := readAudioForm(r, func(name, v string) {
+		switch name {
+		case formModel:
+			req.Model = v
+		case formLanguage:
+			req.Language = v
+		case formFormat:
+			req.ResponseFormat = v
+		case formPrompt:
+			req.Prompt = v
+		case formTask:
+			req.Task = v
+		case formGranularities:
+			req.Granularities = append(req.Granularities, v)
+		}
+	})
+	req.Audio = audio
+	return req, oerr
+}
+
+// readAudioForm reads a multipart body part by part: the file part is returned, every other part goes to field.
+// Nothing goes to disk, and no part name or file name is ever used as a path.
+func readAudioForm(r *http.Request, field func(name, value string)) ([]byte, *openai.Error) {
 	mt, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "multipart/form-data" || params["boundary"] == "" {
 		return nil, openai.BadRequest("", "the body must be multipart/form-data")
 	}
 	mr := multipart.NewReader(r.Body, params["boundary"])
-	req := &openai.TranscriptionRequest{}
+	var audio []byte
 	haveFile := false
 	for range maxFormParts {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
-			return req, nil
+			return audio, nil
 		}
 		if err != nil {
 			return nil, formReadError(err)
@@ -99,9 +125,9 @@ func readTranscriptionForm(r *http.Request) (*openai.TranscriptionRequest, *open
 				return nil, openai.BadRequest(formFile, "file must be sent once")
 			}
 			haveFile = true
-			req.Audio, err = io.ReadAll(part)
+			audio, err = io.ReadAll(part)
 		} else {
-			err = readFormField(part, req)
+			err = readFormField(part, field)
 		}
 		if err != nil {
 			return nil, formReadError(err)
@@ -110,7 +136,7 @@ func readTranscriptionForm(r *http.Request) (*openai.TranscriptionRequest, *open
 	return nil, openai.BadRequest("", "the form has too many parts")
 }
 
-func readFormField(part *multipart.Part, req *openai.TranscriptionRequest) error {
+func readFormField(part *multipart.Part, field func(name, value string)) error {
 	raw, err := io.ReadAll(io.LimitReader(part, maxFormValueBytes+1))
 	if err != nil {
 		return err
@@ -118,21 +144,7 @@ func readFormField(part *multipart.Part, req *openai.TranscriptionRequest) error
 	if len(raw) > maxFormValueBytes {
 		return fmt.Errorf("form field %q is too long", part.FormName())
 	}
-	v := string(raw)
-	switch part.FormName() {
-	case formModel:
-		req.Model = v
-	case formLanguage:
-		req.Language = v
-	case formFormat:
-		req.ResponseFormat = v
-	case formPrompt:
-		req.Prompt = v
-	case formTask:
-		req.Task = v
-	case formGranularities:
-		req.Granularities = append(req.Granularities, v)
-	}
+	field(part.FormName(), string(raw))
 	return nil
 }
 
@@ -185,8 +197,24 @@ func execTranscribe(w http.ResponseWriter, run *ModalRun, j *transcribeJob) (Uni
 	if err != nil {
 		return Units{}, err
 	}
+	units := Units{Items: 1, AudioInSeconds: res.DurationS}
+	stored := res
+	stored.ID, stored.Timing = "", wire.OpTimes{} // what belongs to this request alone stays out of the cache
+	if run.StoreJSON(modalInfo{Units: units}, stored) {
+		w.Header().Set(HeaderCache, CacheStored)
+	}
 	writeTranscript(w, res, p)
-	return Units{Items: 1, AudioInSeconds: res.DurationS}, nil
+	return units, nil
+}
+
+// replayTranscribe answers from a stored transcript in the format of this request.
+func replayTranscribe(w http.ResponseWriter, run *ModalRun, j *transcribeJob) (Units, error) {
+	v, res, err := cachedResult[wire.Transcript](run)
+	if err != nil {
+		return Units{}, err
+	}
+	writeTranscript(w, res, j.params)
+	return v.Info.Units, nil
 }
 
 // checkASROptions refuses, before the engine is touched, every option the model's capabilities do not offer.

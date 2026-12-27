@@ -24,13 +24,15 @@ type RequestView struct {
 	TokenID        *string `json:"token_id"`
 	Client         *string `json:"client"`
 	Route          string  `json:"route"`
-	// Modality is the kind of the model that served the request (chat, vision, embedding, rerank, asr, tts).
+	// Modality is the kind of the model that served the request (chat, vision, embedding, rerank, asr, tts, image, separation).
 	Modality string `json:"modality"`
 	// Items, AudioInSeconds, AudioOutSeconds and Chars are what a non-chat request processed.
-	Items            int       `json:"items"`
-	AudioInSeconds   float64   `json:"audio_in_seconds"`
-	AudioOutSeconds  float64   `json:"audio_out_seconds"`
-	Chars            int       `json:"chars"`
+	Items           int     `json:"items"`
+	AudioInSeconds  float64 `json:"audio_in_seconds"`
+	AudioOutSeconds float64 `json:"audio_out_seconds"`
+	Chars           int     `json:"chars"`
+	// Cache is the response cache state of the request: hit, stored, bypass, or empty when the cache took no part.
+	Cache            string    `json:"cache"`
 	Stream           bool      `json:"stream"`
 	State            string    `json:"state"`
 	StartedAt        time.Time `json:"started_at"`
@@ -159,7 +161,7 @@ func (r *Record) Finish(o api.Outcome) {
 	j := r.j
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	r.view.State = o.State
+	r.view.State, r.view.Cache = o.State, o.Cache
 	r.view.PromptTokens, r.view.CachedTokens, r.view.CompletionTokens = o.PromptTokens, o.CachedTokens, o.CompletionTokens
 	r.view.Items, r.view.AudioInSeconds, r.view.AudioOutSeconds, r.view.Chars = o.Units.Items, o.Units.AudioInSeconds, o.Units.AudioOutSeconds, o.Units.Chars
 	if o.FinishReason != "" {
@@ -177,8 +179,10 @@ func (r *Record) Finish(o api.Outcome) {
 	if o.State == api.StateError {
 		j.totals.Errors++
 	}
-	j.totals.PromptTokens += int64(o.PromptTokens)
-	j.totals.CompletionTokens += int64(o.CompletionTokens)
+	if o.State != api.StateCached { // an answer from the cache did not run a model
+		j.totals.PromptTokens += int64(o.PromptTokens)
+		j.totals.CompletionTokens += int64(o.CompletionTokens)
+	}
 	j.recent[j.next] = r.view
 	j.next = (j.next + 1) % len(j.recent)
 	if j.next == 0 {
@@ -198,7 +202,7 @@ func (j *Journal) snapshotLocked(r *Record, v *RequestView) {
 		queue := float64(r.waited.Microseconds()) / 1000
 		v.QueueMS = &queue
 	}
-	if elapsed > 0 && v.CompletionTokens > 0 {
+	if elapsed > 0 && v.CompletionTokens > 0 && v.State != api.StateCached {
 		v.TokensPerSecond = float64(v.CompletionTokens) / elapsed.Seconds()
 	}
 }

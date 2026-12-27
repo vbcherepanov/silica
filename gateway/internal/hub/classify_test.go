@@ -19,6 +19,7 @@ func TestKindOf(t *testing.T) {
 		{"mlx-community/whisper-large-v3-turbo", "automatic-speech-recognition", "asr"},
 		{"mlx-community/Kokoro-82M-bf16", "text-to-speech", "tts"},
 		{"x/flux", "text-to-image", "image"},
+		{"x/sepformer-whamr16k-mlx", "audio-to-audio", "separation"},
 		{"x/other", "reinforcement-learning", "unknown"},
 		{"x/none", "", "unknown"},
 	} {

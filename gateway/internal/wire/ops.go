@@ -18,6 +18,7 @@ const (
 	OpTranscribe    = "transcribe"
 	OpSpeak         = "speak"
 	OpGenerateImage = "generate_image"
+	OpSeparate      = "separate"
 	KindChat        = "chat"
 	KindCompletion  = "completion"
 )
@@ -193,6 +194,15 @@ const (
 	TaskTranscribe = "transcribe"
 	TaskTranslate  = "translate"
 )
+
+// Separate asks a separation engine to split a file inside the media directory into one stream per speaker.
+type Separate struct {
+	Op   string `json:"op"`
+	ID   string `json:"id"`
+	Path string `json:"path"`
+	// Speakers is the number of speakers the caller expects; 0 leaves it to the model.
+	Speakers int `json:"speakers,omitempty"`
+}
 
 // Speak asks a TTS engine to synthesise speech.
 type Speak struct {

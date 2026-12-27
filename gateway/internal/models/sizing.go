@@ -204,12 +204,16 @@ func (s Sizing) Hard(weights, kv int64) int64 {
 
 // AutoScratch is the working memory planned under automatic sizing for a model without a KV cache: probe is what the
 // engine's probe says a request at the capability limits needs (0: none) and v what was measured. The engine's own
-// measurement of its largest forward pass (PassBytes) covers the worst request, so it replaces the probe; the working
+// measurement of its largest forward pass (PassBytes, when PassFit) covers the worst request, so it replaces the probe; the working
 // peak alone only says how far the requests so far went, and the probe stays the least. Either measure is kept
 // ScratchGrowthPercent above. known is false when there is neither a probe nor a measurement.
 func AutoScratch(probe int64, v Variant) (scratch int64, known bool) {
-	grown := max(v.WorkingPeakBytes, v.PassBytes) * ScratchGrowthPercent / sizingPercent
-	if v.PassBytes <= 0 {
+	pass := v.PassBytes
+	if !v.PassFit {
+		pass = 0
+	}
+	grown := max(v.WorkingPeakBytes, pass) * ScratchGrowthPercent / sizingPercent
+	if pass <= 0 {
 		grown = max(grown, probe)
 	}
 	return grown, grown > 0

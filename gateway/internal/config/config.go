@@ -245,7 +245,7 @@ type Model struct {
 	MaxModelLen        int           `yaml:"max_model_len"`
 	KVBudget           Size          `yaml:"kv_budget"`
 	ChatTemplateKwargs JSONObject    `yaml:"chat_template_kwargs"`
-	// Kind is auto (default), chat, vision, embedding, rerank, asr or tts; it is passed to the engine as --kind.
+	// Kind is auto (default), chat, vision, embedding, rerank, asr, tts, image or separation; it is passed to the engine as --kind.
 	Kind string `yaml:"kind"`
 	// ComputeDtype, VisionDtype, MoeActiveExperts and MoeRescale override engine.defaults (and
 	// modalities.engine.vision_dtype) for this model; empty and 0 take the default.
@@ -284,13 +284,14 @@ type Config struct {
 	ModelsDir    []string `yaml:"models_dir"`
 	Models       []Model  `yaml:"models"`
 	DefaultModel string   `yaml:"default_model"`
-	// DefaultModels names the default model of the kinds other than chat (embedding, rerank, asr, tts, image).
+	// DefaultModels names the default model of the kinds other than chat (embedding, rerank, asr, tts, image, separation).
 	DefaultModels map[string]string `yaml:"default_models"`
 	Swap          Swap              `yaml:"swap"`
 	LogLevel      string            `yaml:"log_level"`
 	Routing       spec.Settings     `yaml:"routing"`
 	Modalities    Modalities        `yaml:"modalities"`
 	Hub           Hub               `yaml:"hub"`
+	ResponseCache ResponseCache     `yaml:"response_cache"`
 }
 
 // Default returns the configuration used when nothing is specified.
@@ -313,6 +314,8 @@ func Default() Config {
 		Modalities: defaultModalities(),
 		Hub:        defaultHub(),
 		LogLevel:   DefaultLogLevel,
+
+		ResponseCache: defaultResponseCache(),
 	}
 }
 
@@ -409,6 +412,9 @@ func (c *Config) Normalize() error {
 	if c.Server.TLS.KeyFile, err = ExpandHome(c.Server.TLS.KeyFile); err != nil {
 		return fieldErr("server.tls.key_file", "%v", err)
 	}
+	if c.ResponseCache.Dir, err = ExpandHome(c.ResponseCache.Dir); err != nil {
+		return fieldErr("response_cache.dir", "%v", err)
+	}
 	if c.Routing.StateFile, err = ExpandHome(c.Routing.StateFile); err != nil {
 		return fieldErr("routing.state_file", "%v", err)
 	}
@@ -481,7 +487,7 @@ func ExpandHome(p string) (string, error) {
 
 // Validate checks the static invariants; model directories are checked for existence.
 func (c *Config) Validate() error {
-	checks := []func() error{c.validateServer, c.validateMemory, c.validateEngine, c.validateSwap, c.validateModels, c.validateModalities, c.validateHub}
+	checks := []func() error{c.validateServer, c.validateMemory, c.validateEngine, c.validateSwap, c.validateModels, c.validateModalities, c.validateHub, c.validateResponseCache}
 	for _, check := range checks {
 		if err := check(); err != nil {
 			return err
@@ -657,8 +663,12 @@ func validateVisionTuning(p string, t VisionTuning) error {
 		return fieldErr(p+".mtp_sampling", "%q is not a sampling mode; use one of %v", t.MtpSampling, wire.MtpSamplingModes)
 	case t.MtpDraftVocab != "" && !wire.ValidMtpDraftVocab(t.MtpDraftVocab):
 		return fieldErr(p+".mtp_draft_vocab", "%q is not a draft vocabulary mode; use one of %v", t.MtpDraftVocab, wire.MtpDraftVocabModes)
+	case t.MtpDepthCost != "" && !wire.ValidMtpDepthCost(t.MtpDepthCost):
+		return fieldErr(p+".mtp_depth_cost", "%q is not a depth cost mode; use one of %v", t.MtpDepthCost, wire.MtpDepthCostModes)
 	case t.VisionPrefillTokens.Explicit() && (t.VisionPrefillTokens < wire.MinVisionPrefillTokens || t.VisionPrefillTokens > wire.MaxVisionPrefillTokens):
 		return fieldErr(p+".vision_prefill_tokens", "must be %s or %d..%d", wire.TokenStepAutoWord, wire.MinVisionPrefillTokens, wire.MaxVisionPrefillTokens)
+	case t.DecodeEvalStride.Explicit() && t.DecodeEvalStride < wire.MinDecodeEvalStride:
+		return fieldErr(p+".decode_eval_stride", "must be %s or at least %d", wire.TokenStepAutoWord, wire.MinDecodeEvalStride)
 	case t.VisionPrefillRows < 0:
 		return fieldErr(p+".vision_prefill_rows", "must not be negative (0 keeps the engine default)")
 	}

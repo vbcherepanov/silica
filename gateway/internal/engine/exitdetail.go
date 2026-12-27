@@ -83,13 +83,13 @@ func cleanReason(s string) string {
 
 // summarizeStderr reduces the end of the engine's stderr to its last few meaningful lines (JSON log lines
 // become "event: error"; routine info and debug logs are dropped), plain, without paths and bounded; the cause
-// of a crash is at the end, so it is the end that is kept.
+// of a crash is at the end, so it is the end that is kept. An engine that died without a word of its own (the
+// kernel's SIGKILL leaves no traceback) is described by the routine lines it did write: the last of them says
+// how far it got.
 func summarizeStderr(raw []byte) string {
-	var lines []string
-	for _, l := range bytes.Split(raw, []byte("\n")) {
-		if line := stderrLine(l); line != "" {
-			lines = append(lines, line)
-		}
+	lines := stderrLines(raw, false)
+	if len(lines) == 0 {
+		lines = stderrLines(raw, true)
 	}
 	lines = lines[max(len(lines)-exitDetailLines, 0):]
 	s := scrubPaths(strings.Join(lines, exitDetailJoin))
@@ -99,12 +99,22 @@ func summarizeStderr(raw []byte) string {
 	return s
 }
 
-func stderrLine(l []byte) string {
+func stderrLines(raw []byte, routine bool) []string {
+	var lines []string
+	for _, l := range bytes.Split(raw, []byte("\n")) {
+		if line := stderrLine(l, routine); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func stderrLine(l []byte, routine bool) string {
 	var f map[string]any
 	if json.Unmarshal(l, &f) != nil {
 		return plainText(string(l))
 	}
-	if lvl, _ := f["level"].(string); lvl == "info" || lvl == "debug" {
+	if lvl, _ := f["level"].(string); (lvl == "info" || lvl == "debug") && !routine {
 		return ""
 	}
 	event, _ := f["event"].(string)

@@ -46,8 +46,34 @@ type ModalScript struct {
 	FailAfterChunks int
 	// ChunkDelay pauses before every chunk of a streamed speak.
 	ChunkDelay time.Duration
-	// BadPath makes a streamed speak report a path outside the media directory.
+	// BadPath makes a streamed speak, an image generation or a separation report a path outside the media directory
+	// (the last stream of a separation).
 	BadPath string
+	// SeparatedPCM is the PCM16 of each stream a separate op writes; default is two streams of SeparatedDefaultBytes.
+	SeparatedPCM [][]byte
+	// Overlap overrides the overlap verdict of a separate op; default is an overlap over the whole audio.
+	Overlap *wire.Overlap
+	// SeparatedBytesDelta is added to the size a separate op announces for every stream.
+	SeparatedBytesDelta int64
+}
+
+// Constants of the separate op of the fake engine.
+const (
+	// SeparatedSampleRate is the rate of the streams the fake separation engine writes.
+	SeparatedSampleRate = 16000
+	// SeparatedDefaultBytes is the PCM size of a default stream.
+	SeparatedDefaultBytes = 1600
+	fakeSeparationGain    = 0.5
+)
+
+// SeparatedWAV is the file a fake separation engine writes for a stream: a WAV header and the PCM.
+func SeparatedWAV(pcm []byte) []byte {
+	return append(wavHeaderFor(len(pcm), SeparatedSampleRate), pcm...)
+}
+
+// DefaultSeparatedPCM is the PCM of the stream of a speaker when the script gives none.
+func DefaultSeparatedPCM(speaker int) []byte {
+	return bytes.Repeat([]byte{byte(speaker + 1), 0}, SeparatedDefaultBytes/2)
 }
 
 // MediaFile is a file the engine found in its media directory when an op named it.
@@ -85,6 +111,11 @@ type audioChunkFrame struct {
 type audioEndFrame struct {
 	Ev string `json:"ev"`
 	wire.AudioEnd
+}
+
+type separatedFrame struct {
+	Ev string `json:"ev"`
+	wire.Separated
 }
 
 type cancelledFrame struct {
@@ -374,6 +405,62 @@ func (e *Engine) transcribe(op wire.Transcribe) {
 		}
 		e.send(transcriptFrame{Ev: wire.EvTranscript, Transcript: tr})
 	}()
+}
+
+func (e *Engine) separate(op wire.Separate) {
+	e.mu.Lock()
+	e.separates = append(e.separates, op)
+	e.mu.Unlock()
+	go func() {
+		cancel := e.beginOp(op.ID)
+		defer e.endOp(op.ID)
+		if e.gate(wire.OpSeparate, op.ID, cancel) {
+			return
+		}
+		if _, rej := e.readMedia(op.Path); rej != nil {
+			rej.ID = op.ID
+			e.send(errorFrame{Ev: wire.EvError, ErrorEvent: *rej})
+			return
+		}
+		pcms := e.b.Modal.SeparatedPCM
+		if pcms == nil {
+			pcms = [][]byte{DefaultSeparatedPCM(0), DefaultSeparatedPCM(1)}
+		}
+		res := wire.Separated{
+			ID: op.ID, SampleRate: SeparatedSampleRate, Format: wire.FormatWAV, Gain: fakeSeparationGain,
+			Overlap: wire.Overlap{Basis: "stream_correlation", Segments: []wire.OverlapSegment{{Start: 0, End: fakeDurationS}}, OverlapSeconds: fakeDurationS, BothActiveSeconds: fakeDurationS},
+		}
+		detected, corr := true, 0.02
+		res.Overlap.Detected, res.Overlap.MedianCorrelation = &detected, &corr
+		if o := e.b.Modal.Overlap; o != nil {
+			res.Overlap = *o
+		}
+		res.DurationS = float64(len(pcms[0])) / 2 / SeparatedSampleRate
+		res.Usage.AudioSeconds = res.DurationS
+		for i, pcm := range pcms {
+			file := SeparatedWAV(pcm)
+			path := e.b.Modal.BadPath
+			if path == "" || i != len(pcms)-1 {
+				var err error
+				if path, err = e.writeOutput(file, "wav"); err != nil {
+					e.send(errorFrame{Ev: wire.EvError, ErrorEvent: wire.ErrorEvent{ID: op.ID, Code: wire.CodeInternal, Status: 500, Message: err.Error()}})
+					return
+				}
+			}
+			res.Sources = append(res.Sources, wire.SeparatedSource{
+				Speaker: i, Path: path, Samples: int64(len(pcm) / 2), Bytes: int64(len(file)) + e.b.Modal.SeparatedBytesDelta,
+				RMS: 0.1, ActiveSeconds: res.DurationS,
+			})
+		}
+		e.send(separatedFrame{Ev: wire.EvSeparated, Separated: res})
+	}()
+}
+
+// Separates returns the separate ops received so far.
+func (e *Engine) Separates() []wire.Separate {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]wire.Separate(nil), e.separates...)
 }
 
 func (e *Engine) speak(op wire.Speak) {

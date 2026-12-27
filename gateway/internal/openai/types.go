@@ -347,7 +347,7 @@ type CompletionResponse struct {
 type SilicaInfo struct {
 	State  string `json:"state"`
 	Loaded bool   `json:"loaded"`
-	// Kind is chat, vision, embedding, rerank, asr or tts; unknown until the model is configured with a
+	// Kind is chat, vision, embedding, rerank, asr, tts, image or separation; unknown until the model is configured with a
 	// kind or loaded once. Capabilities are the engine's last report (nil until the model was loaded).
 	Kind         string             `json:"kind"`
 	Capabilities *wire.Capabilities `json:"capabilities"`

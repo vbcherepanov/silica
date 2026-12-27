@@ -30,6 +30,15 @@ type Lease struct {
 	once sync.Once
 }
 
+// Draining is closed when the model is asked to drain: it stops as soon as the leases are returned, so a
+// holder that can give its lease back early should. A lease that pins nothing never drains.
+func (l *Lease) Draining() <-chan struct{} {
+	if l.r == nil {
+		return nil
+	}
+	return l.r.drain
+}
+
 // Release returns the lease; it is idempotent, and a lease that pins nothing (not made by a Manager) has nothing to return.
 func (l *Lease) Release() {
 	if l.m == nil {

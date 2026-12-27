@@ -252,3 +252,40 @@ func TestCalibrationWrittenBeforeTheWindowIsRead(t *testing.T) {
 		t.Fatalf("window after one more reading: %+v", v)
 	}
 }
+
+func TestCalibrationDistrustsAPassMeasuredByTheEarlierEngine(t *testing.T) {
+	dir := mkModel(t, t.TempDir(), "m")
+	path := filepath.Join(t.TempDir(), "state", models.CalibrationFileName)
+	c := models.OpenCalibration(path, 64*gib, nil)
+	k := calibrationKey(t, dir)
+	c.ObserveReady(k, wire.MemoryReport{BaselineBytes: gib, PassBytes: 9 * gib})
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(string(raw), `"pass_fit": true,`, "", 1)
+	if old == string(raw) {
+		t.Fatalf("a recorded pass must say how it was measured:\n%s", raw)
+	}
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := models.OpenCalibration(path, 64*gib, nil)
+	v, ok := reopened.Lookup(k)
+	if !ok || v.PassFit {
+		t.Fatalf("an entry written before the fit must not claim it: %+v %v", v, ok)
+	}
+	const probe = 600 * mib
+	if scratch, _ := models.AutoScratch(probe, v); scratch != probe {
+		t.Fatalf("the old pass of 9 GiB raised the scratch to %d", scratch)
+	}
+	// An engine whose pass was cut short by its ceiling reports none: the old figure goes and nothing replaces it.
+	v = reopened.ObserveReady(k, wire.MemoryReport{BaselineBytes: gib})
+	if v.PassBytes != 0 || !v.PassFit {
+		t.Fatalf("variant after a ready without a pass: %+v", v)
+	}
+	if scratch, _ := models.AutoScratch(probe, v); scratch != probe {
+		t.Fatalf("scratch %d, want the probe %d", scratch, probe)
+	}
+}

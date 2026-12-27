@@ -119,7 +119,7 @@ func (h *Hub) Run(ctx context.Context) {
 			}
 		case info := <-changes:
 			if h.clients() > 0 {
-				h.publish(eventModel, NewModelView(info))
+				h.publish(eventModel, h.svc.ModelView(info))
 			}
 		case <-ctx.Done():
 			return

@@ -465,16 +465,16 @@ func TestSpecArgs(t *testing.T) {
 func TestSpecArgsForModalities(t *testing.T) {
 	s := engine.Spec{
 		ModelPath: "/m", Socket: "/s", Kind: "asr", MediaDir: "/media/i-1",
-		Modal: engine.ModalLimits{MaxBatch: 4, MaxImages: 2, MaxAudioSeconds: 60, MaxAudioBytes: 1000, MaxVideoBytes: 2000, MaxTTSChars: 500},
+		Modal: engine.ModalLimits{MaxBatch: 4, MaxImages: 2, MaxAudioSeconds: 60, MaxAudioBytes: 1000, MaxVideoBytes: 2000, MaxTTSChars: 500, SeparationWindowBytes: 2000},
 	}
 	got := strings.Join(s.Args(), " ")
-	for _, want := range []string{"--kind asr", "--media-dir /media/i-1", "--max-batch 4", "--max-images 2", "--max-audio-seconds 60", "--max-audio-bytes 1000", "--max-video-bytes 2000", "--max-tts-chars 500"} {
+	for _, want := range []string{"--kind asr", "--media-dir /media/i-1", "--max-batch 4", "--max-images 2", "--max-audio-seconds 60", "--max-audio-bytes 1000", "--max-video-bytes 2000", "--max-tts-chars 500", "--separation-window-bytes 2000"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("args %q lack %q", got, want)
 		}
 	}
 	plain := strings.Join(engine.Spec{ModelPath: "/m", Socket: "/s"}.Args(), " ")
-	for _, flag := range []string{"--kind", "--media-dir", "--max-batch", "--max-image", "--max-audio", "--max-tts"} {
+	for _, flag := range []string{"--kind", "--media-dir", "--max-batch", "--max-image", "--max-audio", "--max-tts", "--separation"} {
 		if strings.Contains(plain, flag) {
 			t.Errorf("unset %s must be omitted: %q", flag, plain)
 		}

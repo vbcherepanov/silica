@@ -1,6 +1,10 @@
 package api
 
-import "time"
+import (
+	"time"
+
+	"github.com/vbcherepanov/silica/gateway/internal/respcache"
+)
 
 // Request states shown in the admin journal.
 const (
@@ -9,6 +13,16 @@ const (
 	StateDone      = "done"
 	StateError     = "error"
 	StateCancelled = "cancelled"
+	// StateCached is a request answered from the response cache: no model ran, so it is not counted in the
+	// latency and token figures of the models.
+	StateCached = "cached"
+)
+
+// Cache states shown in the journal.
+const (
+	CacheHit    = respcache.HeaderHit
+	CacheStored = respcache.HeaderStored
+	CacheBypass = "bypass"
 )
 
 // Route names used in the journal and metrics.
@@ -22,6 +36,7 @@ const (
 	RouteTranslation   = "translation"
 	RouteVoices        = "voices"
 	RouteImages        = "images"
+	RouteSeparation    = "separation"
 	RouteTokenize      = "tokenize"
 	RouteDetokenize    = "detokenize"
 )
@@ -35,6 +50,8 @@ type Outcome struct {
 	CompletionTokens int
 	EngineQueueMS    float64
 	Error            string
+	// Cache is the response cache state of the request: hit, stored, bypass or empty.
+	Cache string
 	// Units are the modality measures of the request; zero for plain chat.
 	Units Units
 }
@@ -42,11 +59,11 @@ type Outcome struct {
 // Units are what a modality request processed: texts, pairs, images or audio files (Items), input
 // tokens, seconds of audio in and out, and characters of speech text.
 type Units struct {
-	Items           int
-	InputTokens     int
-	AudioInSeconds  float64
-	AudioOutSeconds float64
-	Chars           int
+	Items           int     `json:"items,omitempty"`
+	InputTokens     int     `json:"input_tokens,omitempty"`
+	AudioInSeconds  float64 `json:"audio_in_seconds,omitempty"`
+	AudioOutSeconds float64 `json:"audio_out_seconds,omitempty"`
+	Chars           int     `json:"chars,omitempty"`
 }
 
 // RequestRecord tracks one request in the admin journal (metadata only).

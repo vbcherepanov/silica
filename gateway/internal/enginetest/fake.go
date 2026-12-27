@@ -100,6 +100,7 @@ type Behavior struct {
 	Stats         func() wire.Stats
 	Script        func(wire.Generate) Script
 	Modal         ModalScript
+	Live          LiveScript
 }
 
 // TextScript returns a script that streams the chunks and stops.
@@ -216,10 +217,13 @@ type Engine struct {
 	reranks     []wire.Rerank
 	transcribes []wire.Transcribe
 	speaks      []wire.Speak
+	separates   []wire.Separate
 	imageOps    []wire.GenerateImage
 	media       []MediaFile
 	outSeq      atomic.Int64
 	seqs        map[string]chan struct{}
+	lives       map[string]*liveState
+	liveLog     []LiveOp
 	active      atomic.Int64
 	ln          net.Listener
 }
@@ -491,10 +495,21 @@ func (e *Engine) loadFrom(conn net.Conn) loadOutcome {
 	flag("qsa_prealloc_index", &spec.Vision.QsaPreallocIndex)
 	flag("mtp_head_prefill", &spec.Vision.MtpHeadPrefill)
 	flag("mtp_cost_recovery", &spec.Vision.MtpCostRecovery)
+	text("mtp_depth_cost", &spec.Vision.MtpDepthCost)
+	flag("mtp_warmup", &spec.Vision.MtpWarmup)
+	flag("ngram_host_ids", &spec.Vision.NgramHostIds)
 	flag("mtp_seeded", &spec.Vision.MtpSeeded)
 	flag("vision_prefill_plain", &spec.Vision.VisionPrefillPlain)
 	flag("ngram_readahead", &spec.Vision.NgramReadahead)
 	flag("ngram_resident_scales", &spec.Vision.NgramResidentScales)
+	flag("fast_path_decode", &spec.Vision.FastPathDecode)
+	flag("fast_path_hyper", &spec.Vision.FastPathHyper)
+	if raw, ok := load["decode_eval_stride"]; ok {
+		var n int
+		if json.Unmarshal(raw, &n) == nil {
+			spec.Vision.DecodeEvalStride = wire.TokenStep(n)
+		}
+	}
 	if raw, ok := load["vision_prefill_rows"]; ok && json.Unmarshal(raw, &spec.Vision.VisionPrefillRows) != nil {
 		spec.Vision.VisionPrefillRows = 0
 	}

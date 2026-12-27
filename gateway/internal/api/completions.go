@@ -29,6 +29,7 @@ func (g *Generator) StartCompletion(parent context.Context, req *openai.Completi
 			}
 		},
 		Check: checkStructured(p.Structured),
+		Cache: g.completionCacheSpec(req, p),
 	})
 }
 
@@ -119,6 +120,60 @@ func StreamCompletion(w http.ResponseWriter, run *Run, req *openai.CompletionReq
 	if includeUsage {
 		u := run.Usage()
 		if send(openai.CompletionChoice{}, &u, []openai.CompletionChoice{}) != nil {
+			return
+		}
+	}
+	endStream(sw, run)
+}
+
+// ReplayCompletion answers a completions request from a stored result with the writers of a live answer.
+func ReplayCompletion(w http.ResponseWriter, run *Run, req *openai.CompletionRequest, includeUsage bool) {
+	res, ok := run.cache.value.(*genResult)
+	if !ok {
+		run.Fail(errCacheValue)
+		WriteError(w, ToError(errCacheValue))
+		return
+	}
+	u := replayUsage(res)
+	builders := make([]*openai.CompletionLogprobsBuilder, len(res.Choices))
+	for i, c := range res.Choices {
+		base := 0
+		if pr := req.Prompt[c.Prompt]; req.Echo && !pr.IsTokens() {
+			base = utf8.RuneCountInString(pr.Text)
+		}
+		builders[i] = openai.NewCompletionLogprobsBuilder(base)
+	}
+	if !run.Stream() {
+		resp := openai.CompletionResponse{ID: run.ID(), Object: openai.ObjectCompletion, Created: run.Created, Model: run.Model, Usage: &u}
+		for i, c := range res.Choices {
+			builders[i].Add(c.Logprobs)
+			fin := c.Finish
+			resp.Choices = append(resp.Choices, openai.CompletionChoice{Index: i, Text: c.Content, Logprobs: builders[i].Result(), FinishReason: &fin})
+		}
+		WriteJSON(w, http.StatusOK, resp)
+		return
+	}
+	sw := sse.New(w)
+	send := func(choices []openai.CompletionChoice, usage *openai.Usage) error {
+		return sse.Data(sw, openai.CompletionResponse{ID: run.ID(), Object: openai.ObjectCompletion, Created: run.Created, Model: run.Model, Choices: choices, Usage: usage})
+	}
+	for i, c := range res.Choices {
+		lp := builders[i].Add(c.Logprobs)
+		if c.Content != "" || lp != nil {
+			if err := send([]openai.CompletionChoice{{Index: i, Text: c.Content, Logprobs: lp}}, nil); err != nil {
+				run.Fail(clientGone(err))
+				return
+			}
+		}
+		fin := c.Finish
+		if err := send([]openai.CompletionChoice{{Index: i, FinishReason: &fin}}, nil); err != nil {
+			run.Fail(clientGone(err))
+			return
+		}
+	}
+	if includeUsage {
+		if err := send([]openai.CompletionChoice{}, &u); err != nil {
+			run.Fail(clientGone(err))
 			return
 		}
 	}

@@ -100,7 +100,7 @@ func (m *Manager) runLoad(ctx context.Context, e *entry, spec engine.Spec) {
 		m.setStateLocked(e, StateStopping)
 		return
 	}
-	r := &run{inst: inst, since: time.Now(), hardLimit: cmp.Or(ready.Limits.KernelCeilingBytes, ready.Limits.HardLimitBytes), softLimit: ready.Limits.MemoryLimitBytes, numSeqs: spec.MaxNumSeqs, modelLen: spec.MaxModelLen}
+	r := &run{inst: inst, drain: make(chan struct{}), since: time.Now(), hardLimit: cmp.Or(ready.Limits.KernelCeilingBytes, ready.Limits.HardLimitBytes), softLimit: ready.Limits.MemoryLimitBytes, numSeqs: spec.MaxNumSeqs, modelLen: spec.MaxModelLen}
 	r.kvPlanned, r.kvGranted = e.kv, ready.Limits.KVBudgetBytes
 	r.activationSent = spec.ActivationBytesPerToken
 	e.run, e.err = r, nil

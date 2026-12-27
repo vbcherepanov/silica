@@ -33,6 +33,7 @@ type compiled struct {
 	enabled bool
 	mode    string
 	conds   []condition
+	cache   CacheOverride
 	stats   *stats
 }
 
@@ -68,6 +69,7 @@ func compile(id, source string, d Definition, st *stats) (*compiled, error) {
 		c.add("if_not_loaded", "must be %q, %q or %q", ModeLoad, ModePreferLoaded, ModeLoadedOnly)
 	}
 	validateUse(&c, d.Use)
+	cache := validateResponseCache(&c, d.ResponseCache)
 	re, tw := validateWhen(&c, d.When)
 	if err := c.err(); err != nil {
 		return nil, err
@@ -79,8 +81,32 @@ func compile(id, source string, d Definition, st *stats) (*compiled, error) {
 	}
 	return &compiled{
 		id: id, source: source, def: d, enabled: enabled, mode: d.IfNotLoaded,
-		conds: compileConditions(d.When, re, tw), stats: st,
+		conds: compileConditions(d.When, re, tw), cache: cache, stats: st,
 	}, nil
+}
+
+// CacheOverride is the parsed response cache override of a rule: absent fields keep the global setting.
+type CacheOverride struct {
+	Enabled      *bool
+	AllowSampled *bool
+	TTL          time.Duration
+}
+
+func validateResponseCache(c *collector, rc *ResponseCache) CacheOverride {
+	if rc == nil {
+		return CacheOverride{}
+	}
+	out := CacheOverride{Enabled: rc.Enabled, AllowSampled: rc.AllowSampled}
+	if rc.TTL == "" {
+		return out
+	}
+	d, err := time.ParseDuration(rc.TTL)
+	if err != nil || d <= 0 {
+		c.add("response_cache.ttl", "must be a positive duration such as 24h")
+		return out
+	}
+	out.TTL = d
+	return out
 }
 
 func validateUse(c *collector, use []string) {

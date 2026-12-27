@@ -2,6 +2,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -21,9 +22,11 @@ import (
 	"github.com/vbcherepanov/silica/gateway/internal/config"
 	modelhub "github.com/vbcherepanov/silica/gateway/internal/hub"
 	"github.com/vbcherepanov/silica/gateway/internal/limits"
+	"github.com/vbcherepanov/silica/gateway/internal/live"
 	"github.com/vbcherepanov/silica/gateway/internal/media"
 	"github.com/vbcherepanov/silica/gateway/internal/metrics"
 	"github.com/vbcherepanov/silica/gateway/internal/models"
+	"github.com/vbcherepanov/silica/gateway/internal/respcache"
 	"github.com/vbcherepanov/silica/gateway/internal/routing"
 	"github.com/vbcherepanov/silica/gateway/internal/security"
 	"github.com/vbcherepanov/silica/gateway/internal/sysinfo"
@@ -47,6 +50,13 @@ type Options struct {
 	// Transport describes how the TCP listener is secured; the zero value is plain loopback HTTP.
 	Transport Transport
 	Log       *slog.Logger
+	// EngineIdentity names the engine installed for an interpreter, for the response cache keys; nil reads it from
+	// the interpreter's environment (see respcache.InstalledEngine).
+	EngineIdentity respcache.EngineIdentity
+	// LiveClock and LiveTiming replace the time source and the timeouts of the live transcription sockets;
+	// the zero values are the wall clock and the defaults.
+	LiveClock  live.Clock
+	LiveTiming live.Timing
 }
 
 // Transport modes reported by the network view.
@@ -78,6 +88,8 @@ type Server struct {
 	Metrics      *metrics.Metrics
 	Journal      *admin.Journal
 
+	cache    *respcache.Cache
+	live     *live.Registry
 	hub      *admin.Hub
 	modelHub *modelhub.Service
 	tokens   *tokens.Store
@@ -124,7 +136,8 @@ func New(o Options) (*Server, error) {
 	mx.Attach(mgr)
 	journal := admin.NewJournal()
 	stopping := make(chan struct{})
-	svc := admin.NewService(admin.ServiceDeps{Models: mgr, Journal: journal, Host: o.Host, Version: o.Version})
+	liveSessions := live.NewRegistry()
+	svc := admin.NewService(admin.ServiceDeps{Models: mgr, Journal: journal, Host: o.Host, Version: o.Version, LiveSessions: liveSessions.Count})
 	hub := admin.NewHub(svc, o.Log, admin.SnapshotInterval)
 	host := hubHost{mgr: mgr, limits: limitSvc}
 	hubCfg := cfg.Hub
@@ -144,8 +157,16 @@ func New(o Options) (*Server, error) {
 		return nil, fmt.Errorf("routing: %w", err)
 	}
 	router := routing.NewService(routing.Deps{Models: mgr, Store: store, Memory: o.System, Observer: mx, Log: o.Log, Active: journal.Active})
+	cache, err := respcache.New(respcache.Options{
+		Dir: cfg.ResponseCacheDir(), Settings: respcache.FromConfig(cfg.ResponseCache), StatePath: cfg.ResponseCacheStatePath(),
+		Disk: o.Disk, Log: o.Log, Observer: mx,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("response cache: %w", err)
+	}
 	gen := api.NewGenerator(api.GeneratorDeps{
 		Models: mgr, Metrics: mx, Journal: journal, Router: router, Log: o.Log, Timeout: cfg.Server.RequestTimeout, Fetcher: imageFetcher(cfg),
+		Cache: cache, Identity: respcache.NewIdentities(modelSource{mgr: mgr, defaultPython: cfg.Engine.Python}, o.Version, o.EngineIdentity),
 	})
 	voiceStore, err := openVoices(cfg, o.Log)
 	if err != nil {
@@ -153,6 +174,9 @@ func New(o Options) (*Server, error) {
 	}
 	api.NewHandlers(api.HandlersDeps{
 		Voices: voiceStore, Generator: gen, Models: mgr, Auth: auth, Guard: guard, Version: o.Version, Timeout: cfg.Server.RequestTimeout, Limits: bodyLimits(cfg), MaxItems: cfg.Modalities.MaxItems,
+		Live: api.LiveDeps{
+			Registry: liveSessions, Metrics: mx.Live(), Clock: o.LiveClock, Timing: o.LiveTiming, Stop: stopping, AllowedHosts: cfg.Server.AllowedHosts,
+		},
 	}).Register(public)
 
 	local := api.NewRouter(o.Log, mx, security.AdminBodyLimit).QuietReads().WriteTimeout(cfg.Server.WriteTimeout)
@@ -162,12 +186,13 @@ func New(o Options) (*Server, error) {
 		Tokens:  &admin.TokenService{Store: tokenStore, Auth: auth, KnownModel: known},
 		Network: func() admin.NetworkView { return networkView(cfg, o.Transport, auth) },
 		Voices:  &api.VoiceAPI{Store: voiceStore}, VoiceBodyLimit: int64(cfg.Server.BodyLimits.Voices),
-		ModelHub: &admin.HubDeps{Catalog: hubSvc.Catalog, Downloads: hubSvc.Downloads, Token: hubSvc.Token, BaseURL: hubSvc.BaseURL, ModelsDir: cfg.ModelsRoot()},
+		ResponseCache: cache,
+		ModelHub:      &admin.HubDeps{Catalog: hubSvc.Catalog, Downloads: hubSvc.Downloads, Token: hubSvc.Token, BaseURL: hubSvc.BaseURL, ModelsDir: cfg.ModelsRoot()},
 	}).Register(local)
 	api.RegisterMetrics(local, mx.Handler())
 	return &Server{
 		Handler: perimeter.Wrap(public.Handler()), AdminHandler: local.Handler(),
-		Manager: mgr, Metrics: mx, Journal: journal, hub: hub, modelHub: hubSvc, tokens: tokenStore, stopping: stopping,
+		Manager: mgr, Metrics: mx, Journal: journal, cache: cache, live: liveSessions, hub: hub, modelHub: hubSvc, tokens: tokenStore, stopping: stopping,
 	}, nil
 }
 
@@ -177,6 +202,7 @@ func (s *Server) Start() {
 	s.cancel = cancel
 	s.wg.Go(func() { s.Manager.Run(ctx) })
 	s.wg.Go(func() { s.hub.Run(ctx) })
+	s.wg.Go(func() { s.cache.Run(ctx) })
 	s.modelHub.Start()
 }
 
@@ -188,13 +214,15 @@ func (s *Server) BeginShutdown() {
 // Close stops the engines (bounded by ctx) and the background loops.
 func (s *Server) Close(ctx context.Context) error {
 	s.BeginShutdown()
+	liveErr := s.live.Wait(ctx)
 	hubErr := s.modelHub.Close(ctx)
 	err := s.Manager.Shutdown(ctx)
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.wg.Wait()
-	return errors.Join(hubErr, err, s.tokens.Close())
+	s.cache.Close()
+	return errors.Join(liveErr, hubErr, err, s.tokens.Close())
 }
 
 // imageFetcher is the remote image downloader; nil while server fetching is switched off.
@@ -227,7 +255,7 @@ func bodyLimits(cfg config.Config) api.BodyLimits {
 	l := cfg.Server.BodyLimits
 	return api.BodyLimits{
 		Chat: int64(l.Chat), Embeddings: int64(l.Embeddings), Rerank: int64(l.Rerank),
-		Transcriptions: int64(l.Transcriptions), Speech: int64(l.Speech), Voices: int64(l.Voices), Images: int64(l.Images),
+		Transcriptions: int64(l.Transcriptions), Speech: int64(l.Speech), Voices: int64(l.Voices), Images: int64(l.Images), Separations: int64(l.Separations),
 	}
 }
 
@@ -368,3 +396,20 @@ func (h hubHost) Rescan() error {
 }
 
 var _ modelhub.Observer = (*metrics.Metrics)(nil)
+
+// modelSource tells the response cache what decides the output of a model.
+type modelSource struct {
+	mgr *models.Manager
+	// defaultPython is the interpreter of a model that names none, the one the engine starter falls back to.
+	defaultPython string
+}
+
+func (m modelSource) ModelState(id string) (respcache.ModelState, error) {
+	oi, err := m.mgr.OutputIdentity(id)
+	if err != nil {
+		return respcache.ModelState{}, err
+	}
+	return respcache.ModelState{
+		ID: oi.ID, Path: oi.Path, Options: oi.Options, Interpreter: cmp.Or(oi.Interpreter, m.defaultPython), Generation: oi.Generation,
+	}, nil
+}

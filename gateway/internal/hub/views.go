@@ -40,7 +40,7 @@ type Entry struct {
 	ID     string `json:"id"`
 	Author string `json:"author"`
 	Name   string `json:"name"`
-	// Kind is chat, vision, embedding, rerank, asr, tts, image, or unknown.
+	// Kind is chat, vision, embedding, rerank, asr, tts, image, separation, or unknown.
 	Kind string `json:"kind"`
 	// Format is mlx, gguf or other.
 	Format       string     `json:"format"`

@@ -1,4 +1,4 @@
-VERSION ?= 0.2.3-dev
+VERSION ?= 0.4.0-dev
 BIN := bin/silica
 
 .PHONY: build test lint clean

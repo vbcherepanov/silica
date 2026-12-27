@@ -9,6 +9,7 @@ import (
 
 	"github.com/vbcherepanov/silica/gateway/internal/api"
 	"github.com/vbcherepanov/silica/gateway/internal/limits"
+	"github.com/vbcherepanov/silica/gateway/internal/respcache"
 	"github.com/vbcherepanov/silica/gateway/internal/routing"
 	"github.com/vbcherepanov/silica/gateway/internal/sse"
 )
@@ -32,6 +33,7 @@ type Handlers struct {
 	voices    *api.VoiceAPI
 	voiceBody int64
 	modelHub  *HubDeps
+	cache     *respcache.Cache
 }
 
 // HandlersDeps are the constructor dependencies of Handlers.
@@ -54,11 +56,13 @@ type HandlersDeps struct {
 	VoiceBodyLimit int64
 	// ModelHub serves /admin/api/hub/*; nil leaves those routes unmounted.
 	ModelHub *HubDeps
+	// ResponseCache serves /admin/api/response-cache*; nil leaves those routes unmounted.
+	ResponseCache *respcache.Cache
 }
 
 // NewHandlers builds the admin routes.
 func NewHandlers(d HandlersDeps) *Handlers {
-	return &Handlers{svc: d.Service, hub: d.Hub, done: d.Done, rt: d.Routing, tok: d.Tokens, lim: d.Limits, net: d.Network, voices: d.Voices, voiceBody: d.VoiceBodyLimit, modelHub: d.ModelHub}
+	return &Handlers{svc: d.Service, hub: d.Hub, done: d.Done, rt: d.Routing, tok: d.Tokens, lim: d.Limits, net: d.Network, voices: d.Voices, voiceBody: d.VoiceBodyLimit, modelHub: d.ModelHub, cache: d.ResponseCache}
 }
 
 // Register mounts the admin API on the router.
@@ -87,6 +91,9 @@ func (h *Handlers) Register(r *api.Router) {
 	}
 	if h.modelHub != nil {
 		h.registerModelHub(r)
+	}
+	if h.cache != nil {
+		h.registerResponseCache(r)
 	}
 	if h.net != nil {
 		r.Handle("GET "+apiPrefix+"/network", "admin_network", http.HandlerFunc(h.network))

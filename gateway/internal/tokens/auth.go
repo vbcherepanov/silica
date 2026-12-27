@@ -150,11 +150,13 @@ func (a *Auth) Rejected(r Reason) { a.obs.TokenRejection(string(r)) }
 
 // Grant is the identity and the limits of an authenticated request. A nil Grant is anonymous.
 type Grant struct {
-	ID      string
-	Label   string
-	models  []string
-	release func()
-	auth    *Auth
+	ID    string
+	Label string
+	// MaxParallel is the token's limit of parallel requests; 0 means none.
+	MaxParallel int
+	models      []string
+	release     func()
+	auth        *Auth
 }
 
 // Release gives back the parallel slot; call it once when the request ends.
@@ -242,7 +244,7 @@ func (a *Auth) check(bearer string, peer netip.Addr) (*Grant, error) {
 		return nil, &Rejection{Reason: ReasonMaxParallel, RetryAfter: parallelRetry}
 	}
 	a.store.Touch(m.ID)
-	return &Grant{ID: m.ID, Label: m.Label, models: m.Models, release: release, auth: a}, nil
+	return &Grant{ID: m.ID, Label: m.Label, MaxParallel: m.MaxParallel, models: m.Models, release: release, auth: a}, nil
 }
 
 // matchConfig compares against every config token without stopping at the first match.

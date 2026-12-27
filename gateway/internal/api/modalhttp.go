@@ -20,6 +20,10 @@ type modalEndpoint[J any] struct {
 	prepare func(*J, *models.Lease) (release func(), err error)
 	// exec talks to the engine and writes the response.
 	exec func(http.ResponseWriter, *ModalRun, *J) (Units, error)
+	// cache describes how the response cache may serve the request; nil keeps the route out of it. replay answers
+	// from a stored result with the writers of exec.
+	cache  func(*J) *CacheSpec
+	replay func(http.ResponseWriter, *ModalRun, *J) (Units, error)
 }
 
 // trackedWriter remembers whether the response has started, which decides how a late failure is reported.
@@ -47,10 +51,19 @@ func serveModal[J any](h *Handlers, ep modalEndpoint[J], w http.ResponseWriter, 
 		WriteError(w, oerr)
 		return
 	}
-	run, err := h.gen.StartModal(r.Context(), ModalSpec{
+	spec := ModalSpec{
 		ID: NewID(idPrefix(ep.route)), Route: ep.route, Need: ep.need, Model: ep.model(job),
 		Prepare: func(l *models.Lease) (func(), error) { return ep.prepare(job, l) },
-	})
+	}
+	if ep.cache != nil {
+		spec.Cache = ep.cache(job)
+	}
+	ctx, oerr := withCacheMode(r.Context(), r.Header)
+	if oerr != nil {
+		WriteError(w, oerr)
+		return
+	}
+	run, err := h.gen.StartModal(ctx, spec)
 	if err != nil {
 		WriteError(w, ToError(err))
 		return
@@ -59,7 +72,11 @@ func serveModal[J any](h *Handlers, ep modalEndpoint[J], w http.ResponseWriter, 
 	SetModel(r.Context(), run.Model)
 	run.SetHeaders(w.Header())
 	tw := &trackedWriter{ResponseWriter: w}
-	units, err := ep.exec(tw, run, job)
+	exec := ep.exec
+	if run.Hit() {
+		exec = ep.replay
+	}
+	units, err := exec(tw, run, job)
 	var reported *reportedError
 	switch {
 	case err == nil:
@@ -94,6 +111,8 @@ func idPrefix(route string) string {
 		return "rerank-"
 	case RouteTranscription:
 		return "transcr-"
+	case RouteSeparation:
+		return "separation-"
 	}
 	return "speech-"
 }

@@ -89,7 +89,7 @@ func formatFilters(kind string) []string {
 		return []string{FormatMLX, FormatGGUF, tagCTranslate2, tagGGML}
 	case wire.KindASRModel:
 		return []string{FormatMLX, FormatGGUF, tagCTranslate2, tagGGML}
-	case wire.KindTTSModel, wire.KindImageModel:
+	case wire.KindTTSModel, wire.KindImageModel, wire.KindSeparationModel:
 		return []string{FormatMLX}
 	}
 	return []string{FormatMLX, FormatGGUF}

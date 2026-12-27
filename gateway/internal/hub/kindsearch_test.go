@@ -294,6 +294,8 @@ func TestSupportOfByRuntime(t *testing.T) {
 		{"mlx chat", RepoInfo{ID: "a/b", PipelineTag: "text-generation", Tags: []string{"mlx"}}, "", true},
 		{"mlx tts", RepoInfo{ID: "a/b", PipelineTag: "text-to-speech", Library: "mlx"}, "", true},
 		{"gguf chat", RepoInfo{ID: "a/b", PipelineTag: "text-generation", Tags: []string{"gguf"}}, "", true},
+		{"mlx separation", RepoInfo{ID: "a/b", PipelineTag: "audio-to-audio", Tags: []string{"mlx"}}, "", true},
+		{"gguf separation", RepoInfo{ID: "a/b", PipelineTag: "audio-to-audio", Tags: []string{"gguf"}}, "", false},
 		{"gguf image", RepoInfo{ID: "a/b", PipelineTag: "text-to-image", Tags: []string{"gguf"}}, "", false},
 		{"ctranslate2 by files", RepoInfo{ID: "a/b", PipelineTag: "automatic-speech-recognition", Files: []RepoFile{{Path: "model.bin"}, {Path: "vocabulary.json"}}}, "", true},
 		{"model.bin alone", RepoInfo{ID: "a/b", PipelineTag: "automatic-speech-recognition", Files: []RepoFile{{Path: "model.bin"}}}, "", false},

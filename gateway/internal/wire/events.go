@@ -28,6 +28,7 @@ const (
 	EvCancelled     = "cancelled"
 	EvImageProgress = "image_progress"
 	EvImages        = "images"
+	EvSeparated     = "separated"
 )
 
 // Channels of a delta.
@@ -431,6 +432,50 @@ type Transcript struct {
 	Timing    OpTimes   `json:"timing"`
 }
 
+// SeparatedSource is one speaker's WAV file inside the media directory.
+type SeparatedSource struct {
+	Speaker       int     `json:"speaker"`
+	Path          string  `json:"path"`
+	Samples       int64   `json:"samples"`
+	Bytes         int64   `json:"bytes"`
+	RMS           float64 `json:"rms"`
+	ActiveSeconds float64 `json:"active_seconds"`
+}
+
+// OverlapSegment is a stretch of audio in which two voices spoke at once.
+type OverlapSegment struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+// Overlap is the overlap verdict of a separation. Detected and MedianCorrelation are nil when there was nothing to judge.
+type Overlap struct {
+	Detected          *bool            `json:"detected"`
+	Basis             string           `json:"basis"`
+	Segments          []OverlapSegment `json:"segments"`
+	OverlapSeconds    float64          `json:"overlap_seconds"`
+	BothActiveSeconds float64          `json:"both_active_seconds"`
+	MedianCorrelation *float64         `json:"median_correlation"`
+}
+
+// Separated is the terminal frame of separate.
+type Separated struct {
+	ID         string            `json:"id"`
+	Sources    []SeparatedSource `json:"sources"`
+	SampleRate int               `json:"sample_rate"`
+	Format     string            `json:"format"`
+	DurationS  float64           `json:"duration_s"`
+	Gain       float64           `json:"gain"`
+	Overlap    Overlap           `json:"overlap"`
+	Usage      AudioUsage        `json:"usage"`
+	Timing     OpTimes           `json:"timing"`
+}
+
+// AudioUsage is the audio processed by a separate op, for billing.
+type AudioUsage struct {
+	AudioSeconds float64 `json:"audio_seconds"`
+}
+
 // AudioStart opens a streamed speak reply; the file only ever grows.
 type AudioStart struct {
 	ID           string `json:"id"`
@@ -488,6 +533,7 @@ func (Scores) eventName() string        { return EvScores }
 func (Transcript) eventName() string    { return EvTranscript }
 func (ImageProgress) eventName() string { return EvImageProgress }
 func (Images) eventName() string        { return EvImages }
+func (Separated) eventName() string     { return EvSeparated }
 func (AudioStart) eventName() string    { return EvAudioStart }
 func (AudioChunk) eventName() string    { return EvAudioChunk }
 func (AudioEnd) eventName() string      { return EvAudioEnd }
@@ -546,8 +592,18 @@ func DecodeEvent(payload []byte) (Event, error) {
 		ev, err = decodeAs[ImageProgress](payload)
 	case EvImages:
 		ev, err = decodeAs[Images](payload)
+	case EvSeparated:
+		ev, err = decodeAs[Separated](payload)
 	case EvCancelled:
 		ev, err = decodeAs[Cancelled](payload)
+	case EvTranscriptReady:
+		ev, err = decodeAs[TranscriptReady](payload)
+	case EvTranscriptDelta:
+		ev, err = decodeAs[TranscriptDelta](payload)
+	case EvTranscriptTurn:
+		ev, err = decodeAs[TranscriptTurn](payload)
+	case EvTranscriptEnd:
+		ev, err = decodeAs[TranscriptEnd](payload)
 	case EvBye:
 		ev = Bye{}
 	case EvFatal:

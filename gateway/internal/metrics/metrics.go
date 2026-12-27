@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/vbcherepanov/silica/gateway/internal/models"
+	"github.com/vbcherepanov/silica/gateway/internal/respcache"
 	"github.com/vbcherepanov/silica/gateway/internal/wire"
 )
 
@@ -30,6 +31,7 @@ const (
 	labelDirection      = "direction"
 	labelCounter        = "counter"
 	labelCode           = "code"
+	labelResult         = "result"
 	tierRAM             = "ram"
 	tierDisk            = "disk"
 	msPerSecond         = 1000.0
@@ -42,6 +44,8 @@ var (
 	tokenBuckets = []float64{1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000}
 	loadBuckets  = []float64{0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300}
 	// hubDownloadBuckets span a few seconds to several hours.
+	// cacheLookupBuckets span a lookup in memory to a slow disk.
+	cacheLookupBuckets = []float64{0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1}
 	hubDownloadBuckets = []float64{5, 30, 60, 300, 600, 1800, 3600, 7200, 14400, 28800}
 	modelLabel         = []string{labelModel}
 	reasonLabels       = []string{labelModel, labelReason}
@@ -119,6 +123,10 @@ type Metrics struct {
 	hubRequests, hubDownloads, hubRetries                              *prometheus.CounterVec
 	hubRequestDuration, hubDownloadDuration                            *prometheus.HistogramVec
 	hubBytes                                                           prometheus.Counter
+	cacheRequests, cacheEvictions                                      *prometheus.CounterVec
+	cacheLookup                                                        prometheus.Histogram
+	cacheBytes, cacheEntries                                           prometheus.Gauge
+	live                                                               *LiveMetrics
 
 	mu   sync.Mutex
 	prev map[string]wire.Stats
@@ -173,7 +181,7 @@ func New() *Metrics {
 	m.modalFirstOutput = hist("silica:modality_time_to_first_output_seconds", "Time to the first byte of a streamed modality answer (first audio of speech), by route and model kind.", ttftBuckets, []string{labelRoute, labelKind})
 	m.modalItems = counter("silica:modality_items_total", "Texts embedded, pairs reranked, images and audio files processed, speech requests served.", []string{labelModel, labelRoute})
 	m.modalTokens = counter("silica:modality_input_tokens_total", "Input tokens reported by embedding and rerank requests.", []string{labelModel, labelRoute})
-	m.modalAudio = counter("silica:modality_audio_seconds_total", "Seconds of audio transcribed (in) and synthesised (out).", []string{labelModel, labelDirection})
+	m.modalAudio = counter("silica:modality_audio_seconds_total", "Seconds of audio transcribed or separated (in) and synthesised or separated (out).", []string{labelModel, labelDirection})
 	m.modalChars = counter("silica:modality_input_chars_total", "Characters sent to text-to-speech.", modelLabel)
 	m.engineModal = counter("silica:engine_modality_total", "Counters reported by non-chat engines.", []string{labelModel, labelCounter})
 	m.hubRequests = counter("silica:hub_requests_total", "Requests to the model hub, by operation and outcome.", []string{labelOp, labelOutcome})
@@ -182,7 +190,14 @@ func New() *Metrics {
 	m.hubDownloadDuration = hist("silica:hub_download_duration_seconds", "Duration of model downloads that ended.", hubDownloadBuckets, nil)
 	m.hubRetries = counter("silica:hub_download_retries_total", "Retried download attempts, by reason.", []string{labelRetryReason})
 	m.hubBytes = prometheus.NewCounter(prometheus.CounterOpts{Name: "silica:hub_downloaded_bytes_total", Help: "Bytes received for model downloads."})
+	m.cacheRequests = counter("silica:response_cache_requests_total", "Requests seen by the response cache, by kind and result (hit, miss, stored, bypass, inflight_shared).", []string{labelKind, labelResult})
+	m.cacheEvictions = counter("silica:response_cache_evictions_total", "Stored answers dropped, by reason.", []string{labelEvictionReason})
+	m.cacheLookup = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "silica:response_cache_lookup_seconds", Help: "Time of one response cache lookup.", Buckets: cacheLookupBuckets})
+	m.cacheBytes = prometheus.NewGauge(prometheus.GaugeOpts{Name: "silica:response_cache_bytes", Help: "Bytes of stored answers on disk."})
+	m.cacheEntries = prometheus.NewGauge(prometheus.GaugeOpts{Name: "silica:response_cache_entries", Help: "Stored answers."})
+	m.live = newLiveMetrics(m.reg)
 	m.reg.MustRegister(
+		m.cacheRequests, m.cacheEvictions, m.cacheLookup, m.cacheBytes, m.cacheEntries,
 		m.hubRequests, m.hubRequestDuration, m.hubDownloads, m.hubDownloadDuration, m.hubRetries, m.hubBytes,
 		m.modalRequests, m.modalDuration, m.modalFirstOutput, m.modalItems, m.modalTokens, m.modalAudio, m.modalChars, m.engineModal,
 		m.tokenRequests, m.tokenRejections, m.routingMatches, m.routingFallthrough, m.authFailures, m.authLockouts, m.memoryEvictions, m.promptTokens, m.genTokens, m.success, m.prefixQueries, m.prefixHits, m.preemptions,
@@ -384,3 +399,24 @@ func (m *Metrics) HubDownloadBytes(n int64) { m.hubBytes.Add(float64(n)) }
 
 // HubDownloadRetry implements hub.Observer.
 func (m *Metrics) HubDownloadRetry(reason string) { m.hubRetries.WithLabelValues(reason).Inc() }
+
+// CacheRequest implements respcache.Observer.
+func (m *Metrics) CacheRequest(kind respcache.Kind, result string) {
+	m.cacheRequests.WithLabelValues(string(kind), result).Inc()
+}
+
+// CacheLookup implements respcache.Observer.
+func (m *Metrics) CacheLookup(d time.Duration) { m.cacheLookup.Observe(d.Seconds()) }
+
+// CacheEvicted implements respcache.Observer.
+func (m *Metrics) CacheEvicted(_ respcache.Kind, reason string) {
+	m.cacheEvictions.WithLabelValues(reason).Inc()
+}
+
+// CacheSize implements respcache.Observer.
+func (m *Metrics) CacheSize(bytes int64, entries int) {
+	m.cacheBytes.Set(float64(bytes))
+	m.cacheEntries.Set(float64(entries))
+}
+
+var _ respcache.Observer = (*Metrics)(nil)

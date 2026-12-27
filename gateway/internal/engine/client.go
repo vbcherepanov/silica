@@ -153,6 +153,7 @@ type Client struct {
 	mu       sync.Mutex
 	streams  map[string]*Stream
 	speeches map[string]*Speech
+	lives    map[string]*LiveSession
 	calls    map[string]chan callReply
 	closeErr error
 	statsRaw []byte
@@ -171,6 +172,7 @@ func newClient(conn net.Conn, ready wire.Ready, log *slog.Logger, onStats StatsH
 		conn: conn, log: log, ready: ready, onStats: onStats, bufSize: bufSize,
 		streams:  make(map[string]*Stream),
 		speeches: make(map[string]*Speech),
+		lives:    make(map[string]*LiveSession),
 		calls:    make(map[string]chan callReply),
 		done:     make(chan struct{}),
 		bye:      make(chan struct{}),
@@ -244,6 +246,8 @@ func (c *Client) dispatch(ev wire.Event, raw []byte) {
 		c.finishCall(e.ID, callReply{ev: e})
 	case wire.Transcript:
 		c.finishCall(e.ID, callReply{ev: e})
+	case wire.Separated:
+		c.finishCall(e.ID, callReply{ev: e})
 	case wire.Cancelled:
 		c.onCancelled(e)
 	case wire.AudioStart:
@@ -256,6 +260,14 @@ func (c *Client) dispatch(ev wire.Event, raw []byte) {
 		c.onProgress(e.ID, e)
 	case wire.Images:
 		c.onAudio(e.ID, e, true)
+	case wire.TranscriptReady:
+		c.onLive(e.ID, e, false)
+	case wire.TranscriptDelta:
+		c.onLive(e.ID, e, false)
+	case wire.TranscriptTurn:
+		c.onLive(e.ID, e, false)
+	case wire.TranscriptEnd:
+		c.onLive(e.ID, e, true)
 	case wire.Stats:
 		c.onStatsEvent(e, raw)
 	case wire.Bye:
@@ -277,6 +289,10 @@ func (c *Client) onAccepted(e wire.Accepted) {
 func (c *Client) onError(e wire.ErrorEvent) {
 	rerr := &RequestError{Code: e.Code, Status: e.Status, Message: e.Message}
 	c.mu.Lock()
+	if c.failLiveLocked(e.ID, rerr) {
+		c.mu.Unlock()
+		return
+	}
 	if sp, ok := c.speeches[e.ID]; ok {
 		sp.err = rerr
 		c.removeSpeechLocked(sp)
@@ -378,6 +394,10 @@ func (c *Client) failPendingLocked(err error) {
 	for _, sp := range c.speeches {
 		sp.err = err
 		c.removeSpeechLocked(sp)
+	}
+	for _, ls := range c.lives {
+		ls.err = err
+		c.removeLiveLocked(ls)
 	}
 	for id, ch := range c.calls {
 		ch <- callReply{err: err}

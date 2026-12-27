@@ -47,18 +47,29 @@ type ServeFlags struct {
 	ThinkingBudget   wire.ThinkingBudget
 	FastPath         bool
 
-	MtpSampling, MtpDraftVocab                                                                                                           string
-	MtpWideVerify, QsaPreallocIndex, MtpHeadPrefill, MtpCostRecovery, MtpSeeded, VisionPrefillPlain, NgramReadahead, NgramResidentScales bool
-	VisionPrefillTokens, VisionCheckpointTokens                                                                                          wire.TokenStep
-	VisionPrefillRows                                                                                                                    int
-	MaxQueue                                                                                                                             int
-	ReqTimeout                                                                                                                           time.Duration
-	IdleTTL                                                                                                                              time.Duration
-	CacheDir                                                                                                                             string
-	CacheDisk                                                                                                                            CacheDiskSize
-	Python                                                                                                                               string
-	LogLevel                                                                                                                             string
-	HubURL                                                                                                                               string
+	MtpSampling, MtpDraftVocab, MtpDepthCost                                                                                                                                                     string
+	FastPathDecode, FastPathHyper, MtpWideVerify, QsaPreallocIndex, MtpHeadPrefill, MtpCostRecovery, MtpWarmup, NgramHostIds, MtpSeeded, VisionPrefillPlain, NgramReadahead, NgramResidentScales bool
+	DecodeEvalStride, VisionPrefillTokens, VisionCheckpointTokens                                                                                                                                wire.TokenStep
+	VisionPrefillRows                                                                                                                                                                            int
+	MaxQueue                                                                                                                                                                                     int
+	ReqTimeout                                                                                                                                                                                   time.Duration
+	IdleTTL                                                                                                                                                                                      time.Duration
+	CacheDir                                                                                                                                                                                     string
+	CacheDisk                                                                                                                                                                                    CacheDiskSize
+	Python                                                                                                                                                                                       string
+	LogLevel                                                                                                                                                                                     string
+	HubURL                                                                                                                                                                                       string
+	ResponseCache                                                                                                                                                                                bool
+	ResponseCacheDir                                                                                                                                                                             string
+	ResponseCacheMaxBytes                                                                                                                                                                        AutoSize
+	ResponseCacheTTL                                                                                                                                                                             time.Duration
+	ResponseCacheMaxEntryBytes                                                                                                                                                                   Size
+	ResponseCacheScope                                                                                                                                                                           string
+	ResponseCacheAllowSampled                                                                                                                                                                    bool
+	ResponseCacheKinds                                                                                                                                                                           string
+
+	// kindsErr is the problem found in --response-cache-kinds, reported by Resolve.
+	kindsErr error
 
 	// ModelPath is the optional positional argument.
 	ModelPath string
@@ -97,8 +108,14 @@ func RegisterServeFlags(fs *flag.FlagSet) *ServeFlags {
 	fs.BoolVar(&f.DraftSeeded, "draft-seeded", false, "also draft requests with a seed and temperature above 0")
 	fs.Var(&f.ThinkingBudget, "thinking-budget", "reasoning budget of chat and vision models, "+wire.ThinkingBudgetAutoWord+", "+wire.ThinkingBudgetOffWord+" or a number of tokens; at the budget the engine closes the thinking block ("+wire.ThinkingBudgetAutoWord+", the default: half of what the request may generate; "+wire.ThinkingBudgetOffWord+": no limit; 0 allows no reasoning)")
 	fs.BoolVar(&f.FastPath, "fast-path", wire.DefaultFastPath, "fused fast path of supported models (--fast-path=false turns it off)")
+	fs.BoolVar(&f.FastPathHyper, "fast-path-hyper", wire.DefaultFastPathHyper, "vision, Qwen4 (needs --fast-path): run the hyper-connections of the decode step and the MTP verify pass as two Metal kernels, each checked against mlx-vlm's ops at start (--fast-path-hyper=false keeps mlx-vlm's ops there)")
+	fs.BoolVar(&f.FastPathDecode, "fast-path-decode", wire.DefaultFastPathDecode, "vision, Qwen4 (needs --fast-path): run the decode step and the MTP verify pass on the merged weights of the fast path (--fast-path-decode=false keeps mlx-vlm's own forward there)")
+	fs.Var(&f.DecodeEvalStride, "decode-eval-stride", fmt.Sprintf("vision, Qwen4: layers between hand-offs of queued work to the GPU in a decode or verify pass, %s or at least %d (%s, the default, is 1, as mlx-vlm does it, until a measurement picks a better one)", wire.TokenStepAutoWord, wire.MinDecodeEvalStride, wire.TokenStepAutoWord))
 	fs.StringVar(&f.MtpSampling, "mtp-sampling", "", "vision, MTP head, temperature above 0: "+strings.Join(wire.MtpSamplingModes, " or ")+" (default: engine default, "+wire.DefaultMtpSampling+")")
 	fs.StringVar(&f.MtpDraftVocab, "mtp-draft-vocab", "", "vision, MTP head, temperature 0: "+strings.Join(wire.MtpDraftVocabModes, " or ")+" (default: engine default, "+wire.DefaultMtpDraftVocab+")")
+	fs.StringVar(&f.MtpDepthCost, "mtp-depth-cost", "", "vision, MTP head: how the draft policy prices a pass, "+strings.Join(wire.MtpDepthCostModes, " or ")+" (default: engine default, "+wire.DefaultMtpDepthCost+"; per_width measures each number of guesses and ignores samples taken under foreign load, legacy keeps one average extra cost)")
+	fs.BoolVar(&f.MtpWarmup, "mtp-warmup", wire.DefaultMtpWarmup, "vision, MTP head: run a verify pass of every width and the head once on a dummy prompt when the engine is ready, so the first pass of a width does not compile its kernel (--mtp-warmup=false skips it)")
+	fs.BoolVar(&f.NgramHostIds, "ngram-host-ids", wire.DefaultNgramHostIds, "vision, Qwen4 with an MTP head: compute the n-gram rows of a decode step on the host from the token history instead of reading them back from the GPU (--ngram-host-ids=false keeps mlx-vlm's ids; the host ids are compared with the model's on the first calls and dropped at the first difference)")
 	fs.BoolVar(&f.MtpWideVerify, "mtp-wide-verify", wire.DefaultMtpWideVerify, "vision, Qwen4 with an MTP head: check a guessed block at long context in one pass")
 	fs.BoolVar(&f.QsaPreallocIndex, "qsa-prealloc-index", wire.DefaultQsaPreallocIndex, "vision, Qwen4: keep the indexer keys in a buffer written in place")
 	fs.BoolVar(&f.MtpHeadPrefill, "mtp-head-prefill", wire.DefaultMtpHeadPrefill, "vision, MTP head: let the head read the end of the prompt before its first guess")
@@ -118,6 +135,7 @@ func RegisterServeFlags(fs *flag.FlagSet) *ServeFlags {
 	fs.StringVar(&f.Python, "engine-python", "", "interpreter with silica_engine installed (env "+EnginePythonEnv+")")
 	fs.StringVar(&f.LogLevel, "log-level", DefaultLogLevel, "log level: debug, info, warn, error")
 	fs.StringVar(&f.HubURL, "hub-url", "", "model hub base URL (env "+HubURLEnv+"; default "+DefaultHubURL+")")
+	f.registerResponseCacheFlags(fs)
 	registerRemovedFlags(fs)
 	return f
 }
@@ -151,6 +169,9 @@ func (f *ServeFlags) Resolve(fs *flag.FlagSet) (Config, error) {
 		return cfg, err
 	}
 	f.apply(&cfg, set)
+	if f.kindsErr != nil {
+		return cfg, f.kindsErr
+	}
 	if err := f.addPositional(&cfg); err != nil {
 		return cfg, err
 	}
@@ -269,6 +290,7 @@ func (f *ServeFlags) apply(cfg *Config, set map[string]bool) {
 	if set["hub-url"] {
 		cfg.Hub.URL = f.HubURL
 	}
+	f.applyResponseCache(set, cfg)
 }
 
 func (f *ServeFlags) addPositional(cfg *Config) error {
@@ -308,15 +330,22 @@ func (f *ServeFlags) applyEngineTuning(set map[string]bool, cfg *Config) {
 	if set["mtp-draft-vocab"] {
 		t.MtpDraftVocab = f.MtpDraftVocab
 	}
+	if set["mtp-depth-cost"] {
+		t.MtpDepthCost = f.MtpDepthCost
+	}
 	for _, b := range []struct {
 		name string
 		val  bool
 		dst  **bool
 	}{
+		{"fast-path-decode", f.FastPathDecode, &t.FastPathDecode},
+		{"fast-path-hyper", f.FastPathHyper, &t.FastPathHyper},
 		{"mtp-wide-verify", f.MtpWideVerify, &t.MtpWideVerify},
 		{"qsa-prealloc-index", f.QsaPreallocIndex, &t.QsaPreallocIndex},
 		{"mtp-head-prefill", f.MtpHeadPrefill, &t.MtpHeadPrefill},
 		{"mtp-cost-recovery", f.MtpCostRecovery, &t.MtpCostRecovery},
+		{"mtp-warmup", f.MtpWarmup, &t.MtpWarmup},
+		{"ngram-host-ids", f.NgramHostIds, &t.NgramHostIds},
 		{"mtp-seeded", f.MtpSeeded, &t.MtpSeeded},
 		{"vision-prefill-plain", f.VisionPrefillPlain, &t.VisionPrefillPlain},
 		{"ngram-readahead", f.NgramReadahead, &t.NgramReadahead},
@@ -336,5 +365,8 @@ func (f *ServeFlags) applyEngineTuning(set map[string]bool, cfg *Config) {
 	}
 	if set["vision-prefill-rows"] {
 		t.VisionPrefillRows = f.VisionPrefillRows
+	}
+	if set["decode-eval-stride"] {
+		t.DecodeEvalStride = f.DecodeEvalStride
 	}
 }

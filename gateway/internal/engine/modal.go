@@ -38,6 +38,17 @@ func (c *Client) Transcribe(ctx context.Context, req wire.Transcribe) (wire.Tran
 	return typed[wire.Transcript](ev)
 }
 
+// Separate splits a file inside the media directory into one WAV file per speaker. The files named in the
+// reply belong to the caller, who must delete them.
+func (c *Client) Separate(ctx context.Context, req wire.Separate) (wire.Separated, error) {
+	req.Op, req.ID = wire.OpSeparate, c.nextOpID()
+	ev, err := c.exchange(ctx, req.ID, req, true)
+	if err != nil {
+		return wire.Separated{}, err
+	}
+	return typed[wire.Separated](ev)
+}
+
 func typed[T wire.Event](ev wire.Event) (T, error) {
 	v, ok := ev.(T)
 	if !ok {
@@ -49,6 +60,10 @@ func typed[T wire.Event](ev wire.Event) (T, error) {
 
 func (c *Client) onCancelled(e wire.Cancelled) {
 	c.mu.Lock()
+	if c.failLiveLocked(e.ID, ErrOpCancelled) {
+		c.mu.Unlock()
+		return
+	}
 	if sp, ok := c.speeches[e.ID]; ok {
 		sp.err = ErrOpCancelled
 		c.removeSpeechLocked(sp)

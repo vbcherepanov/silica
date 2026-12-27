@@ -36,6 +36,8 @@ func (h *Handlers) rerank(w http.ResponseWriter, r *http.Request) {
 		model:   func(j *rerankJob) string { return j.req.Model },
 		prepare: checkRerankLimits,
 		exec:    execRerank,
+		cache:   h.gen.rerankCacheSpec,
+		replay:  replayRerank,
 	}, w, r)
 }
 
@@ -79,11 +81,27 @@ func execRerank(w http.ResponseWriter, run *ModalRun, j *rerankJob) (Units, erro
 	for _, t := range tokens {
 		total += t
 	}
-	WriteJSON(w, http.StatusOK, openai.RerankResponse{
+	resp := openai.RerankResponse{
 		ID: run.ID(), Object: openai.ObjectRerank, Model: run.Model, Results: rankResults(scores, j),
 		Usage: openai.TokenUsage{PromptTokens: total, TotalTokens: total},
-	})
-	return Units{Items: len(j.req.Documents), InputTokens: total}, nil
+	}
+	units := Units{Items: len(j.req.Documents), InputTokens: total}
+	if run.StoreJSON(modalInfo{Units: units}, resp) {
+		w.Header().Set(HeaderCache, CacheStored)
+	}
+	WriteJSON(w, http.StatusOK, resp)
+	return units, nil
+}
+
+// replayRerank answers from a stored result, with a response id of its own.
+func replayRerank(w http.ResponseWriter, run *ModalRun, _ *rerankJob) (Units, error) {
+	v, resp, err := cachedResult[openai.RerankResponse](run)
+	if err != nil {
+		return Units{}, err
+	}
+	resp.ID, resp.Model = run.ID(), run.Model
+	WriteJSON(w, http.StatusOK, resp)
+	return v.Info.Units, nil
 }
 
 // rankResults sorts the documents by score, best first (ties keep the request order), and keeps top_n.

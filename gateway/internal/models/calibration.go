@@ -87,8 +87,12 @@ type Variant struct {
 	// PassBytes what its largest forward pass raises memory by (embedding and rerank, the highest over the loads;
 	// 0 for an engine that does not measure it) and LoadFloorBytes the least a kill while loading says the load
 	// needs. All three guard against a kernel kill and only a reset narrows them.
-	LoadPeakBytes  int64 `json:"load_peak_bytes,omitempty"`
-	PassBytes      int64 `json:"pass_bytes,omitempty"`
+	LoadPeakBytes int64 `json:"load_peak_bytes,omitempty"`
+	PassBytes     int64 `json:"pass_bytes,omitempty"`
+	// PassFit says PassBytes was measured the way the engine does now: the fixed part of a pass apart from the
+	// cost of a token, and only when the sample was not cut short by the memory ceiling. A value without it (what
+	// 0.2.2 and 0.2.3 wrote) charged the fixed part to every token and is ignored: it asked a 0.6B model for 15 GB.
+	PassFit        bool  `json:"pass_fit,omitempty"`
 	LoadFloorBytes int64 `json:"load_floor_bytes,omitempty"`
 	// What a variant with its experts on disk measured, for the speed estimate only: the read rate of the weight
 	// files, the seconds of a token besides reads and syncs, the seconds one paged layer takes to bring its
@@ -328,6 +332,9 @@ func (c *Calibration) ObserveReady(k VariantKey, r wire.MemoryReport) Variant {
 	return c.updateLocked(k, func(v *Variant) {
 		v.BaselineBytes = max(v.BaselineBytes, r.BaselineBytes)
 		v.LoadPeakBytes = max(v.LoadPeakBytes, r.LoadPeakBytes)
+		if !v.PassFit {
+			v.PassBytes, v.PassFit = 0, true
+		}
 		v.PassBytes = max(v.PassBytes, r.PassBytes)
 		// A fact of the model, not a peak: the latest count an engine reported stands, and an engine that reports
 		// none leaves the recorded one.

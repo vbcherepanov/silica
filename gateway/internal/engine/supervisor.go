@@ -26,6 +26,9 @@ const (
 	// DefaultKillWait is how long Stop and Kill wait for the process to be gone after SIGKILL.
 	DefaultKillWait = 5 * time.Second
 	exitDrainGrace  = 2 * time.Second
+	// exitReapGrace is how long a lost engine connection waits for the process to be reaped, so that its exit
+	// status and signal can be named: the socket reaches EOF a moment before the kernel reports the exit.
+	exitReapGrace   = 2 * time.Second
 	socketName      = "engine.sock"
 	socketDirPrefix = "silica-"
 )
@@ -369,11 +372,18 @@ func (s *Supervisor) handshakeFailure(ctx context.Context, proc Process, err err
 	if cause := context.Cause(ctx); cause != nil {
 		return fmt.Errorf("waiting for ready: %w", cause)
 	}
+	t := time.NewTimer(exitReapGrace)
+	defer t.Stop()
 	select {
 	case <-proc.Done():
-		return fmt.Errorf("engine exited during load: %w", exitReason(proc, hardLimit))
-	default:
-		return fmt.Errorf("waiting for ready: %w", err)
+		reason := exitReason(proc, hardLimit)
+		s.o.Log.Error("engine exited during load", slog.String("error", reason.Error()),
+			slog.String("connection", err.Error()))
+		return fmt.Errorf("engine exited during load: %w", reason)
+	case <-t.C:
+		return fmt.Errorf("waiting for ready: %w (the engine closed the connection and is still running)", err)
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for ready: %w", context.Cause(ctx))
 	}
 }
 

@@ -25,6 +25,7 @@ type Handlers struct {
 	limits   BodyLimits
 	maxItems int
 	voices   *VoiceAPI
+	live     LiveDeps
 }
 
 // HandlersDeps are the constructor dependencies of Handlers.
@@ -43,16 +44,18 @@ type HandlersDeps struct {
 	MaxItems int
 	// Voices is the store of cloned-voice samples; nil answers the voice routes with 503.
 	Voices *voices.Store
+	// Live configures the live transcription socket.
+	Live LiveDeps
 }
 
 // BodyLimits are the request body limits, in bytes, of the routes with a limit of their own.
 type BodyLimits struct {
-	Chat, Embeddings, Rerank, Transcriptions, Speech, Voices, Images int64
+	Chat, Embeddings, Rerank, Transcriptions, Speech, Voices, Images, Separations int64
 }
 
 func NewHandlers(d HandlersDeps) *Handlers {
 	return &Handlers{gen: d.Generator, models: d.Models, auth: d.Auth, guard: d.Guard,
-		version: d.Version, timeout: d.Timeout, started: time.Now(), limits: d.Limits, maxItems: d.MaxItems, voices: &VoiceAPI{Store: d.Voices}}
+		version: d.Version, timeout: d.Timeout, started: time.Now(), limits: d.Limits, maxItems: d.MaxItems, voices: &VoiceAPI{Store: d.Voices}, live: d.Live.withDefaults()}
 }
 
 // Register mounts every OpenAI-compatible and operational route.
@@ -67,7 +70,9 @@ func (h *Handlers) Register(r *Router) {
 	r.HandleLimited("POST /v1/rerank", RouteRerank, h.limits.Rerank, authed(h.rerank))
 	r.HandleLimited("POST /v1/images/generations", RouteImages, h.limits.Images, authed(h.imageGenerations))
 	r.HandleLimited("POST /v1/audio/transcriptions", RouteTranscription, h.limits.Transcriptions, authed(h.transcriptions))
+	r.Handle("GET /v1/audio/transcriptions/realtime", RouteTranscriptionLive, authed(h.liveTranscribe))
 	r.HandleLimited("POST /v1/audio/translations", RouteTranslation, h.limits.Transcriptions, authed(h.translations))
+	r.HandleLimited("POST /v1/audio/separations", RouteSeparation, h.limits.Separations, authed(h.separations))
 	r.HandleLimited("POST /v1/audio/voices", RouteVoices, h.limits.Voices, authed(h.voiceCreate))
 	r.Handle("GET /v1/audio/voices", RouteVoices, authed(h.voiceList))
 	r.Handle("GET /v1/audio/voices/{id}", RouteVoices, authed(h.voiceGet))
@@ -133,6 +138,8 @@ type endpoint[Req, Resp any] struct {
 	start  func(context.Context, *Req, openai.Params) (*Run, error)
 	stream func(http.ResponseWriter, *Run, *Req, openai.Params)
 	build  func(*Run, *Req) (Resp, error)
+	// replay answers from the response cache: the same writers as a live answer, fed with the stored result.
+	replay func(http.ResponseWriter, *Run, *Req, openai.Params)
 }
 
 func serveGeneration[Req, Resp any](ep endpoint[Req, Resp], w http.ResponseWriter, r *http.Request) {
@@ -141,7 +148,12 @@ func serveGeneration[Req, Resp any](ep endpoint[Req, Resp], w http.ResponseWrite
 		WriteError(w, oerr)
 		return
 	}
-	run, err := ep.start(r.Context(), req, params)
+	ctx, oerr := withCacheMode(r.Context(), r.Header)
+	if oerr != nil {
+		WriteError(w, oerr)
+		return
+	}
+	run, err := ep.start(ctx, req, params)
 	if err != nil {
 		WriteError(w, ToError(err))
 		return
@@ -149,6 +161,10 @@ func serveGeneration[Req, Resp any](ep endpoint[Req, Resp], w http.ResponseWrite
 	defer run.Close()
 	SetModel(r.Context(), run.Model)
 	run.SetHeaders(w.Header())
+	if run.Hit() {
+		ep.replay(w, run, req, params)
+		return
+	}
 	if run.Stream() {
 		ep.stream(w, run, req, params)
 		return
@@ -158,6 +174,9 @@ func serveGeneration[Req, Resp any](ep endpoint[Req, Resp], w http.ResponseWrite
 		run.Fail(err)
 		WriteError(w, ToError(err))
 		return
+	}
+	if run.CommitCache() {
+		w.Header().Set(HeaderCache, CacheStored)
 	}
 	WriteJSON(w, http.StatusOK, resp)
 }
@@ -172,6 +191,9 @@ func (h *Handlers) chat(w http.ResponseWriter, r *http.Request) {
 			StreamChat(w, run, p.IncludeUsage)
 		},
 		build: func(run *Run, _ *openai.ChatRequest) (openai.ChatResponse, error) { return ChatResponse(run) },
+		replay: func(w http.ResponseWriter, run *Run, _ *openai.ChatRequest, p openai.Params) {
+			ReplayChat(w, run, p.IncludeUsage)
+		},
 	}, w, r)
 }
 
@@ -185,6 +207,9 @@ func (h *Handlers) completions(w http.ResponseWriter, r *http.Request) {
 			StreamCompletion(w, run, req, p.IncludeUsage)
 		},
 		build: CompletionResponse,
+		replay: func(w http.ResponseWriter, run *Run, req *openai.CompletionRequest, p openai.Params) {
+			ReplayCompletion(w, run, req, p.IncludeUsage)
+		},
 	}, w, r)
 }
 

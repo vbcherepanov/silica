@@ -39,6 +39,9 @@ var pipelineKinds = map[string]string{
 	"text-to-speech":               wire.KindTTSModel,
 	"text-to-audio":                wire.KindTTSModel,
 	"text-to-image":                wire.KindImageModel,
+	// audio-to-audio holds speech separation and enhancement models; the engine runs the separation ones (SepFormer),
+	// which the hub metadata cannot tell apart, so a repository of this task is offered as a separation model.
+	"audio-to-audio": wire.KindSeparationModel,
 }
 
 // kindQuery is one hub query that finds models of a kind: the documented server-side filters of the model
@@ -52,13 +55,14 @@ type kindQuery struct {
 // pipeline_tag per query, so a kind that models are filed under in several tasks needs several queries; the
 // catalog merges their results (see searchKind) and keeps the entries KindOf takes for the kind.
 var kindQueries = map[string][]kindQuery{
-	wire.KindChatModel:      {{pipeline: "text-generation"}},
-	wire.KindVisionModel:    {{pipeline: "image-text-to-text"}, {pipeline: "image-to-text"}},
-	wire.KindEmbeddingModel: {{pipeline: "feature-extraction"}, {pipeline: "sentence-similarity"}},
-	wire.KindRerankModel:    {{pipeline: "text-ranking"}, {tag: "reranker"}},
-	wire.KindASRModel:       {{pipeline: "automatic-speech-recognition"}},
-	wire.KindTTSModel:       {{pipeline: "text-to-speech"}, {pipeline: "text-to-audio"}},
-	wire.KindImageModel:     {{pipeline: "text-to-image"}},
+	wire.KindChatModel:       {{pipeline: "text-generation"}},
+	wire.KindVisionModel:     {{pipeline: "image-text-to-text"}, {pipeline: "image-to-text"}},
+	wire.KindEmbeddingModel:  {{pipeline: "feature-extraction"}, {pipeline: "sentence-similarity"}},
+	wire.KindRerankModel:     {{pipeline: "text-ranking"}, {tag: "reranker"}},
+	wire.KindASRModel:        {{pipeline: "automatic-speech-recognition"}},
+	wire.KindTTSModel:        {{pipeline: "text-to-speech"}, {pipeline: "text-to-audio"}},
+	wire.KindImageModel:      {{pipeline: "text-to-image"}},
+	wire.KindSeparationModel: {{pipeline: "audio-to-audio"}},
 }
 
 // rerankerTag is the tag reranker repositories carry whatever their task is filed as.

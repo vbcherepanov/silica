@@ -8,17 +8,18 @@ import (
 
 // Model kinds reported in ready.model.kind.
 const (
-	KindChatModel      = "chat"
-	KindVisionModel    = "vision"
-	KindEmbeddingModel = "embedding"
-	KindRerankModel    = "rerank"
-	KindASRModel       = "asr"
-	KindTTSModel       = "tts"
-	KindImageModel     = "image"
+	KindChatModel       = "chat"
+	KindVisionModel     = "vision"
+	KindEmbeddingModel  = "embedding"
+	KindRerankModel     = "rerank"
+	KindASRModel        = "asr"
+	KindTTSModel        = "tts"
+	KindImageModel      = "image"
+	KindSeparationModel = "separation"
 )
 
 // ModelKinds lists every kind the gateway knows, in documentation order.
-var ModelKinds = []string{KindChatModel, KindVisionModel, KindEmbeddingModel, KindRerankModel, KindASRModel, KindTTSModel, KindImageModel}
+var ModelKinds = []string{KindChatModel, KindVisionModel, KindEmbeddingModel, KindRerankModel, KindASRModel, KindTTSModel, KindImageModel, KindSeparationModel}
 
 // ValidKind reports whether k names a model kind.
 func ValidKind(k string) bool { return slices.Contains(ModelKinds, k) }
@@ -31,12 +32,13 @@ type Capabilities struct {
 	Backend string `json:"backend,omitempty"`
 	Device  string `json:"device,omitempty"`
 
-	Vision    *VisionCaps    `json:"vision,omitempty"`
-	Embedding *EmbeddingCaps `json:"embedding,omitempty"`
-	Rerank    *RerankCaps    `json:"rerank,omitempty"`
-	ASR       *ASRCaps       `json:"asr,omitempty"`
-	TTS       *TTSCaps       `json:"tts,omitempty"`
-	Image     *ImageCaps     `json:"image,omitempty"`
+	Vision     *VisionCaps     `json:"vision,omitempty"`
+	Embedding  *EmbeddingCaps  `json:"embedding,omitempty"`
+	Rerank     *RerankCaps     `json:"rerank,omitempty"`
+	ASR        *ASRCaps        `json:"asr,omitempty"`
+	TTS        *TTSCaps        `json:"tts,omitempty"`
+	Image      *ImageCaps      `json:"image,omitempty"`
+	Separation *SeparationCaps `json:"separation,omitempty"`
 	// StructuredOutput lists the constrained-decoding features of a chat engine: json_object, json_schema, grammar.
 	StructuredOutput []string `json:"structured_output,omitempty"`
 
@@ -153,6 +155,8 @@ type ASRCaps struct {
 	// Tasks lists "transcribe" and, for models that can, "translate"; empty reads as transcribe only.
 	Tasks  []string `json:"tasks"`
 	Prompt bool     `json:"prompt"`
+	// Live is present when the engine serves live transcription.
+	Live *LiveCaps `json:"live,omitempty"`
 }
 
 // Can reports whether the model offers the task.
@@ -196,6 +200,17 @@ type VoiceCloning struct {
 	ReferenceText string   `json:"reference_text"`
 	// ReferenceRequired is true when every request must carry a reference sample (cloning-only models).
 	ReferenceRequired bool `json:"reference_required"`
+}
+
+// SeparationCaps are the limits and the output of a speech separation model.
+type SeparationCaps struct {
+	SampleRate      int      `json:"sample_rate"`
+	Speakers        int      `json:"speakers"`
+	MaxAudioSeconds float64  `json:"max_audio_seconds"`
+	MaxAudioBytes   int64    `json:"max_audio_bytes"`
+	Formats         []string `json:"formats"`
+	OutputFormat    string   `json:"output_format"`
+	WindowSeconds   float64  `json:"window_seconds"`
 }
 
 // ImageCaps are the limits of a text-to-image model.

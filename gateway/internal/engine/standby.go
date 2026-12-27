@@ -180,6 +180,8 @@ func PreimportStack(kind string) string {
 		return "tts"
 	case wire.KindASRModel:
 		return "speech"
+	case wire.KindSeparationModel:
+		return "separation"
 	default:
 		return ""
 	}

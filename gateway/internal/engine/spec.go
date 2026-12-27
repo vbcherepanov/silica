@@ -78,10 +78,13 @@ type Spec struct {
 type VisionTuning struct {
 	MtpSampling            string
 	MtpDraftVocab          string
+	MtpDepthCost           string
 	MtpWideVerify          *bool
 	QsaPreallocIndex       *bool
 	MtpHeadPrefill         *bool
 	MtpCostRecovery        *bool
+	MtpWarmup              *bool
+	NgramHostIds           *bool
 	MtpSeeded              *bool
 	VisionPrefillPlain     *bool
 	NgramReadahead         *bool
@@ -89,6 +92,9 @@ type VisionTuning struct {
 	VisionPrefillTokens    wire.TokenStep
 	VisionCheckpointTokens *wire.TokenStep
 	VisionPrefillRows      int
+	FastPathDecode         *bool
+	FastPathHyper          *bool
+	DecodeEvalStride       wire.TokenStep
 }
 
 // Over returns t with every unset field taken from d.
@@ -96,11 +102,14 @@ func (t VisionTuning) Over(d VisionTuning) VisionTuning {
 	return VisionTuning{
 		MtpSampling: cmp.Or(t.MtpSampling, d.MtpSampling), MtpDraftVocab: cmp.Or(t.MtpDraftVocab, d.MtpDraftVocab),
 		MtpWideVerify: cmp.Or(t.MtpWideVerify, d.MtpWideVerify), QsaPreallocIndex: cmp.Or(t.QsaPreallocIndex, d.QsaPreallocIndex),
-		MtpHeadPrefill: cmp.Or(t.MtpHeadPrefill, d.MtpHeadPrefill), MtpCostRecovery: cmp.Or(t.MtpCostRecovery, d.MtpCostRecovery), MtpSeeded: cmp.Or(t.MtpSeeded, d.MtpSeeded), VisionPrefillPlain: cmp.Or(t.VisionPrefillPlain, d.VisionPrefillPlain),
+		MtpHeadPrefill: cmp.Or(t.MtpHeadPrefill, d.MtpHeadPrefill), MtpCostRecovery: cmp.Or(t.MtpCostRecovery, d.MtpCostRecovery), MtpWarmup: cmp.Or(t.MtpWarmup, d.MtpWarmup), NgramHostIds: cmp.Or(t.NgramHostIds, d.NgramHostIds), MtpDepthCost: cmp.Or(t.MtpDepthCost, d.MtpDepthCost), MtpSeeded: cmp.Or(t.MtpSeeded, d.MtpSeeded), VisionPrefillPlain: cmp.Or(t.VisionPrefillPlain, d.VisionPrefillPlain),
 		NgramReadahead: cmp.Or(t.NgramReadahead, d.NgramReadahead), NgramResidentScales: cmp.Or(t.NgramResidentScales, d.NgramResidentScales),
 		VisionPrefillTokens:    cmp.Or(t.VisionPrefillTokens, d.VisionPrefillTokens),
 		VisionCheckpointTokens: cmp.Or(t.VisionCheckpointTokens, d.VisionCheckpointTokens),
 		VisionPrefillRows:      cmp.Or(t.VisionPrefillRows, d.VisionPrefillRows),
+		FastPathDecode:         cmp.Or(t.FastPathDecode, d.FastPathDecode),
+		FastPathHyper:          cmp.Or(t.FastPathHyper, d.FastPathHyper),
+		DecodeEvalStride:       cmp.Or(t.DecodeEvalStride, d.DecodeEvalStride),
 	}
 }
 
@@ -116,6 +125,8 @@ type ModalLimits struct {
 	MaxAudioBytes   int64
 	MaxVideoBytes   int64
 	MaxTTSChars     int
+	// SeparationWindowBytes is the working memory of one pass of a separation model; 0 lets the engine derive it.
+	SeparationWindowBytes int64
 }
 
 // optLogLevel belongs to the process command line; a standby engine already has it and refuses it in a load.
@@ -201,10 +212,18 @@ func (s Spec) options() []option {
 	flag("qsa_prealloc_index", v.QsaPreallocIndex)
 	flag("mtp_head_prefill", v.MtpHeadPrefill)
 	flag("mtp_cost_recovery", v.MtpCostRecovery)
+	text("mtp_depth_cost", v.MtpDepthCost)
+	flag("mtp_warmup", v.MtpWarmup)
+	flag("ngram_host_ids", v.NgramHostIds)
 	flag("mtp_seeded", v.MtpSeeded)
 	flag("vision_prefill_plain", v.VisionPrefillPlain)
 	flag("ngram_readahead", v.NgramReadahead)
 	flag("ngram_resident_scales", v.NgramResidentScales)
+	flag("fast_path_decode", v.FastPathDecode)
+	flag("fast_path_hyper", v.FastPathHyper)
+	if v.DecodeEvalStride.Explicit() {
+		num("decode_eval_stride", int64(v.DecodeEvalStride))
+	}
 	if v.VisionPrefillTokens.Explicit() {
 		num("vision_prefill_tokens", int64(v.VisionPrefillTokens))
 	}
@@ -226,6 +245,7 @@ func (s Spec) options() []option {
 	num("max_audio_bytes", m.MaxAudioBytes)
 	num("max_video_bytes", m.MaxVideoBytes)
 	num("max_tts_chars", int64(m.MaxTTSChars))
+	num("separation_window_bytes", m.SeparationWindowBytes)
 	return out
 }
 

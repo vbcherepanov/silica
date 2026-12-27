@@ -105,12 +105,29 @@ type Request struct {
 	// Check refuses a request the leased model cannot serve (an unsupported decoding constraint); nil means
 	// nothing to check. Rules skip candidates that fail it, and the normal path answers its error before loading.
 	Check func(*models.Lease) error
+	// Intercept, when set, is asked about every model that has passed the scope, kind and capability checks and is
+	// about to be leased. A non-nil answer is the result of the request: no lease is taken and the model is not
+	// loaded (the response cache answers a repeated request this way). An error fails the request.
+	Intercept func(Candidate) (any, error)
+}
+
+// Candidate is a model the router is about to lease.
+type Candidate struct {
+	// ModelID is the canonical model id; FellBack is true when fallback_to_default chose it.
+	ModelID  string
+	FellBack bool
+	// Rule is the id of the rule that chose the model; empty on the normal path.
+	Rule string
+	// Cache is the response cache override of that rule.
+	Cache CacheOverride
 }
 
 // Result tells who served the request.
 type Result struct {
 	// Rule is the id of the rule that chose the model; empty on the normal path.
 	Rule string
+	// Cached is the answer Request.Intercept gave; when set, no lease was taken.
+	Cached any
 }
 
 func (s *Service) env(active int) Env {
@@ -138,14 +155,14 @@ func (s *Service) Acquire(ctx context.Context, in Request) (*models.Lease, Resul
 				continue
 			}
 			matched = true
-			lease, err := s.tryRule(ctx, r, ec, in)
+			lease, cached, err := s.tryRule(ctx, r, ec, in)
 			if err != nil {
 				return nil, Result{}, err
 			}
-			if lease != nil {
+			if lease != nil || cached != nil {
 				r.stats.hit(s.now())
 				s.obs.RoutingMatch(r.id)
-				return lease, Result{Rule: r.id}, nil
+				return lease, Result{Rule: r.id, Cached: cached}, nil
 			}
 		}
 		if matched {
@@ -161,9 +178,14 @@ func (s *Service) Acquire(ctx context.Context, in Request) (*models.Lease, Resul
 	if err := s.preflight(name, in); err != nil {
 		return nil, Result{}, err
 	}
-	if in.Allow != nil {
-		if id, _, err := s.models.Resolve(name); err == nil && !in.Allow(id) {
-			return nil, Result{}, ErrNotAllowed
+	id, fellBack, resolveErr := s.models.Resolve(name)
+	if in.Allow != nil && resolveErr == nil && !in.Allow(id) {
+		return nil, Result{}, ErrNotAllowed
+	}
+	if in.Intercept != nil && resolveErr == nil {
+		cached, err := in.Intercept(Candidate{ModelID: id, FellBack: fellBack})
+		if err != nil || cached != nil {
+			return nil, Result{Cached: cached}, err
 		}
 	}
 	lease, err := s.models.Acquire(ctx, name)
@@ -199,12 +221,12 @@ func (c *compiled) candidates(ready map[string]bool, resolve func(string) string
 	}
 }
 
-func (s *Service) tryRule(ctx context.Context, r *compiled, ec *evalCtx, in Request) (*models.Lease, error) {
+func (s *Service) tryRule(ctx context.Context, r *compiled, ec *evalCtx, in Request) (*models.Lease, any, error) {
 	allow := in.Allow
 	cands := r.candidates(ec.loaded(), s.canonical)
 	if len(cands) == 0 {
 		s.obs.RoutingFallthrough(ReasonLoadedOnly)
-		return nil, nil
+		return nil, nil, nil
 	}
 	for _, name := range cands {
 		adm, err := s.models.Admission(name)
@@ -231,6 +253,12 @@ func (s *Service) tryRule(ctx context.Context, r *compiled, ec *evalCtx, in Requ
 			s.obs.RoutingFallthrough(ReasonUnsupported)
 			continue // known not to serve the request: loading it would evict models for a refusal
 		}
+		if in.Intercept != nil {
+			cached, err := in.Intercept(Candidate{ModelID: adm.ID, Rule: r.id, Cache: r.cache})
+			if err != nil || cached != nil {
+				return nil, cached, err
+			}
+		}
 		lease, err := s.models.Acquire(ctx, adm.ID)
 		if err == nil {
 			// The kind and capabilities of a model not seen before are only known now.
@@ -239,17 +267,17 @@ func (s *Service) tryRule(ctx context.Context, r *compiled, ec *evalCtx, in Requ
 				s.obs.RoutingFallthrough(reason)
 				continue
 			}
-			return lease, nil
+			return lease, nil, nil
 		}
 		reason, skippable := skipReason(err)
 		if !skippable {
-			return nil, err
+			return nil, nil, err
 		}
 		if reason != "" {
 			s.obs.RoutingFallthrough(reason)
 		}
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 // unsupported is the refusal of a model whose capabilities are already known and do not serve the request.

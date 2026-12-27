@@ -38,6 +38,8 @@ type Service struct {
 	started time.Time
 	authed  bool
 	now     func() time.Time
+	// liveSessions is the number of open live transcription sessions of a model; nil counts none.
+	liveSessions func(model string) int
 }
 
 // ServiceDeps are the constructor dependencies of Service.
@@ -47,10 +49,12 @@ type ServiceDeps struct {
 	Host         sysinfo.Host
 	Version      string
 	AuthRequired bool
+	// LiveSessions reports the open live transcription sessions of a model; nil counts none.
+	LiveSessions func(model string) int
 }
 
 func NewService(d ServiceDeps) *Service {
-	return &Service{models: d.Models, journal: d.Journal, host: d.Host, version: d.Version, started: time.Now(), authed: d.AuthRequired, now: time.Now}
+	return &Service{models: d.Models, journal: d.Journal, host: d.Host, version: d.Version, started: time.Now(), authed: d.AuthRequired, now: time.Now, liveSessions: d.LiveSessions}
 }
 
 // Overview aggregates the gateway-wide numbers.
@@ -82,21 +86,30 @@ func (s *Service) overviewOf(infos []models.Info) Overview {
 
 // Models lists every model.
 func (s *Service) Models() []ModelView {
-	return viewsOf(s.models.List())
+	return s.viewsOf(s.models.List())
 }
 
-func viewsOf(infos []models.Info) []ModelView {
+func (s *Service) viewsOf(infos []models.Info) []ModelView {
 	out := make([]ModelView, len(infos))
 	for i, info := range infos {
-		out[i] = NewModelView(info)
+		out[i] = s.ModelView(info)
 	}
 	return out
+}
+
+// ModelView converts a manager snapshot and adds the live sessions the gateway holds open for the model.
+func (s *Service) ModelView(info models.Info) ModelView {
+	v := NewModelView(info)
+	if s.liveSessions != nil {
+		v.LiveSessions = s.liveSessions(info.ID)
+	}
+	return v
 }
 
 // Snapshot is the SSE snapshot payload.
 func (s *Service) Snapshot() Snapshot {
 	infos := s.models.List()
-	return Snapshot{Overview: s.overviewOf(infos), Models: viewsOf(infos)}
+	return Snapshot{Overview: s.overviewOf(infos), Models: s.viewsOf(infos)}
 }
 
 // Load starts an asynchronous load.
@@ -129,12 +142,12 @@ func (s *Service) Activate(id string) (StateResponse, error) {
 
 func (s *Service) Pin(id string, pinned bool) (ModelView, error) {
 	info, err := s.models.SetPinned(id, pinned)
-	return NewModelView(info), err
+	return s.ModelView(info), err
 }
 
 func (s *Service) SetDefault(id string) (ModelView, error) {
 	info, err := s.models.SetDefault(id)
-	return NewModelView(info), err
+	return s.ModelView(info), err
 }
 
 func (s *Service) Rescan() (RescanResponse, error) {

@@ -936,3 +936,106 @@ type ImageCompleted struct {
 	Type string `json:"type"`
 	ImageResponse
 }
+
+// Names of the speech separation response.
+const (
+	// ObjectSeparation is the object of a separation response.
+	ObjectSeparation = "audio.separation"
+	// SeparationJSON is the only response format of POST /v1/audio/separations.
+	SeparationJSON = "json"
+	// SeparationAudioFormat is the container of every separated stream.
+	SeparationAudioFormat = "wav"
+)
+
+// SeparationRequest holds the fields of the multipart body of POST /v1/audio/separations. Speakers is the
+// text of the field, empty when it was not sent.
+type SeparationRequest struct {
+	Model          string
+	ResponseFormat string
+	Speakers       string
+	Audio          []byte
+}
+
+// SeparationParams is the validated form of the optional separation fields.
+type SeparationParams struct {
+	// Speakers is the number of speakers the caller expects; 0 when the field was not sent.
+	Speakers int
+}
+
+// maxSeparationSpeakers bounds the speakers field before it is compared with what the model separates.
+const maxSeparationSpeakers = 64
+
+// Normalize validates the request.
+func (r *SeparationRequest) Normalize() (SeparationParams, *Error) {
+	var p SeparationParams
+	switch r.ResponseFormat {
+	case "", SeparationJSON:
+	default:
+		e := BadRequest("response_format", "response_format %q is not supported; the only format is json", r.ResponseFormat)
+		e.Code = strPtr(CodeUnsupportedFormat)
+		return p, e
+	}
+	if r.Speakers != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(r.Speakers))
+		if err != nil || n < 1 || n > maxSeparationSpeakers {
+			return p, BadRequest("speakers", "speakers must be a whole number from 1 to %d", maxSeparationSpeakers)
+		}
+		p.Speakers = n
+	}
+	return p, nil
+}
+
+// SeparationHead is the part of the separation response before the streams.
+type SeparationHead struct {
+	ID         string            `json:"id"`
+	Object     string            `json:"object"`
+	Model      string            `json:"model"`
+	SampleRate int               `json:"sample_rate"`
+	Duration   float64           `json:"duration"`
+	Gain       float64           `json:"gain"`
+	Overlap    SeparationOverlap `json:"overlap"`
+}
+
+// SeparationOverlap is the overlap verdict. Detected and MedianCorrelation are null when there was nothing to judge.
+type SeparationOverlap struct {
+	Detected          *bool                      `json:"detected"`
+	Basis             string                     `json:"basis"`
+	Segments          []SeparationOverlapSegment `json:"segments"`
+	OverlapSeconds    float64                    `json:"overlap_seconds"`
+	BothActiveSeconds float64                    `json:"both_active_seconds"`
+	MedianCorrelation *float64                   `json:"median_correlation"`
+}
+
+// SeparationOverlapSegment is a stretch of audio in which two voices spoke at once.
+type SeparationOverlapSegment struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+// SeparationSourceInfo describes one speaker's stream without its audio.
+type SeparationSourceInfo struct {
+	Speaker       int     `json:"speaker"`
+	Format        string  `json:"format"`
+	Samples       int64   `json:"samples"`
+	RMS           float64 `json:"rms"`
+	ActiveSeconds float64 `json:"active_seconds"`
+}
+
+// SeparationSource is one speaker's stream; Audio is the base64 of a WAV file.
+type SeparationSource struct {
+	SeparationSourceInfo
+	Audio string `json:"audio"`
+}
+
+// SeparationUsage reports the audio processed.
+type SeparationUsage struct {
+	AudioSeconds float64 `json:"audio_seconds"`
+}
+
+// SeparationResponse is the whole response of POST /v1/audio/separations. The gateway writes it in pieces so the
+// base64 audio is never held in memory; clients and tests decode it with this type.
+type SeparationResponse struct {
+	SeparationHead
+	Sources []SeparationSource `json:"sources"`
+	Usage   SeparationUsage    `json:"usage"`
+}

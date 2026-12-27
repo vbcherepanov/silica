@@ -5,4 +5,4 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 silica builds on open-source software, including MLX and mlx-lm (MIT),
 mlx-vlm, mlx-audio, llguidance, msgspec, structlog, the Prometheus Go client
-(Apache-2.0) and others. Their licenses are those of the respective projects.
+(Apache-2.0), github.com/coder/websocket (ISC) and others. Their licenses are those of the respective projects.

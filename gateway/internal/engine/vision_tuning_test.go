@@ -15,17 +15,17 @@ func TestVisionTuningOptions(t *testing.T) {
 	full := base
 	full.FastPath = &off
 	full.Vision = engine.VisionTuning{
-		MtpSampling: "match", MtpDraftVocab: "short", MtpWideVerify: &off, QsaPreallocIndex: &on, MtpHeadPrefill: &off, MtpCostRecovery: &off, MtpSeeded: &off,
+		MtpSampling: "match", MtpDraftVocab: "short", MtpDepthCost: "legacy", MtpWarmup: &off, NgramHostIds: &off, MtpWideVerify: &off, QsaPreallocIndex: &on, MtpHeadPrefill: &off, MtpCostRecovery: &off, MtpSeeded: &off,
 		VisionPrefillPlain: &on, NgramReadahead: &off, NgramResidentScales: &on,
 		VisionPrefillTokens: 4096, VisionCheckpointTokens: &zero, VisionPrefillRows: 3,
 	}
 	args := full.Args()
-	for _, pair := range [][2]string{{"--mtp-sampling", "match"}, {"--mtp-draft-vocab", "short"}, {"--vision-prefill-tokens", "4096"}, {"--vision-checkpoint-tokens", "0"}, {"--vision-prefill-rows", "3"}} {
+	for _, pair := range [][2]string{{"--mtp-sampling", "match"}, {"--mtp-draft-vocab", "short"}, {"--mtp-depth-cost", "legacy"}, {"--vision-prefill-tokens", "4096"}, {"--vision-checkpoint-tokens", "0"}, {"--vision-prefill-rows", "3"}} {
 		if at := slices.Index(args, pair[0]); at < 0 || args[at+1] != pair[1] {
 			t.Errorf("args %v lack %v", args, pair)
 		}
 	}
-	for _, flag := range []string{"--no-fast-path", "--no-mtp-wide-verify", "--qsa-prealloc-index", "--no-mtp-head-prefill", "--no-mtp-cost-recovery", "--no-mtp-seeded", "--vision-prefill-plain", "--no-ngram-readahead", "--ngram-resident-scales"} {
+	for _, flag := range []string{"--no-fast-path", "--no-mtp-wide-verify", "--qsa-prealloc-index", "--no-mtp-head-prefill", "--no-mtp-cost-recovery", "--no-mtp-warmup", "--no-ngram-host-ids", "--no-mtp-seeded", "--vision-prefill-plain", "--no-ngram-readahead", "--ngram-resident-scales"} {
 		if !slices.Contains(args, flag) {
 			t.Errorf("args %v lack %s", args, flag)
 		}
@@ -40,7 +40,7 @@ func TestVisionTuningOptions(t *testing.T) {
 	}
 	want := map[string]any{
 		"fast_path": false, "mtp_sampling": "match", "mtp_draft_vocab": "short", "mtp_wide_verify": false, "qsa_prealloc_index": true,
-		"mtp_head_prefill": false, "mtp_cost_recovery": false, "mtp_seeded": false, "vision_prefill_plain": true, "ngram_readahead": false, "ngram_resident_scales": true,
+		"mtp_head_prefill": false, "mtp_cost_recovery": false, "mtp_warmup": false, "ngram_host_ids": false, "mtp_depth_cost": "legacy", "mtp_seeded": false, "vision_prefill_plain": true, "ngram_readahead": false, "ngram_resident_scales": true,
 		"vision_prefill_tokens": float64(4096), "vision_checkpoint_tokens": float64(0), "vision_prefill_rows": float64(3),
 	}
 	for k, v := range want {

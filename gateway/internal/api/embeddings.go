@@ -53,6 +53,8 @@ func (h *Handlers) embeddings(w http.ResponseWriter, r *http.Request) {
 		model:   func(j *embedJob) string { return j.req.Model },
 		prepare: checkEmbedLimits,
 		exec:    execEmbed,
+		cache:   h.gen.embedCacheSpec,
+		replay:  replayEmbed,
 	}, w, r)
 }
 
@@ -263,11 +265,27 @@ func execEmbed(w http.ResponseWriter, run *ModalRun, j *embedJob) (Units, error)
 		data = append(data, part...)
 		tokens += results[i].Usage.PromptTokens
 	}
-	WriteJSON(w, http.StatusOK, openai.EmbeddingResponse{
+	resp := openai.EmbeddingResponse{
 		Object: openai.ObjectList, Data: data, Model: run.Model,
 		Usage: openai.TokenUsage{PromptTokens: tokens, TotalTokens: tokens},
-	})
-	return Units{Items: inputs, InputTokens: tokens}, nil
+	}
+	units := Units{Items: inputs, InputTokens: tokens}
+	if run.StoreJSON(modalInfo{Units: units}, resp) {
+		w.Header().Set(HeaderCache, CacheStored)
+	}
+	WriteJSON(w, http.StatusOK, resp)
+	return units, nil
+}
+
+// replayEmbed answers from a stored result.
+func replayEmbed(w http.ResponseWriter, run *ModalRun, _ *embedJob) (Units, error) {
+	v, resp, err := cachedResult[openai.EmbeddingResponse](run)
+	if err != nil {
+		return Units{}, err
+	}
+	resp.Model = run.Model
+	WriteJSON(w, http.StatusOK, resp)
+	return v.Info.Units, nil
 }
 
 // embeddingData splits the engine's row-major float32 block into one vector per input, as JSON number
